@@ -138,7 +138,10 @@ model_registry.entry = lambda t, ckpt=None, repo=None: (
     {k: v for k, v in _ENTRY(t, ckpt, repo).items() if k != "images_checked"}
     if ckpt is not None and os.path.realpath(ckpt) == os.path.realpath(UNCHECKED) else _ENTRY(t, ckpt, repo))
 NV = ckpt_dir("ckpt-text", {"model_type": "qwen4_exp"}, ("chat_template.jinja",))  # model_type and template only: no vision part
-DS = ckpt_dir("ckpt-ds", {"model_type": "deepseek_v41"}, ())  # a model whose images only stbl/run.py --image takes
+DS = ckpt_dir("ckpt-ds", {"model_type": "deepseek_v41"}, ())  # simulated model with vision_pre.py alone (no vision_serve.py)
+_VMOD = model_registry.vision_module
+model_registry.vision_module = lambda ckpt: (
+    None if os.path.realpath(ckpt) == os.path.realpath(DS) else _VMOD(ckpt))
 
 # ---------------------------------------------------------------- the files
 IMG = os.path.join(OUT, "img")

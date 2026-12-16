@@ -926,6 +926,8 @@ class Engine:
         return max(self.PF_PROBE, int(self.pf_rate * self.chunk_s) // 8 * 8)
 
     def prefill_call(self, ids, logits):
+        if self.vis is not None and hasattr(self.vis, "prefill"):
+            return self.check(self.vis.prefill(ids, self.logits.ctypes.data if logits else None, self.pos()))
         arr = (ctypes.c_int * len(ids))(*ids)
         return self.check(self.lib.stbl_prefill(self.m, arr, len(ids), self.logits.ctypes.data if logits else None))
 
