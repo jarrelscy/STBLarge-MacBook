@@ -67,6 +67,25 @@ Decode **28.1 tokens/s** on average, **up to 42.7**. Prefill **368 tokens/s**. T
 
 </details>
 
+<details>
+<summary>Two NVIDIA DGX Sparks connected by ConnectX-7 at 200 Gb/s</summary>
+
+By [hiboute](https://github.com/hiboute) with DeepSeek-V4.1-Flash-1214, with the experts split between the two machines by usage, on 7 samples cut at 1,024 tokens:
+
+| Sample | Two machines, decode tokens/s |
+|---|---|
+| c-hashtable | 41.27 |
+| py-lru | 36.49 |
+| en-story | 21.57 |
+| zh-essay | 21.09 |
+| chat | 25.24 |
+| bfcl-simple_python_0 | 29.34 |
+| bfcl-multiple_0 | 36.47 |
+
+Decode **30.2 tokens/s** on average, **up to 41.3**. The output tokens are the same as on one machine. How it was measured is in [docs/cluster/04-usage-split.md](docs/cluster/04-usage-split.md).
+
+</details>
+
 Before you open a pull request, please read [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Philosophy

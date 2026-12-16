@@ -67,6 +67,25 @@
 
 </details>
 
+<details>
+<summary>两台 NVIDIA DGX Spark，用 ConnectX-7 以 200 Gb/s 连接</summary>
+
+由 [hiboute](https://github.com/hiboute) 用 DeepSeek-V4.1-Flash-1214 测得，专家按使用频率分配到两台机器，7 个样本，各截到 1,024 个 token：
+
+| 样本 | 两台机器，解码 tokens/s |
+|---|---|
+| c-hashtable | 41.27 |
+| py-lru | 36.49 |
+| en-story | 21.57 |
+| zh-essay | 21.09 |
+| chat | 25.24 |
+| bfcl-simple_python_0 | 29.34 |
+| bfcl-multiple_0 | 36.47 |
+
+解码平均 **30.2 tokens/s**，**最高 41.3**。输出的 token 与一台时相同。测法见 [docs/cluster/04-usage-split.md](docs/cluster/04-usage-split.md)。
+
+</details>
+
 提 PR 前，请先读 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ## 理念
