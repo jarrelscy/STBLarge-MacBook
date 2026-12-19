@@ -42,6 +42,9 @@ int resolve(Store *x, int n, const Route &r);
 bool wait(Store *x, int group, uint64_t timeout_ns, std::string &err);
 // The GPU is past the group's experts: its pins go.
 void release(Store *x, int group);
+// Reads the listed experts of `group` ahead (guesses: demand reads go first; a guess not routed when its group is acquired
+// is cancelled). The engine's stall-time guess of the next layer uses it.
+void prefetch(Store* x, int group, const int32_t* ids, int n);
 
 // Lookahead (STBL_MAC_LOOKAHEAD = D, default 3): besides r.guess (layer il + 1, from block::guess on layer il's FFN
 // input), the engine also runs block::guess for layers il + 2 .. il + D on the same input, each into

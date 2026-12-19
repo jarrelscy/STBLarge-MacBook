@@ -65,6 +65,22 @@ void alloc_acts(stbl_model *m) {
         r.miss = alloc(m, (1 + P * kMaxTopk) * 4, "route.miss");
         r.guess = alloc(m, (1 + kMaxGuess) * 4, "route.guess");
     }
+    if (m->spec_top > 0) {  // the stall-time guess's own activations and route (step.mm)
+        Acts &g = m->sacts;
+        g.tokens = a.tokens;
+        g.h = alloc(m, P * H * 4, "spec.h");
+        g.res = alloc(m, P * H * 4, "spec.res");
+        g.xn = alloc(m, P * D * 4, "spec.xn");
+        g.sub = alloc(m, P * D * 4, "spec.sub");
+        g.routed = alloc(m, P * kMaxTopk * D * 4, "spec.routed");
+        Route &r = m->sroute;
+        r.ids = alloc(m, P * kMaxTopk * 4, "spec.ids");
+        r.w = alloc(m, P * kMaxTopk * 4, "spec.w");
+        r.hit = alloc(m, P * kMaxTopk * 4, "spec.hit");
+        r.slot = alloc(m, P * kMaxTopk * 4, "spec.slot");
+        r.miss = alloc(m, (1 + P * kMaxTopk) * 4, "spec.miss");
+        r.guess = alloc(m, (1 + kMaxGuess) * 4, "spec.guess");
+    }
 }
 
 void free_all(stbl_model *m) {
@@ -80,6 +96,9 @@ void free_all(stbl_model *m) {
     md = Modules();
     m->acts = Acts();
     m->routes.clear();
+    m->sacts = Acts();
+    m->sroute = Route();
+    m->ev_p = nil, m->spec_q = nil;
     m->ev = nil, m->ev_rows = nil;
     delete ckpt;
     if (ctx) ctx_destroy(ctx);
@@ -149,6 +168,7 @@ void load(stbl_model *m, const char *path, int ctx, int expert_slots) {
     m->draft_ext = env_on("STBL_DRAFT_EXT", false);
     m->rwait.assign((size_t)m->cfg.layers * 4, 0);
     m->guess_top = (int)env_int("STBL_PREFETCH", 5);
+    m->spec_top = (int)std::max(0L, std::min(16L, env_int("STBL_MAC_SPEC", 8)));
     m->commit_layers = (int)std::max(1L, env_int("STBL_MAC_COMMIT_LAYERS", 4));
     m->spin_ns = (uint64_t)std::max(0L, env_int("STBL_MAC_SPIN_US", 200)) * 1000;
     Modules &md = m->mods;
@@ -168,6 +188,11 @@ void load(stbl_model *m, const char *path, int ctx, int expert_slots) {
     // experts member is set below; the drafter reaches the store through it)
     alloc_acts(m);
     if (!(m->ev = ev::make(md.ctx)) || !(m->ev_rows = ev::make(md.ctx))) throw std::runtime_error("Metal: no shared event");
+    if (m->spec_top > 0) {
+        if (!(m->ev_p = ev::make(md.ctx))) throw std::runtime_error("Metal: no shared event");
+        m->spec_q = [md.ctx->dev newCommandQueue];
+        if (!m->spec_q) throw std::runtime_error("Metal: no second command queue");
+    }
     const int64_t cache = cache_bytes(m, ctx, expert_slots);
     if (!(md.experts = experts::open(md.ctx, md.ckpt, m->cfg, cache, e))) throw std::runtime_error("expert cache: " + e);
     if (expert_slots <= 0 && cache > 0 && (double)experts::slots(md.experts) * experts::expert_bytes(md.experts, 0) < 0.98 * cache)

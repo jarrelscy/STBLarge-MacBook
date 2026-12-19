@@ -65,6 +65,18 @@ bool screened_ok(const Block *b, int n);
 // act_quant(acts.xn) per 32 as FP8 values (floats [kMaxPos][dim]) after attn_in / attn_out: the official linear()'s input
 // to an FP8 or FP4 weight, so the attention's and the routed experts' linears need not quantize xn again.
 id<MTLBuffer> fp8_input(const Block *b);
+
+// The stall-time guess of layer il + 1 (the CUDA engine's STBL_SPEC_PF, core/moe_guess.cu spec_launch): while layer il
+// waits for its missing experts, the next layer's front half runs on layer il's output without them, and its router's
+// top experts are read ahead. use_spec(b, true) points the calls below at a second set of state and scratch, so the
+// guess leaves untouched everything the forward reads after the wait; use_spec(b, false) points them back.
+void use_spec(Block *b, bool on);
+// set 1's FP8 copy of acts.xn (the attention's input in the guess)
+id<MTLBuffer> spec_fp8_input(const Block *b);
+// sa.h = layer il's output from the forward's state (a.res, a.shared, set 0's FFN mixes) and sa.routed (the forward's
+// routed rows with the missing experts' rows zeroed, made by the caller); set 1's pre mix = set 0's. Ends the open
+// encoder of s (a blit pass).
+void spec_combine(Block *b, Step &s, int il, const Acts &a, const Acts &sa, int n, const Route &r);
 // embed.weight as loaded (BF16 [vocab][dim], row t at byte t * dim * 2, offset 0): the drafter's embedding is the same
 // tensor, so dspark can bind this buffer instead of a copy of its own. Lives until unload.
 id<MTLBuffer> embed_buffer(const Block *b);

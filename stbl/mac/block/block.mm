@@ -42,8 +42,14 @@ struct Block {
     BlkHeadScreen hs;
     bool screen = false, rank_sum = false;
     // the forward's state between calls, and scratch
-    id<MTLBuffer> pre_mix, attn_pre, apost, acomb, fpost, fcomb, xq, front_scr, shared_scr, scores, gscores, argmax_scr, screen_scr,
-        counts, mid, gu, z;
+    // the forward's per-layer state (written in one call, read in a later one) and the scratch of those calls: set 0 for
+    // the forward, set 1 for the stall-time guess of the next layer (spec_begin), so that the guess never overwrites
+    // what the forward's later calls read (fpost / fcomb / xq / pre_mix cross layer il's expert wait)
+    struct Scr {
+        id<MTLBuffer> pre_mix, attn_pre, apost, acomb, fpost, fcomb, xq, front_scr, shared_scr, scores, gscores;
+    } set[2];
+    Scr *s = &set[0];
+    id<MTLBuffer> argmax_scr, screen_scr, counts, mid, gu, z;
     size_t bytes = 0;
     // screened head for n up to this (STBL_MAC_SCREEN_ROWS), the full head above: with linear's FP8 pass the screen is the
     // faster at every n (1.2 / 1.5 ms against 2.4 / 2.6 ms at 1 / 8 rows; real decode states leave 1 candidate at the median,
@@ -207,10 +213,12 @@ Block *load(Ctx *c, st::Model *k, const ModelCfg &cfg, std::string &err) {
     }
     const int P = kMaxPos;
     b->mid = scratch(b, (size_t)P * I * 4), b->gu = scratch(b, (size_t)P * 2 * I * 4), b->z = scratch(b, (size_t)P * V * 4);
-    b->pre_mix = scratch(b, P * 16), b->attn_pre = scratch(b, P * 16), b->apost = scratch(b, P * 16), b->fpost = scratch(b, P * 16);
-    b->acomb = scratch(b, P * 64), b->fcomb = scratch(b, P * 64), b->xq = scratch(b, (size_t)P * D * 4);
-    b->front_scr = scratch(b, blk_hc_front_scratch_bytes(b->k, P)), b->shared_scr = scratch(b, blk_shared_scratch_bytes(b->k, P));
-    b->scores = scratch(b, (size_t)P * E * 4), b->gscores = scratch(b, (size_t)P * E * 4);
+    for (Block::Scr &x : b->set) {
+        x.pre_mix = scratch(b, P * 16), x.attn_pre = scratch(b, P * 16), x.apost = scratch(b, P * 16), x.fpost = scratch(b, P * 16);
+        x.acomb = scratch(b, P * 64), x.fcomb = scratch(b, P * 64), x.xq = scratch(b, (size_t)P * D * 4);
+        x.front_scr = scratch(b, blk_hc_front_scratch_bytes(b->k, P)), x.shared_scr = scratch(b, blk_shared_scratch_bytes(b->k, P));
+        x.scores = scratch(b, (size_t)P * E * 4), x.gscores = scratch(b, (size_t)P * E * 4);
+    }
     b->argmax_scr = scratch(b, blk_argmax_scratch_bytes(P)), b->counts = scratch(b, P * 4);
     b->screen_scr = b->screen ? scratch(b, blk_head_screen_scratch_bytes(b->hs, P, cfg.vocab)) : nil;
     return b;
@@ -226,27 +234,27 @@ size_t resident_bytes(const Block *b) { return b->bytes; }
 
 static id<MTLComputeCommandEncoder> enc(Step &s) { return step_encoder(s); }
 
-void embed(Block *b, Step &s, const Acts &a, int n) { blk_embed(b->k, enc(s), B(b->embed), B(a.tokens), B(a.h), B(b->pre_mix), n); }
+void embed(Block *b, Step &s, const Acts &a, int n) { blk_embed(b->k, enc(s), B(b->embed), B(a.tokens), B(a.h), B(b->s->pre_mix), n); }
 
 void attn_in(Block *b, Step &s, int il, const Acts &a, int n) {
     const Layer &l = b->L[il];
-    blk_hc_front(b->k, enc(s), B(a.h), B(b->pre_mix), B(l.afn), B(l.asc), B(l.abase), B(l.anorm), B(b->attn_pre), B(b->apost),
-                 B(b->acomb), B(a.xn), BlkBuf{}, B(b->xq), B(b->front_scr), n);
+    blk_hc_front(b->k, enc(s), B(a.h), B(b->s->pre_mix), B(l.afn), B(l.asc), B(l.abase), B(l.anorm), B(b->s->attn_pre), B(b->s->apost),
+                 B(b->s->acomb), B(a.xn), BlkBuf{}, B(b->s->xq), B(b->s->front_scr), n);
 }
 
 void attn_out(Block *b, Step &s, int il, const Acts &a, int n) {
     const Layer &l = b->L[il];
     id<MTLComputeCommandEncoder> e = enc(s);
-    blk_hc_post(b->k, e, B(a.sub), B(a.h), B(b->apost), B(b->acomb), B(a.res), n);
+    blk_hc_post(b->k, e, B(a.sub), B(a.h), B(b->s->apost), B(b->s->acomb), B(a.res), n);
     if (e.dispatchType == MTLDispatchTypeConcurrent) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
     // the FFN half's pre goes to pre_mix: the next layer's attention half (or the final norm) takes it
-    blk_hc_front(b->k, e, B(a.res), B(b->attn_pre), B(l.ffn), B(l.fsc), B(l.fbase), B(l.fnorm), B(b->pre_mix), B(b->fpost),
-                 B(b->fcomb), B(a.xn), BlkBuf{}, B(b->xq), B(b->front_scr), n);
+    blk_hc_front(b->k, e, B(a.res), B(b->s->attn_pre), B(l.ffn), B(l.fsc), B(l.fbase), B(l.fnorm), B(b->s->pre_mix), B(b->s->fpost),
+                 B(b->s->fcomb), B(a.xn), BlkBuf{}, B(b->s->xq), B(b->s->front_scr), n);
 }
 
 void router(Block *b, Step &s, int il, const Acts &a, int n, const Route &r) {
     const Layer &l = b->L[il];
-    blk_router(b->k, enc(s), B(a.xn), B(l.gate), B(l.bias), B(b->scores), B(r.ids), B(r.w), n, kMaxTopk);
+    blk_router(b->k, enc(s), B(a.xn), B(l.gate), B(l.bias), B(b->s->scores), B(r.ids), B(r.w), n, kMaxTopk);
 }
 
 void guess(Block *b, Step &s, int il_next, const Acts &a, int n, const Route &r, int top) {
@@ -256,7 +264,7 @@ void guess(Block *b, Step &s, int il_next, const Acts &a, int n, const Route &r,
         return;
     }
     const Layer &l = b->L[il_next];
-    blk_guess(b->k, enc(s), B(a.xn), B(l.gate), B(l.bias), B(b->gscores), B(r.guess), n, std::min(top, 16), kMaxGuess);
+    blk_guess(b->k, enc(s), B(a.xn), B(l.gate), B(l.bias), B(b->s->gscores), B(r.guess), n, std::min(top, 16), kMaxGuess);
 }
 
 static linear::Matrix M8(const BlkFp8 &w) {
@@ -269,23 +277,23 @@ void shared(Block *b, Step &s, int il, const Acts &a, int n) {
     const Layer &l = b->L[il];
     id<MTLComputeCommandEncoder> e = enc(s);
     if (b->own_kernels) {
-        blk_shared_expert(b->k, e, B(a.xn), l.w1, l.w3, l.w2, B(a.shared), B(b->shared_scr), n, B(b->xq));
+        blk_shared_expert(b->k, e, B(a.xn), l.w1, l.w3, l.w2, B(a.shared), B(b->s->shared_scr), n, B(b->s->xq));
         return;
     }
     // linear's: gate + up + SwiGLU + FP8 quant on the FP8 copy of xn (attn_out's), then w2 with BF16 output
     const int D = b->cfg.dim, I = b->cfg.inter;
-    b->lin.shared_gate_up(e, M8(l.w1), M8(l.w3), {b->xq, 0}, D, {b->mid, 0}, I, n, b->cfg.swiglu_limit, {}, {}, {b->gu, 0});
+    b->lin.shared_gate_up(e, M8(l.w1), M8(l.w3), {b->s->xq, 0}, D, {b->mid, 0}, I, n, b->cfg.swiglu_limit, {}, {}, {b->gu, 0});
     if (e.dispatchType == MTLDispatchTypeConcurrent) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
     b->lin.gemv(e, M8(l.w2), {b->mid, 0}, I, {a.shared, 0}, D, n, true);
 }
 
 void combine(Block *b, Step &s, int il, const Acts &a, int n, const Route &r) {
-    blk_moe_combine_post(b->k, enc(s), B(a.routed), B(r.ids), b->cfg.topk, B(a.shared), B(a.res), B(b->fpost), B(b->fcomb), B(a.h),
+    blk_moe_combine_post(b->k, enc(s), B(a.routed), B(r.ids), b->cfg.topk, B(a.shared), B(a.res), B(b->s->fpost), B(b->s->fcomb), B(a.h),
                          BlkBuf{}, n, b->rank_sum, kMaxTopk);
 }
 
 void final_norm(Block *b, Step &s, const Acts &a, int n) {
-    blk_hc_pre_norm(b->k, enc(s), B(a.h), B(b->pre_mix), B(b->onorm), B(a.xn), BlkBuf{}, n);
+    blk_hc_pre_norm(b->k, enc(s), B(a.h), B(b->s->pre_mix), B(b->onorm), B(a.xn), BlkBuf{}, n);
 }
 
 void head(Block *b, Step &s, const Acts &a, int n, bool full) {
@@ -330,7 +338,24 @@ bool screened_ok(const Block *b, int n) {
     return true;
 }
 id<MTLBuffer> embed_buffer(const Block *b) { return b->embed; }
-id<MTLBuffer> fp8_input(const Block *b) { return b->xq; }
+id<MTLBuffer> fp8_input(const Block *b) { return b->set[0].xq; }
+
+void use_spec(Block *b, bool on) { b->s = &b->set[on ? 1 : 0]; }
+
+id<MTLBuffer> spec_fp8_input(const Block *b) { return b->set[1].xq; }
+
+void spec_combine(Block *b, Step &s, int il, const Acts &a, const Acts &sa, int n, const Route &r) {
+    (void)il;
+    const Block::Scr &m = b->set[0], &g = b->set[1];
+    // layer il's output with the missing experts' rows zeroed (sa.routed, the caller's copy): the forward's res, shared
+    // and FFN mixes (set 0, read only); the next attention half's pre mix copied into set 1
+    id<MTLCommandBuffer> cb = step_cmdbuf(s);
+    id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+    [be copyFromBuffer:m.pre_mix sourceOffset:0 toBuffer:g.pre_mix destinationOffset:0 size:m.pre_mix.length];
+    [be endEncoding];
+    blk_moe_combine_post(b->k, enc(s), B(sa.routed), B(r.ids), b->cfg.topk, B(a.shared), B(a.res), B(m.fpost), B(m.fcomb), B(sa.h),
+                         BlkBuf{}, n, b->rank_sum, kMaxTopk);
+}
 id<MTLBuffer> screen_counts(const Block *b) { return b->counts; }
 
 }  // namespace stbl::mac::block

@@ -57,6 +57,17 @@ struct stbl_model {
     bool round_open = false;
     int round_drafts = 0;
 
+    // the stall-time guess (step.mm, the CUDA engine's STBL_SPEC_PF): when layer il waits for missing experts, layer il + 1's
+    // front half runs on a second queue on layer il's output without them, and its router's top experts are read ahead
+    int spec_top = 0;                    // STBL_MAC_SPEC: guesses per position (0: off)
+    stbl::mac::Acts sacts;               // its activations: h, res, xn, sub, routed (tokens: the forward's)
+    stbl::mac::Route sroute;             // its guesses (Route::guess)
+    id<MTLSharedEvent> ev_p = nil;       // layer il's cached experts are done (the guess reads their rows)
+    uint64_t p_next = 0;
+    id<MTLCommandQueue> spec_q = nil;
+    uint64_t spec_runs = 0, spec_guesses = 0;
+    double spec_s = 0;                   // host seconds from the guess's commit to its prefetches
+
     // STBL_TIMING-like counters (stbl_timing): host seconds by section
     double tsum[9] = {};
     uint64_t forwards = 0, layer_waits = 0, miss_layers = 0;

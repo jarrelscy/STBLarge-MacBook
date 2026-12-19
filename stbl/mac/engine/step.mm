@@ -20,6 +20,7 @@
 #include <cstring>
 #include <stdexcept>
 
+#include "attn/attn_core.h"
 #include "engine/engine.h"
 #include "engine/routed.h"
 
@@ -33,6 +34,7 @@ struct Forward {
     stbl_model *m;
     int n, pos0;
     uint64_t base, rows;  // ev's values start after base; ev_rows reaches rows when this forward's Engram rows are in
+    uint64_t pbase = 0;   // ev_p's values: P(il) = pbase + il + 1 when layer il's cached experts are done (the guess)
     int layers, chunk, chunks;
     std::vector<Step> cmds;  // committed, in order
     bool want_logits;
@@ -45,6 +47,7 @@ struct Forward {
     uint64_t R(int il) const { return base + 2 * (uint64_t)il + 1; }  // the GPU: layer il routed and looked up
     uint64_t S(int il) const { return R(il) + 1; }                    // the host: layer il's slots all there
     uint64_t end() const { return base + 2 * (uint64_t)layers + 1; }
+    uint64_t P(int il) const { return pbase + (uint64_t)il + 1; }
 
     // Layer il into the step k (this file's header).
     void layer(Step &k, int il) {
@@ -76,6 +79,7 @@ struct Forward {
         id<MTLBuffer> pool = experts::pool(md.experts);
         const size_t eb = experts::expert_bytes(md.experts, il);
         routed(k, c, pool, eb, c.topk, a, n, r, 0);
+        if (m->spec_top > 0) ev::signal(k, m->ev_p, P(il));  // the guess may read the cached experts' rows now
         ev::wait_for(k, m->ev, S(il));
         routed(k, c, pool, eb, c.topk, a, n, r, 1);
         block::combine(md.block, k, il, a, n, r);
@@ -113,9 +117,52 @@ struct Forward {
 
     // A forward that fails part way: the GPU's waits all satisfied, so that what was committed runs out; then the
     // command buffers are waited for and freed.
+    // The stall-time guess of layer il + 1 (the CUDA engine's spec_launch, core/moe_guess.cu): on the second queue, after
+    // layer il's cached experts (P(il)), layer il's output with the missing experts' rows zeroed, then layer il + 1's front
+    // half (Engram, hc, attention, hc, FFN norm) on it with block's second set of state, then layer il + 1's router's top
+    // spec_top experts per position into sroute.guess. It writes nothing the forward reads after S(il) except attention
+    // cache rows at this forward's positions of layer il + 1, which that layer's real attention writes again before
+    // reading them (attn_core.h: every cache is addressed by absolute position). The host waits for it before S(il).
+    Step spec(int il) {
+        Modules &md = m->mods;
+        const ModelCfg &c = m->cfg;
+        const Acts &a = m->acts, &g = m->sacts;
+        const Route &r = m->routes[il];
+        const int t = il + 1;
+        Step k = step_begin(md.ctx, true, m->spec_q);
+        k.cb.label = @"stbl stall-time guess";
+        try {
+            ev::wait_for(k, m->ev_p, P(il));
+            // the routed rows, the missing experts' rows zeroed (hit: 1 when the slot was valid at lookup)
+            const size_t row = (size_t)c.dim * 4;
+            const int *hit = buf_as<const int>(r.hit);
+            id<MTLBlitCommandEncoder> be = [step_cmdbuf(k) blitCommandEncoder];
+            [be copyFromBuffer:a.routed sourceOffset:0 toBuffer:g.routed destinationOffset:0 size:(size_t)n * kMaxTopk * row];
+            for (int j = 0; j < n; j++)
+                for (int kk = 0; kk < c.topk; kk++)
+                    if (!hit[j * kMaxTopk + kk]) [be fillBuffer:g.routed range:NSMakeRange(((size_t)j * kMaxTopk + kk) * row, row) value:0];
+            [be endEncoding];
+            block::spec_combine(md.block, k, il, a, g, n, r);
+            block::use_spec(md.block, true);
+            if (engram::has(md.engram, t)) engram::apply(md.engram, k, t, g, n);
+            block::attn_in(md.block, k, t, g, n);
+            attn_encode(attn::core(md.attn), step_encoder(k), t, pos0, n, g.xn, 0, g.sub, 0, block::spec_fp8_input(md.block), 0);
+            block::attn_out(md.block, k, t, g, n);
+            block::guess(md.block, k, t, g, n, m->sroute, m->spec_top);
+            block::use_spec(md.block, false);
+        } catch (...) {
+            block::use_spec(md.block, false);
+            step_cmdbuf(k);
+            throw;
+        }
+        step_commit(k);
+        return k;
+    }
+
     void drain() {
         ev::set(m->ev, end());
         ev::set(m->ev_rows, rows);
+        if (m->ev_p) ev::set(m->ev_p, pbase + (uint64_t)layers + 1);
         for (Step &k : cmds) {
             try {
                 step_wait(k);
@@ -240,6 +287,8 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits, int *next) 
     f.base = m->ev_next;
     m->ev_next = f.end() + 1;
     f.rows = ++m->rows_next;
+    f.pbase = m->p_next;
+    m->p_next += (uint64_t)c.layers + 1;
     m->batch_pos0 = m->pos, m->batch_n = n;
     memcpy(buf_ptr(m->acts.tokens), tokens, sizeof(int) * n);
     const bool has_engram = !c.engram_layers.empty();
@@ -266,6 +315,16 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits, int *next) 
             m->layer_waits++;
             const int misses = experts::resolve(md.experts, n, m->routes[il]);
             double waited = 0;
+            // the stall-time guess of layer il + 1, beside this layer's reads (they were started by resolve)
+            if (misses > 0 && m->spec_top > 0 && il + 1 < c.layers && f.stub.empty()) {
+                const auto ts = clk::now();
+                Step sk = f.spec(il);
+                step_wait(sk);
+                const int32_t *gs = buf_as<const int32_t>(m->sroute.guess);
+                const int ng = std::min<int>(gs[0], kMaxGuess);
+                experts::prefetch(md.experts, il + 1, gs + 1, ng);
+                m->spec_runs++, m->spec_guesses += (uint64_t)std::max(ng, 0), m->spec_s += since(ts);
+            }
             if (misses > 0) {
                 const auto tr = clk::now();
                 std::string e;
