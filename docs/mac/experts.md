@@ -1,6 +1,6 @@
 # experts: the SSD expert stream of DeepSeek-V4.1-Flash-1214 on the M5 Max
 
-The routed experts (40 layers x 384, plus the drafter's 3 x 128; FP4 with UE8M0 scales, 18.8 MB each, 288.8 GB in
+The routed experts (40 layers x 384, plus the drafter's 3 x 128; FP4 with UE8M0 scales, 18.8 MB each, 296.0 GB in
 all) do not fit in 128 GB. They are read from the internal SSD into a cache of slots in one shared `MTLBuffer`. This
 module holds the store the engine calls, the cache under it, a measurement of the SSD, and a simulator that estimates
 the decode speed the I/O allows.
@@ -10,11 +10,12 @@ the decode speed the I/O allows.
 | `stbl/mac/experts/experts.h`, `store.mm` | The engine's interface (`open`, `lookup` on the GPU, `resolve` / `wait` / `release` on the host, `keys`, `warm`, counters, `hold`) |
 | `cache.h`, `cache.mm` | `ExpertCache`: slots, reader threads, pins (leases), eviction, guesses |
 | `layout.h`, `layout.cpp` | Which bytes of which shard make each expert, and the slot layout |
+| `pack.h`, `pack.cpp`, `pack_main.cpp` | The packed copy: `pack` writes every expert as a slot into `<checkpoint>.mac-experts/`; `PackedSource` reads it |
 | `sim.h`, `sim.cpp`, `sim_main.cpp` | Route traces, synthetic routes, the cache policy without I/O, the timing model, `expert_sim` |
-| `replay_main.mm` | `cache_replay`: the real cache on the real shards, driven by a trace, compared with the simulator |
+| `replay_main.mm` | `cache_replay`: the real cache on the shards or the packed copy, driven by a trace (compared with the simulator) or timing misses (`--latency`) |
 | `ssd_bench.mm` | The SSD benchmark |
-| `module.mk` | Adds `layout.cpp cache.mm store.mm` to the engine's library |
-| `tests/mac/experts/` | `test_layout`, `test_cache` (also built with TSan), `test_sim`, `test_store` |
+| `module.mk` | Adds `layout.cpp cache.mm pack.cpp store.mm` to the engine's library |
+| `tests/mac/experts/` | `test_layout`, `test_cache` (also built with TSan), `test_sim`, `test_pack`, `test_store` (run twice: packed copy, then `STBL_MAC_EXPERTS_PACK=0` for the shards) |
 
 `make -C stbl/mac/experts test` runs all of them. Build products go to `stbl/build/mac/experts/` (git-ignored).
 
@@ -63,8 +64,8 @@ What the table shows:
 
 - The SSD saturates at **13.7 to 13.9 GB/s** once about 4 reads of 2 MiB or more are in flight.
 - Sequential reads (`seq`, with `F_RDAHEAD`) are no faster: 10.8 to 13.6 GB/s.
-- One expert read alone takes **1.65 ms**. Split into 4 MiB pieces on 4 readers, it takes about **1.37 ms**
-  (18.8 MB at 13.7 GB/s).
+- One expert read alone takes **1.65 ms**. Split into 4 MiB pieces on 4 readers it would take about 1.37 ms at
+  13.7 GB/s, but measured inside the cache a lone miss takes 1.9 to 2.0 ms (section 2, "Miss latency").
 - For comparison, the DGX Spark's SSD gives 11.35 GiB/s (12.2 GB/s) to the CUDA engine's pattern (technical report).
   This Mac's is about 12% faster.
 
@@ -143,21 +144,108 @@ The slot stride is 18,825,216 bytes (1,149 pages of 16 KiB):
 - The fixed offsets are `SlotOffsets::` in `layout.h`. Slot s starts at `s * expert_bytes()` in `pool()`.
 - w1 and s1 are 16 KiB-aligned, and every tensor is at least 16-byte aligned.
 
-### A packed copy of the experts (designed, not built, not run)
+### The packed copy (built and in use)
 
-The move after each aligned read costs 0.4 to 0.7 ms per miss, on a 1.4 ms read. A one-time conversion would remove
-it, and turn two reads per expert into one:
+The move after each aligned read of the shards cost 0.4 to 0.7 ms per miss, and a miss needed two reads. The packed
+copy removes both: every expert stored exactly as a cache slot, read with one aligned `F_NOCACHE` pread straight into
+its slot.
 
-- What it writes: `experts-LL.bin` per group, expert e at `e * 18,825,216`, already in the slot layout above.
-- Its cost: 289 GB more on disk (1.5 TB free now), and about 1 to 2 minutes at the measured 7 to 12 GB/s write and
-  13.7 GB/s read.
-- What changes in the cache: `ExpertSource` takes one extent per expert, `dst` 0, with offset and length page-aligned,
-  so no move is needed. `ShardSource` stays as the fallback when the file is absent.
-- Verifying it: CRC32C per expert against the shards at conversion time. The bytes are the checkpoint's bytes, only
-  placed differently.
+**Format** (`pack.h`). `~/models/DeepSeek-V4.1-Flash-1214.mac-experts/group-GG.bin`, one file per group (00..39 =
+`layers.G`, 40..42 = `mtp.0..2`):
 
-This changes no weight, so quality is not affected. It needs a decision because it doubles the disk footprint of the
-experts.
+- `[0, 16384)`: `PackHeader`: magic `STBLMXP1`, version 1, group, expert count, slot size, payload size, the six
+  tensors' offsets and sizes in the slot (must equal this build's `SlotOffsets`), the source directory and revision
+  (`1589ebaad349c28fa53ee02584ff0b48c1728522`), per expert {offset, size, CRC32C}, and a CRC32C of the header itself.
+- `[16384 + e x 18,825,216)`: expert e as a slot: w1 | w2 | w3 | 16 KiB of zeros | s1 | s2 | s3 | zeros. Every expert
+  starts 16 KiB-aligned, and its 18,825,216 bytes are a multiple of 4 KiB.
+- Main layers are 7.23 GB per file and drafter layers 2.41 GB. In all: 43 files, 296.4 GB (276 GiB).
+
+**How `pack` writes and checks it.**
+
+- Experts are read from the shards with the cache's own path (4 KiB-aligned cover plus move), on 6 threads.
+- Each expert is written with `F_NOCACHE` into `group-GG.bin.tmp`, **read back and compared byte for byte** with what
+  was read from the shards, and its CRC32C goes into the header.
+- The header is written last, then fsync and rename. A file with a valid header is therefore complete; an interrupted
+  run leaves only a `.tmp`, which nobody reads.
+- The shards' extraction itself is checked against the tensors read by name in `test_layout`, `test_pack` and
+  `test_store`.
+
+**The run on the real checkpoint** (December 19, the checkpoint read-only):
+
+- `pack --threads 6 --rev 1589ebaa...` wrote 15,744 experts (40 x 384 + 3 x 128), 296.4 GB, in 59.8 s: 4.95 GB/s
+  written while reading the same from the shards and again for the read-back. That is about 15 GB/s of I/O in all;
+  iostat averaged 11.8 GB/s at the device, since part of the shards was in the buffer cache.
+- 0 read-back mismatches.
+- `pack --check --deep` then re-read all 43 files and found every header valid and every expert's CRC32C matching
+  (52 s, one thread).
+- Other jobs running: the `ref` module's Python (about 450% CPU, 23 GB, reading the shards through its mapping; the
+  disk was otherwise near idle, 0.1 to 0.2 GB/s before the run).
+
+**How the store uses it.** `open` looks for `$STBL_MAC_EXPERTS_DIR`, else `<checkpoint>.mac-experts`.
+
+- It checks every group file's header: magic, version, header CRC, slot layout equal to this build's, file size, the
+  index, and the expert count per group.
+- If all 43 are valid, the store reads only the packed copy: one extent per expert, no move. Otherwise it falls back to
+  the shards and says why in `experts::source(x)`. `STBL_MAC_EXPERTS_PACK=0` forces the shards.
+- `STBL_MAC_EXPERTS_VERIFY=1` also checks each filled slot's CRC32C (about 1 ms of CPU per miss on a reader thread);
+  a mismatch fails the read like an I/O error.
+- With the packed copy present the store does not need the expert tensors in the shards, so they can be dropped from
+  the checkpoint (below).
+
+**Miss latency, measured with the cache** (`cache_replay --latency 150`, 4 readers, 4 MiB pieces, experts no slot
+held, random layers; the `ref` module was running):
+
+| Experts missing at once | Packed copy, p50 (p99) | Shards, p50 (p99) |
+|---:|---:|---:|
+| 1 | **1.89 ms** (2.38) | 3.12 ms (3.86) |
+| 2 | 3.27 ms (4.08) | 4.86 ms (6.65) |
+| 3 | 4.35 ms (5.08) | 4.26 ms (5.54) |
+| 4 | 5.72 ms (6.73) | 5.70 ms (7.28) |
+| 6 | 8.51 ms (9.47) | 8.26 ms (9.77) |
+| 12 | 16.8 ms (18.3) | 15.7 ms (19.7) |
+
+- **A layer's lone miss, the common case, drops from 3.1 to 1.9 ms.** From 3 misses on, both run at the SSD's rate,
+  about 1.4 ms per expert (13.2 GB/s). Note the shards' larger batches were helped by 25 to 27% of their pages being in
+  the buffer cache (another module had them mapped), which the packed copy never is.
+- The lone miss is still 0.3 to 0.5 ms above one 18.8 MB read in `ssd_bench` (1.65 ms). Other splits change nothing:
+  8 x 2.4 MiB, 6 x 3.25 MiB, 4 x 4.75 MiB and 2 x 9 MiB all gave 1.95 to 2.08 ms. That looks like the SSD's own latency
+  for a burst after idle, not the cache.
+
+### Dropping the expert tensors from the checkpoint later (described, not run)
+
+Once the `ref` module no longer needs them, the routed experts can leave the checkpoint and save 296.0 GB. Shards 3 to
+42 hold one layer each (7.22 GB of experts, 0.17 to 0.21 GB of everything else); shards 44 to 46 hold `mtp.0..2`
+(2.41 GB of experts, 0.17 to 0.30 GB else). The other shards have no routed experts and stay as they are.
+
+The safe procedure:
+
+1. **Check the packed copy first.** Run `pack --check --deep`: all 43 files valid and every CRC matching. Run
+   `make -C stbl/mac/experts test` and see `test_store` report `experts from packed ...`.
+2. **Write new shards beside the old ones; never edit in place.** For each of shards 3 to 42 and 44 to 46, write
+   `model-000NN-of-00048.safetensors` into a new directory (e.g. `DeepSeek-V4.1-Flash-1214.noexperts/`) containing
+   every tensor whose name does not match `^(layers|mtp)\.\d+\.ffn\.experts\.\d+\.w[123]\.(weight|scale)$`.
+   - Keep `shared_experts`, `ffn.gate.*` and everything else.
+   - Copy each kept tensor's bytes unchanged, with its dtype and shape, and the shard's `__metadata__`.
+   - Recompute `data_offsets` and the header (8-byte length, JSON, padded with spaces to 8 bytes, as safetensors
+     writers do).
+   - Hard-link or copy the untouched shards (1, 2, 43, 47, 48), the config, tokenizer and other files.
+3. **Fix the index.** Write `model.safetensors.index.json` without the dropped names in its `weight_map`, and set
+   `metadata.total_size` to the new sum.
+4. **Verify the new directory against the old.** For every kept tensor, its bytes and dtype and shape must be equal
+   (hash per tensor). The dropped names must be exactly the 15,744 x 6 = 94,464 routed-expert tensors, each present in
+   the packed copy with a matching CRC. core's `st::Model::open` must index the new directory with no missing files.
+5. **Run the engine** on the new directory with the packed copy (`STBL_MAC_EXPERTS_DIR` if it is not at
+   `<new dir>.mac-experts`), and compare logits with the old checkpoint on the golden prompts.
+6. Only then swap the directories (rename), and keep the old one until one more real run has passed.
+
+What depends on it:
+
+- The store no longer needs the experts in the shards once the packed copy is valid, but it does need the packed copy:
+  `STBL_MAC_EXPERTS_PACK=0` would then fail at `open` with the reason.
+- `ref` (the official implementation) and upstream's CUDA engine need the experts in the shards: drop them only when
+  neither will run from this directory again.
+- The packed copy's header records the source revision. It does not depend on the shard files' sizes, so rewriting the
+  shards does not invalidate it.
 
 ## 3. The cache and the store
 
@@ -173,6 +261,7 @@ experts.
 | `release(Store*, int group)` | Drops the group's pins. |
 | `stats`, `keys` (most used first), `warm` (free slots only, never evicts), `prefetch_stats` | `prefetch_stats` returns {guesses read, routed and landed, routed and still reading, not routed}. |
 | `io_stats(x, &bytes, &wait_s, &blocking)` | Added for `stbl_io_bytes`, `stbl_read_wait`, `stbl_blocking`. |
+| `source(x)` | `"packed <dir>"` or `"shards <dir> (<why the packed copy was not used>)"`. |
 | `hold(x, on)` | Added for Engram's priority (below). |
 
 The pins work as the engine's step needs them:
@@ -245,8 +334,10 @@ release.
 through the cache policy. That policy is a copy of `ExpertCache`'s, checked against the real cache acquire by acquire
 in `test_cache`. The timing model:
 
-- **SSD:** n misses of one layer take `max(1.37 ms, n x 18.8 MB / rate(n))`, with the measured rate of 13.1 to
-  13.8 GB/s.
+- **SSD:** n misses of one layer take the cache's measured miss latency (section 2): with the packed copy 1.95 ms for
+  one, 3.3 ms for two, then 13.0 to 13.2 GB/s (8.5 ms for six); with the shards (`--ssd shards`) 3.1 ms for one,
+  4.9 ms for two, then about 13.2 GB/s. (Before the latency measurement the model used the bare SSD's 1.37 ms per
+  lone expert, which made the stall about 30% too small: the tables below replace the earlier ones.)
 - **Guesses:** a fraction `cover` of a layer's misses start `lead` ms early, and `waste` adds unused reads to the SSD's
   busy time.
 - **Steps:** a step verifies k positions, looks up their union once per layer, and yields `accepted` tokens.
@@ -254,14 +345,16 @@ in `test_cache`. The timing model:
 
 ### Check against the real machine
 
-`cache_replay` runs `ExpertCache` on the real shards with 500 slots, 8 readers, a synthetic trace and no GPU:
+`cache_replay` ran `ExpertCache` on the real shards (before the packed copy existed) with 500 slots, 8 readers, a
+synthetic trace and no GPU:
 
 - Its misses per token were 133.52, the simulator's exactly the same.
 - The measured wait was 205 ms per token against the simulator's 183 ms. The effective rate while waiting was 12.2 GB/s
   against the model's 13.7, a gap of 12%.
 - The difference is the move after aligned reads (0.69 ms per expert in that run) and other agents' load on the
   machine.
-- So the simulated stall below is about 10% optimistic, until the packed copy removes the moves.
+- The simulator now uses the cache's measured miss latency rather than the bare SSD's rate (section 2), which takes
+  the move, the thread hand-offs and the SSD's burst latency into account.
 
 ### Routes
 
@@ -288,64 +381,67 @@ Real routes will replace both. Rerun with `expert_sim --trace FILE --gib 65,72,8
 Settings:
 
 - 2,000 tokens after 1,000 warm-up tokens. Guesses cover 40% of misses, 0.6 ms early (the engine's estimate of when
-  il + 1's guesses land), with 30% extra reads.
+  il + 1's guesses land), with 30% extra reads. 4 readers.
 - GPU time is the engine's budget estimate of 21 ms per token (`docs/mac/engine.md` section 4).
 - The I/O ceiling is the speed if every read overlapped compute: 1000 / max(SSD busy ms, GPU ms).
 
-**Trace A**
+**Trace A, reading the packed copy**
 
 | Cache | Slots | Hit rate | Misses/token | GB read/token | Stall ms/token | tok/s | I/O ceiling tok/s |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| 65 GiB | 3,707 | 87.9% | 29.0 | 0.71 | 37.1 | 17.2 | 20.3 |
-| **72 GiB (90 GiB cap)** | 4,106 | 90.1% | 23.9 | 0.58 | 31.0 | **19.2** | 25.1 |
-| 75 GiB | 4,277 | 90.8% | 22.1 | 0.54 | 28.8 | 20.1 | 27.4 |
-| 80 GiB (100 GiB cap) | 4,562 | 91.9% | 19.4 | 0.47 | 25.6 | 21.5 | 31.5 |
-| 80.6 GiB (one MTLBuffer's limit) | 4,597 | 92.0% | 19.1 | 0.47 | 25.2 | 21.6 | 32.1 |
-| 90 GiB | 5,133 | 93.6% | 15.4 | 0.38 | 20.6 | 24.0 | 40.5 |
-| 104 GiB (Spark's) | 5,931 | 95.4% | 11.2 | 0.27 | 15.2 | 27.6 | 47.6 |
+| 65 GiB | 3,707 | 87.9% | 29.0 | 0.71 | 48.0 | 14.5 | 17.1 |
+| **72 GiB (90 GiB cap)** | 4,106 | 90.1% | 23.9 | 0.58 | 40.6 | **16.3** | 20.8 |
+| 75 GiB | 4,277 | 90.8% | 22.1 | 0.54 | 37.8 | 17.0 | 22.5 |
+| 80 GiB (100 GiB cap) | 4,562 | 91.9% | 19.4 | 0.47 | 33.7 | 18.3 | 25.7 |
+| 80.6 GiB (one MTLBuffer's limit) | 4,597 | 92.0% | 19.1 | 0.47 | 33.2 | 18.4 | 26.1 |
+| 90 GiB | 5,133 | 93.6% | 15.4 | 0.38 | 27.3 | 20.7 | 32.4 |
+| 104 GiB (Spark's) | 5,931 | 95.4% | 11.2 | 0.27 | 20.3 | 24.2 | 45.0 |
 
-**Trace B (harder)**
+**The same with the shards, and trace B (harder)**
 
-| Cache | Hit rate | Misses/token | Stall ms/token | tok/s |
-|---|---:|---:|---:|---:|
-| 65 GiB | 82.3% | 42.4 | 52.6 | 13.6 |
-| 72 GiB | 84.6% | 36.9 | 46.3 | 14.9 |
-| 80 GiB | 86.9% | 31.5 | 40.0 | 16.4 |
-| 90 GiB | 89.3% | 25.8 | 33.3 | 18.4 |
-| 104 GiB | 91.9% | 19.5 | 25.8 | 21.4 |
+| Cache | Trace A, shards | Trace B, packed | Trace B, shards |
+|---|---:|---:|---:|
+| 65 GiB | 10.4 | 11.5 | 8.2 |
+| 72 GiB | 11.8 | 12.5 | 8.9 |
+| 75 GiB | 12.4 | 13.0 | 9.3 |
+| 80 GiB | 13.5 | 13.8 | 9.9 |
+| 90 GiB | 15.5 | 15.5 | 11.2 |
+| 104 GiB | 18.8 | 18.2 | 13.4 |
+
+(tok/s; trace B's misses per token are 42.4, 36.9, 34.8, 31.5, 25.8 and 19.5.)
 
 ### Verify steps of 3 positions
 
 With 2.2 accepted tokens per step (an assumption; the real acceptance comes from `dspark`) and 46.2 ms of GPU per step,
-on trace A:
+on trace A with the packed copy:
 
 | Cache | tok/s |
 |---|---:|
-| 65 GiB | 14.7 |
-| 72 GiB | 16.6 |
-| 80 GiB | 18.9 |
-| 90 GiB | 21.4 |
-
-On trace B, 72 GiB gives 12.2 tok/s.
+| 65 GiB | 13.4 |
+| 72 GiB | 15.0 |
+| 80 GiB | 16.8 |
+| 90 GiB | 19.0 |
 
 The synthetic trace makes the 3 positions independent consecutive tokens. Real verify positions share more of their
 experts, so this case is pessimistic and the least certain of all.
 
 ### What it means
 
+- **The packed copy is worth about 4.5 tok/s** at 72 GiB on trace A (11.8 to 16.3), because most layers miss one
+  expert at a time and that lone miss went from 3.1 to 1.9 ms.
 - **What the cap costs.** Going from the 100 GiB cap (about 80 GiB of cache) to the 90 GiB cap (about 72 GiB) costs
-  about 4.5 misses per token. That is about 6 ms of stall, or roughly 2.3 tok/s at this operating point (21.5 to 19.2
-  on trace A). Each GiB of cache is worth about 0.6 to 0.7 misses per token, about 0.85 ms.
-- **Against the target.** The routes matter more than anything else here.
-  - On trace A, decode reaches the 22.2 tok/s target only at about 82 GiB or more. That is just past one MTLBuffer,
-    and above both caps.
-  - At the 90 GiB cap, the I/O allows about 19 tok/s on trace A and about 15 on trace B, unless more of the misses are
-    hidden behind compute.
-  - The CUDA engine hides more with its stall-time lookahead (running il + 1's front early to choose reads; report:
-    coordinated prefetch +4.6%, all mechanisms +8.9%).
-- **The SSD itself is not the limit.** The SSD runs at 13.7 GB/s while the reads average 0.5 to 0.7 GB per token, about
-  45 ms of SSD time at 20 tok/s, out of 50. The limit is the latency of each layer's few misses, about 1.4 ms each,
-  that nothing overlaps. Hiding it needs earlier, better guesses, not more bandwidth.
+  about 4.5 misses per token, about 7 ms of stall, or about 2 tok/s (18.3 to 16.3 on trace A).
+- **Against the target.** On the calibrated trace A, decode reaches 22.2 tok/s only with about 95 GiB of cache or more,
+  above both caps and above one MTLBuffer. At the 90 GiB cap, the I/O allows about 16 tok/s on trace A and about
+  12.5 on trace B, unless more of the misses are hidden behind compute.
+- **The SSD's bandwidth is not the limit.** The reads average 0.5 to 0.7 GB per token, under half the SSD's
+  13.2 GB/s at these speeds. The limit is the latency of each layer's one or two misses (1.9 to 3.3 ms) that nothing
+  overlaps. Hiding it needs earlier, better guesses: upstream's stall-time lookahead (running il + 1's attention and
+  router early to choose reads; report: coordinated prefetch +4.6%, all mechanisms +8.9%), or guesses two layers
+  ahead. The simulator can show what a given cover and lead would buy (`--cover`, `--lead`); for example, guesses
+  covering 80% of misses 2 ms early would be worth a large part of the stall.
+- **These estimates are only as good as the synthetic routes.** They are calibrated to upstream's reported 12.6
+  misses per token at 104 GiB; the real routes decide.
 
 ## 5. Tests (`make -C stbl/mac/experts test`, all pass)
 
@@ -353,8 +449,9 @@ experts, so this case is pessimistic and the least certain of all.
 |---|---|
 | `test_layout` | A synthetic shard in the checkpoint's order: 2 extents per expert, bytes equal the named tensors. The real checkpoint: 48 shards complete, 43 expert groups, 15,744 experts as 2 extents, 0 split, 0 problems. 10 experts read through the map equal their named tensors byte for byte. |
 | `test_cache` | Run plain and under ThreadSanitizer. On a synthetic shard-like file, misaligned by 8 bytes like the checkpoint: contents of every slot after aligned reads and moves; duplicates; hits and misses; three buffers; all slots pinned leading to a refused acquire; a failed read leading to `wait` false and the slot reusable; the eviction order (count versus recency); guesses landed, demoted, cancelled, abandoned, promoted and late; `hold`; 300 random steps with 8 readers and guesses with every slot's content checked; the simulator's policy agreeing with the cache on every acquire; a Metal kernel summing each slot through `slot_refs` matching the CPU. On the real checkpoint: 6 experts read by the cache equal their 36 named tensors. |
+| `test_pack` | On a synthetic two-layer checkpoint laid out like the real one (misaligned extents): pack, then the packed bytes equal each named tensor at its slot offset with zero gaps; header and deep checks pass; no `.tmp` left; `PackedSource` gives one aligned extent per expert; the cache serves all 6 experts with one aligned read each, no move, CRCs checked. A flipped byte in an expert passes the header check but fails the deep check and the cache's CRC check (`wait` false, not cached). A damaged header, a short file, a missing group and a wrong expert count are refused. |
 | `test_sim` | Trace save and load; one miss per distinct expert with a cache holding all; LRU against count-kept behaviour; zero stall when warm; cold stall equal to 40 x read_ms(6); a step's union looked up once; guesses shortening the wait and not the SSD time. |
-| `test_store` | On the real checkpoint with core's context and reader: the GPU lookup's miss list (12 entries, 10 distinct, in order); `resolve` / `wait` giving slots whose bytes at `slot * expert_bytes` in `pool()` equal the named tensors; the same route giving all hits with the same slots and nothing to wait for; guesses for layer 4 landing and then hitting on the GPU (`prefetch_stats` 3 issued, 3 hit); a pinned layer surviving 210 further reads into a 160-slot cache; evicted experts being -1 in the device table; the drafter's group 41 (mtp.1, top 3 of 128); `keys`; `warm` into a new store followed by a GPU hit. |
+| `test_store` | Run twice: with the packed copy (`experts from packed ...`) and with `STBL_MAC_EXPERTS_PACK=0` (`experts from shards ...`). On the real checkpoint with core's context and reader: the GPU lookup's miss list (12 entries, 10 distinct, in order); `resolve` / `wait` giving slots whose bytes at `slot * expert_bytes` in `pool()` equal the named tensors; the same route giving all hits with the same slots and nothing to wait for; guesses for layer 4 landing and then hitting on the GPU (`prefetch_stats` 3 issued, 3 hit); a pinned layer surviving 210 further reads into a 160-slot cache; evicted experts being -1 in the device table; the drafter's group 41 (mtp.1, top 3 of 128); `keys`; `warm` into a new store followed by a GPU hit. |
 
 Times measured in the tests, on a machine loaded by other agents:
 
@@ -365,15 +462,16 @@ Tools:
 
 - `stbl/build/mac/experts/ssd_bench run FILE`: the matrix above. Also `make FILE GiB` and `one ...`.
 - `expert_sim [--trace F] --gib ...`, and `--calibrate`.
-- `cache_replay --slots N --readers R --piece MiB [--guess-oracle P] [--gpu-ms-layer MS]`. It uses N x 18.8 MB of
+- `pack [--out DIR] [--groups A-B] [--threads N] [--rev R]`, and `pack --check [--deep]`.
+- `cache_replay --slots N --readers R --piece MiB [--packed] [--latency REPS] [--guess-oracle P] [--gpu-ms-layer MS]`. It uses N x 18.8 MB of
   memory, so keep N at or below 1,000 for under 20 GB.
 
 ## 6. Not done
 
 - **Real route traces.** Everything in section 4 rests on calibrated synthetic routes. When `ref` or `engine` writes
   traces, rerun `expert_sim --trace`.
-- **The packed aligned copy** (section 2). It is designed but not written. It would remove the 0.4 to 0.7 ms move per
-  miss.
+- **The lone miss's last 0.3 to 0.5 ms** (1.9 ms in the cache against 1.65 ms for one bare read): not found yet.
+- **Dropping the experts from the checkpoint** (section 2): described, not run, as asked.
 - **The stall-time lookahead** (CUDA `STBL_SPEC`, `guess_front.cu`): running il + 1's front early on a second queue only
   to pick reads. That belongs to the engine and block; the store already settles such guesses.
 - **Accept-heat** (`accept_heat.h`, off by default upstream): subtracting counts of experts routed only by rejected
