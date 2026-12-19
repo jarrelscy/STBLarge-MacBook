@@ -6,6 +6,7 @@
 // bits (ushort). Weights stay in the checkpoint's formats: FP8 E4M3 bytes with UE8M0 scales per 32x32 block, BF16,
 // F32.
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 using namespace metal;
 
 // ---- number formats ----------------------------------------------------------------------------------------------
@@ -199,73 +200,6 @@ kernel void k_rms_norm(device const float *x [[buffer(0)]], device float *y [[bu
     }
 }
 
-// ---- dense projections (simple, correct; the linear module's GEMVs replace them) ---------------------------------
-
-struct LinArgs {
-    uint rows, k;         // per group: output rows and inputs (k a multiple of 32)
-    uint xstride, ystride;
-    uint n;               // positions (<= 16)
-    int round_out;        // bf16 output
-    uint group_rows;      // block-diagonal groups: rows [g*group_rows, ...) read x[g*k, ...); 0 = one group
-    uint total_rows;
-};
-
-// y[j][r] = sum_c W[r][c] * x[j][c] (* scale of block (r/32, c/32)); one simdgroup per output row, 16 bytes of weight
-// per lane per step, N positions at once (a compile-time count: the accumulators stay in registers). DT: 0 FP8 E4M3 +
-// UE8M0 scales, 1 BF16, 2 F32. x rows 16-byte aligned.
-template <int DT, int N>
-kernel void k_lin(device const uchar *w [[buffer(0)]], device const uchar *sc [[buffer(1)]],
-                  device const float *x [[buffer(2)]], device float *y [[buffer(3)]], constant LinArgs &a [[buffer(4)]],
-                  uint sg [[simdgroup_index_in_threadgroup]], uint tg [[threadgroup_position_in_grid]],
-                  uint lane [[thread_index_in_simdgroup]], uint nsg [[simdgroups_per_threadgroup]]) {
-    const uint r = tg * nsg + sg;
-    if (r >= a.total_rows) return;
-    const uint g = a.group_rows ? r / a.group_rows : 0;
-    x += g * a.k;
-    constexpr uint esz = DT == 0 ? 1 : (DT == 1 ? 2 : 4);
-    constexpr uint per = 16 / esz;  // values per lane per step
-    float acc[N];
-    for (int j = 0; j < N; j++) acc[j] = 0.0f;
-    device const uchar *wr = w + (size_t)r * a.k * esz;
-    device const uchar *sr = sc + (r / 32) * (a.k / 32);
-    for (uint c0 = lane * per; c0 < a.k; c0 += 32 * per) {
-        const uint2 r0 = *(device const uint2 *)(wr + (size_t)c0 * esz), r1 = *(device const uint2 *)(wr + (size_t)c0 * esz + 8);
-        float wv[per];
-        if (DT == 0) {
-            const uint u[4] = {r0.x, r0.y, r1.x, r1.y};
-            for (uint t = 0; t < 16; t++) wv[t] = e4m3_val(uchar((u[t / 4] >> (8 * (t % 4))) & 0xffu));
-        } else if (DT == 1) {
-            const uint u[4] = {r0.x, r0.y, r1.x, r1.y};
-            for (uint t = 0; t < 8; t++) wv[t] = bf16_val(ushort((u[t / 2] >> (16 * (t % 2))) & 0xffffu));
-        } else {
-            wv[0] = as_type<float>(r0.x), wv[1] = as_type<float>(r0.y), wv[2] = as_type<float>(r1.x), wv[3] = as_type<float>(r1.y);
-        }
-        const float s = DT == 0 ? e8m0_val(sr[c0 / 32]) : 1.0f;
-        for (int j = 0; j < N; j++) {
-            device const float4 *xj = (device const float4 *)(x + j * a.xstride + c0);
-            float d = 0.0f;
-            for (uint t = 0; t < per / 4; t++) {
-                const float4 xv = xj[t];
-                d += wv[4 * t] * xv.x + wv[4 * t + 1] * xv.y + wv[4 * t + 2] * xv.z + wv[4 * t + 3] * xv.w;
-            }
-            acc[j] += d * s;
-        }
-    }
-    for (int j = 0; j < N; j++) {
-        const float v = simd_sum(acc[j]);
-        if (lane == 0) y[j * a.ystride + r] = a.round_out ? bf16r(v) : v;
-    }
-}
-#define LIN_INST(DT, NAME, N) template [[host_name(NAME #N)]] kernel void k_lin<DT, N>(device const uchar *, device const uchar *, \
-    device const float *, device float *, constant LinArgs &, uint, uint, uint, uint);
-#define LIN_ALL(DT, NAME) LIN_INST(DT, NAME, 1) LIN_INST(DT, NAME, 2) LIN_INST(DT, NAME, 3) LIN_INST(DT, NAME, 4) \
-    LIN_INST(DT, NAME, 5) LIN_INST(DT, NAME, 6) LIN_INST(DT, NAME, 7) LIN_INST(DT, NAME, 8) LIN_INST(DT, NAME, 9) \
-    LIN_INST(DT, NAME, 10) LIN_INST(DT, NAME, 11) LIN_INST(DT, NAME, 12) LIN_INST(DT, NAME, 13) LIN_INST(DT, NAME, 14) \
-    LIN_INST(DT, NAME, 15) LIN_INST(DT, NAME, 16)
-LIN_ALL(0, "k_lin_fp8_")
-LIN_ALL(1, "k_lin_bf16_")
-LIN_ALL(2, "k_lin_f32_")
-
 // ---- compressor ----------------------------------------------------------------------------------------------------
 
 struct CompArgs {
@@ -326,38 +260,64 @@ struct IdxArgs {
     int pos0, ratio;     // row j sees (pos0 + j + 1) / ratio keys
     uint sstride;        // floats between rows of the score scratch
     float wscale;        // weights_proj output scale (index_head_dim^-0.5 * n_heads^-0.5)
+    uint steps;          // 16-key steps per threadgroup
 };
 // score[j][t] = bf16(sum_h bf16(relu(bf16(q_h . k_t)) * w_h)), w_h = bf16(bf16(proj_h) * wscale): the official
-// einsum in bf16, relu, * weights, sum over heads. One thread per key t; row j's q (heads x dim) in threadgroup memory.
+// einsum in bf16, relu, * weights, sum over heads. The dot products on simdgroup matrices: each simdgroup takes 8 keys
+// (staged as floats) against the 32 heads' q (threadgroup memory), S^T [8 keys][32 heads] in four 8x8 tiles over the 128
+// dims; then lane h takes head h of each key and the simdgroup sums the heads. 2 simdgroups, 16 keys a step, `steps`
+// steps per threadgroup; grid (ceil(max n / (16 steps)), n). heads == 32, dim == 128.
 kernel void k_index_score(device const float *q [[buffer(0)]], device const ushort *keys [[buffer(1)]],
                           device const float *w [[buffer(2)]], device float *score [[buffer(3)]],
                           constant IdxArgs &a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
-                          uint tid [[thread_index_in_threadgroup]], uint2 ntv [[threads_per_threadgroup]]) {
-    const uint nt = ntv.x;
-    threadgroup float4 qs[32 * 128 / 4];
-    threadgroup float ws[32];
+                          uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint QS = 132;             // padded strides: rows of 128 floats would share banks
+    threadgroup float qs[32 * QS];       // [head][d]
+    threadgroup float ks[16 * QS];       // [key][d] of this step
+    threadgroup float st[2][8 * 33];     // per simdgroup: [key][head]
     const uint j = tg.y;
     const uint n = uint((a.pos0 + int(j) + 1) / a.ratio);
-    const uint t = tg.x * nt + tid;
-    if (tg.x * nt >= n) return;
-    device const float4 *qj = (device const float4 *)(q + j * a.heads * a.dim);
-    for (uint i = tid; i < a.heads * a.dim / 4; i += nt) qs[i] = qj[i];
-    for (uint i = tid; i < a.heads; i += nt) ws[i] = bf16r(w[j * a.heads + i] * a.wscale);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (t >= n) return;
-    device const ushort *kr = keys + (size_t)t * a.dim;
-    float acc[32];
-    for (uint h = 0; h < 32; h++) acc[h] = 0.0f;
-    const uint d4 = a.dim / 4;
-    for (uint c = 0; c < d4; c++) {
-        const uint2 raw = *(device const uint2 *)(kr + 4 * c);
-        const float4 kv = float4(bf16_val(ushort(raw.x & 0xffffu)), bf16_val(ushort(raw.x >> 16)),
-                                 bf16_val(ushort(raw.y & 0xffffu)), bf16_val(ushort(raw.y >> 16)));
-        for (uint h = 0; h < 32; h++) acc[h] += dot(qs[h * d4 + c], kv);  // heads == 32 (checked at create)
+    const uint k0 = tg.x * 16 * a.steps;
+    if (k0 >= n) return;
+    device const float *qj = q + j * 32 * 128;
+    for (uint i = tid; i < 32 * 128; i += 64) qs[(i / 128) * QS + i % 128] = qj[i];
+    const float wh = bf16r(w[j * 32 + lane] * a.wscale);
+    for (uint step = 0; step < a.steps; step++) {
+        const uint kb = k0 + step * 16;
+        if (kb >= n) break;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < 16 * 128 / 4; i += 64) {  // 4 values a thread a turn
+            const uint key = kb + (4 * i) / 128, d = (4 * i) % 128;
+            float4 v = 0.0f;
+            if (key < n) {
+                const uint2 raw = *(device const uint2 *)(keys + (size_t)key * 128 + d);
+                v = float4(bf16_val(ushort(raw.x & 0xffffu)), bf16_val(ushort(raw.x >> 16)), bf16_val(ushort(raw.y & 0xffffu)),
+                           bf16_val(ushort(raw.y >> 16)));
+            }
+            *(threadgroup float4 *)(ks + ((4 * i) / 128) * QS + d) = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 acc[4];
+        for (uint t = 0; t < 4; t++) acc[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        for (uint d = 0; d < 128; d += 8) {
+            simdgroup_float8x8 ka;
+            simdgroup_load(ka, ks + sg * 8 * QS + d, QS);
+            for (uint t = 0; t < 4; t++) {
+                simdgroup_float8x8 qb;
+                simdgroup_load(qb, qs + t * 8 * QS + d, QS, ulong2(0, 0), true);  // q^T [d][heads]
+                simdgroup_multiply_accumulate(acc[t], ka, qb, acc[t]);
+            }
+        }
+        for (uint t = 0; t < 4; t++) simdgroup_store(acc[t], st[sg] + t * 8, 33);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint r = 0; r < 8; r++) {
+            const uint key = kb + sg * 8 + r;
+            const float term = bf16r(max(bf16r(st[sg][r * 33 + lane]), 0.0f) * wh);
+            const float sum = simd_sum(term);
+            if (lane == 0 && key < n) score[j * a.sstride + key] = bf16r(sum);
+        }
     }
-    float s = 0.0f;
-    for (uint h = 0; h < 32; h++) s += bf16r(max(bf16r(acc[h]), 0.0f) * ws[h]);
-    score[j * a.sstride + t] = bf16r(s);
 }
 
 // ---- top-k (the indexer's picks, the candidate blocks) ------------------------------------------------------------------
@@ -553,36 +513,49 @@ inline uint attn_count(constant AttnArgs &a, int pos, thread uint &nwin) {
     return nwin + np;
 }
 
-// Scores sc[j][h][t] = scale * q[j][h] . kv(t) for 8 heads per threadgroup; each simdgroup takes 4 list entries
-// (lanes over d, 16 values each). grid (ceil(lmax / 32), heads / 8, n), 256 threads.
+// Raw scores sc[j][h][t] = q[j][h] . kv(t) (the scale is applied by k_attn_soft) on simdgroup matrices: a threadgroup
+// stages 8 list entries as floats and each of its 4 simdgroups takes 16 heads: S [16 heads][8 entries] over the 512
+// dims, q read as 8x8 tiles from device memory. grid (ceil(count / 8), 1, n), 128 threads.
 kernel void k_attn_scores(device const float *q [[buffer(0)]], device const ushort *win [[buffer(1)]],
                           device const ushort *comp [[buffer(2)]], device const int *picks [[buffer(3)]],
                           device float *sc [[buffer(4)]], constant AttnArgs &a [[buffer(5)]],
                           uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                          uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float qs[8 * 512];
-    const uint j = tg.z, h0 = tg.y * 8;
+                          uint sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint KS = 516;  // padded stride (512 floats would put the 8 rows in one bank)
+    threadgroup float ks[8 * KS];
+    const uint j = tg.z, t0 = tg.x * 8;
     const int pos = a.pos0 + int(j);
     uint nwin;
     const uint cnt = attn_count(a, pos, nwin);
-    if (tg.x * 32 >= cnt) return;
-    device const float *qj = q + ((size_t)j * a.heads + h0) * a.d;
-    for (uint i = tid; i < 8 * a.d; i += 256) qs[i] = qj[i];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t0 >= cnt) return;
     device const int *pk = picks + j * a.pstride;
-    for (uint e = 0; e < 4; e++) {
-        const uint t = tg.x * 32 + sg * 4 + e;
-        if (t >= cnt) break;
-        device const ushort *r = attn_row(a, win, comp, pk, pos, nwin, t);
-        float kv[16];
-        for (uint c = 0; c < 16; c++) kv[c] = bf16_val(r[lane + 32 * c]);
-        for (uint hh = 0; hh < 8; hh++) {
-            float p = 0.0f;
-            for (uint c = 0; c < 16; c++) p += qs[hh * 512 + lane + 32 * c] * kv[c];
-            p = simd_sum(p);
-            if (lane == 0) sc[((size_t)j * a.heads + h0 + hh) * a.lmax + t] = p * a.scale;
+    for (uint e = 0; e < 8; e++) {
+        const uint t = t0 + e;
+        for (uint i = tid; i < 512 / 4; i += 128) {
+            float4 v = 0.0f;
+            if (t < cnt) {
+                device const ushort *r = attn_row(a, win, comp, pk, pos, nwin, t);
+                const uint2 raw = *(device const uint2 *)(r + 4 * i);
+                v = float4(bf16_val(ushort(raw.x & 0xffffu)), bf16_val(ushort(raw.x >> 16)), bf16_val(ushort(raw.y & 0xffffu)),
+                           bf16_val(ushort(raw.y >> 16)));
+            }
+            *(threadgroup float4 *)(ks + e * KS + 4 * i) = v;
         }
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device const float *qj = q + ((size_t)j * a.heads + sg * 16) * a.d;
+    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f), acc1 = acc0;
+    for (uint d = 0; d < 512; d += 8) {
+        simdgroup_float8x8 kb, q0, q1;
+        simdgroup_load(kb, ks + d, KS, ulong2(0, 0), true);  // kv^T [d][entries]
+        simdgroup_load(q0, qj + d, 512);
+        simdgroup_load(q1, qj + 8 * 512 + d, 512);
+        simdgroup_multiply_accumulate(acc0, q0, kb, acc0);
+        simdgroup_multiply_accumulate(acc1, q1, kb, acc1);
+    }
+    device float *o = sc + ((size_t)j * a.heads + sg * 16) * a.lmax + t0;
+    simdgroup_store(acc0, o, a.lmax);
+    simdgroup_store(acc1, o + 8 * a.lmax, a.lmax);
 }
 
 // Softmax with the sink, as official sparse_attn_kernel does it: the list in blocks of 64 (the official list: the 128
@@ -600,6 +573,8 @@ kernel void k_attn_soft(device float *sc [[buffer(0)]], device const float *sink
     const uint off = a.window - nwin;  // list entry t is entry t + off of the official list
     const uint nblk = (off + cnt + 63) / 64;
     device float *sh = sc + ((size_t)j * a.heads + h) * a.lmax;
+    for (uint t = lane; t < cnt; t += 32) sh[t] = sh[t] * a.scale;  // acc_s *= scale
+    simdgroup_barrier(mem_flags::mem_device);
     float mb[16];
     float m = -1e30f;
     for (uint b = 0; b < nblk; b++) {
@@ -617,58 +592,76 @@ kernel void k_attn_soft(device float *sc [[buffer(0)]], device const float *sink
         sum += e * f;
         sh[t] = bf16r(e) * f;
     }
+    for (uint t = cnt + lane; t < (cnt + 63) / 64 * 64; t += 32) sh[t] = 0.0f;  // k_attn_pv reads blocks of 64
     sum = simd_sum(sum);
     if (lane == 0) den[j * a.heads + h] = sum + exp(sink[h] - m);
 }
 
-// The weighted sum of the rows over a quarter of the list: part[j][q][h][i] = sum_t p_t v_t[i] for t in quarter q.
-// 4 heads x 128 dims per threadgroup of 128 threads; grid (d / 128, heads / 4, 4 n).
+// The weighted sum of the rows over chunk c of 64 list entries, on simdgroup matrices: part[j][c][h][i] = sum_t p_t v_t[i]
+// for t in the chunk. A threadgroup stages the chunk's rows for 64 dims as floats; each of its 4 simdgroups takes 16
+// heads: O [16 heads][64 dims] += P [16][8] V [8][64] per 8 entries, P read from the probabilities (zero past the count).
+// grid (d / 64, ceil(count / 64), n), 128 threads.
 kernel void k_attn_pv(device const float *sc [[buffer(0)]], device const ushort *win [[buffer(1)]],
                       device const ushort *comp [[buffer(2)]], device const int *picks [[buffer(3)]],
                       device float *part [[buffer(4)]], constant AttnArgs &a [[buffer(5)]],
-                      uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float4 pr[160];
-    threadgroup uint rowoff[160];
-    const uint j = tg.z / 4, q = tg.z % 4, h0 = tg.y * 4, i = tg.x * 128 + tid;
+                      uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                      uint sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint VS = 68;  // padded stride
+    threadgroup float vs[64 * VS];  // [entry][dim]
+    const uint j = tg.z, c = tg.y, i0 = tg.x * 64, t0 = c * 64;
     const int pos = a.pos0 + int(j);
     uint nwin;
     const uint cnt = attn_count(a, pos, nwin);
-    const uint len = (cnt + 3) / 4, t0 = q * len, t1 = min(cnt, t0 + len);
-    device const float *s = sc + ((size_t)j * a.heads + h0) * a.lmax;
+    if (t0 >= cnt) return;
     device const int *pk = picks + j * a.pstride;
-    for (uint t = t0 + tid; t < t1; t += 128) {
-        pr[t - t0] = float4(s[t], s[a.lmax + t], s[2 * a.lmax + t], s[3 * a.lmax + t]);
-        rowoff[t - t0] = t < nwin ? (uint(pos - int(nwin) + 1 + int(t)) % a.ring) * a.d : uint(pk[t - nwin]) * a.d;
+    for (uint i = tid; i < 64 * 16; i += 128) {  // 64 entries x 16 float4
+        const uint e = i / 16, d4 = i % 16, t = t0 + e;
+        float4 v = 0.0f;
+        if (t < cnt) {
+            device const ushort *r = attn_row(a, win, comp, pk, pos, nwin, t) + i0 + 4 * d4;
+            const uint2 raw = *(device const uint2 *)r;
+            v = float4(bf16_val(ushort(raw.x & 0xffffu)), bf16_val(ushort(raw.x >> 16)), bf16_val(ushort(raw.y & 0xffffu)),
+                       bf16_val(ushort(raw.y >> 16)));
+        }
+        *(threadgroup float4 *)(vs + e * VS + 4 * d4) = v;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float4 acc = 0.0f;
-    uint t = t0;
-    const uint w1 = min(t1, max(t0, nwin));  // window rows t0 .. w1 - 1, then compressed rows
-    for (; t + 8 <= w1; t += 8) {
-        float v[8];
-        for (uint u = 0; u < 8; u++) v[u] = bf16_val(win[rowoff[t - t0 + u] + i]);
-        for (uint u = 0; u < 8; u++) acc += pr[t - t0 + u] * v[u];
+    simdgroup_float8x8 acc[2][8];
+    for (uint r = 0; r < 2; r++)
+        for (uint k = 0; k < 8; k++) acc[r][k] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    device const float *p = sc + ((size_t)j * a.heads + sg * 16) * a.lmax + t0;
+    for (uint e = 0; e < 64; e += 8) {
+        simdgroup_float8x8 p0, p1;
+        simdgroup_load(p0, p + e, a.lmax);
+        simdgroup_load(p1, p + 8 * a.lmax + e, a.lmax);
+        for (uint k = 0; k < 8; k++) {
+            simdgroup_float8x8 vb;
+            simdgroup_load(vb, vs + e * VS + k * 8, VS);
+            simdgroup_multiply_accumulate(acc[0][k], p0, vb, acc[0][k]);
+            simdgroup_multiply_accumulate(acc[1][k], p1, vb, acc[1][k]);
+        }
     }
-    for (; t < w1; t++) acc += pr[t - t0] * bf16_val(win[rowoff[t - t0] + i]);
-    for (; t + 8 <= t1; t += 8) {
-        float v[8];
-        for (uint u = 0; u < 8; u++) v[u] = bf16_val(comp[rowoff[t - t0 + u] + i]);
-        for (uint u = 0; u < 8; u++) acc += pr[t - t0 + u] * v[u];
+    device float *o = part + (((size_t)j * 10 + c) * a.heads + sg * 16) * a.d + i0;
+    for (uint k = 0; k < 8; k++) {
+        simdgroup_store(acc[0][k], o + k * 8, a.d);
+        simdgroup_store(acc[1][k], o + 8 * a.d + k * 8, a.d);
     }
-    for (; t < t1; t++) acc += pr[t - t0] * bf16_val(comp[rowoff[t - t0] + i]);
-    device float *o = part + (((size_t)j * 4 + q) * a.heads + h0) * a.d + i;
-    o[0] = acc.x, o[a.d] = acc.y, o[2 * a.d] = acc.z, o[3 * a.d] = acc.w;
 }
 
-// o[j][h] = act_quant(rope^-1(bf16((part_0 + part_1 + part_2 + part_3) / den[j][h]))): the attention's output, its RoPE
+// o[j][h] = act_quant(rope^-1(bf16((part_0 + part_1 + ...) / den[j][h]))): the attention's output (the chunks' partial
+// sums in chunk order), its RoPE
 // removed at the row's position and FP8 per 32 (official: o, apply_rotary_emb(inverse), act_quant before wo_a).
 // One threadgroup of d threads per (head, row).
 kernel void k_attn_comb(device const float *part [[buffer(0)]], device const float *den [[buffer(1)]],
                         device float *out [[buffer(2)]], constant AttnArgs &a [[buffer(3)]], device const float *table [[buffer(4)]],
                         uint2 tg [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]]) {
     const uint h = tg.x, j = tg.y, hd = a.heads * a.d;
-    device const float *p = part + (size_t)j * 4 * hd + h * a.d + i;
-    float v = bf16r((((p[0] + p[hd]) + p[2 * hd]) + p[3 * hd]) / den[j * a.heads + h]);
+    uint nwin;
+    const uint chunks = (attn_count(a, a.pos0 + int(j), nwin) + 63) / 64;
+    device const float *p = part + (size_t)j * 10 * hd + h * a.d + i;
+    float acc = p[0];
+    for (uint c = 1; c < chunks; c++) acc += p[c * hd];
+    float v = bf16r(acc / den[j * a.heads + h]);
     v = rope_quant_val(v, i, a.d, a.rope, table, a.pos0 + int(j), 1, QM_FP8);
     out[(size_t)j * hd + h * a.d + i] = v;
 }

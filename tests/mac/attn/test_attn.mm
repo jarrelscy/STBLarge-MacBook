@@ -748,12 +748,18 @@ static void test_api() {
         for (int il = 0; il < L; il++)
             for (int i = 0; i < H; i++) X[((size_t)p * L + il) * H + i] = ref::bf16(r.normal() * (il < 3 ? norm[il][i] : 1.0f));
     // one forward of n rows at pos (rows j >= k get other inputs); outputs [L][n][H]
+    id<MTLBuffer> xq_buf = ctx_alloc(g_ctx, (size_t)8 * H * 4);
+    bool use_xq = false;  // hand attn the FP8 input (as block's fp8_input) instead of letting it quantize
     auto fwd = [&](int pos, int n, int k, std::vector<float> &outs) {
         outs.assign((size_t)L * n * H, 0.f);
         for (int il = 0; il < L; il++) {  // a step per layer here, to read each layer's output
             float *x = (float *)[acts.xn contents];
             for (int j = 0; j < n; j++)
                 for (int i = 0; i < H; i++) x[(size_t)j * H + i] = j < k ? X[((size_t)(pos + j) * L + il) * H + i] : ref::bf16(r.normal());
+            if (use_xq) {
+                memcpy([xq_buf contents], x, (size_t)n * H * 4);
+                ref::act_quant_fp8((float *)[xq_buf contents], n * H);
+            }
             Step s = step_begin(g_ctx);
             A::forward(a, s, il, pos, n, acts);
             step_run(s);
@@ -806,6 +812,19 @@ static void test_api() {
         printf("  save at %d (%.2f MB), reset, restore: the next forward's 40 outputs differ in %zu of %zu values\n", saved_pos,
                saved.size() / 1e6, cm.ndiff, cm.n);
         CHECK(cm.ndiff == 0, "api: restore");
+        // the same forward again with the FP8 input handed in (block's fp8_input): the same outputs
+        Step s = step_begin(g_ctx);
+        A::rollback(a, s, 0);
+        step_run(s);
+        use_xq = true;
+        A::set_fp8_input(a, xq_buf);
+        std::vector<float> with_xq;
+        fwd(saved_pos, 1, 1, with_xq);
+        A::set_fp8_input(a, nil);
+        use_xq = false;
+        const Cmp c2 = compare(with_xq.data(), after_save.data(), with_xq.size());
+        printf("  with the FP8 input handed in (set_fp8_input): %zu of %zu values differ\n", c2.ndiff, c2.n);
+        CHECK(c2.ndiff == 0, "api: fp8 input");
     }
     for (auto *p : rw) delete p;
     A::unload(a);

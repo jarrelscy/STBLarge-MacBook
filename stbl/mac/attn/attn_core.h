@@ -70,7 +70,9 @@ void attn_set_layer(AttnModule *m, int layer, const AttnLayerWeights &w);
 // the attention input after attn_norm), out [n][hidden] float (bf16 values). Writes the layer's caches at positions
 // pos .. pos + n - 1. Row j's result is what a decode of position pos + j computes after rows 0 .. j - 1.
 void attn_encode(AttnModule *m, id<MTLComputeCommandEncoder> enc, int layer, int pos, int n, id<MTLBuffer> x,
-                 size_t x_off, id<MTLBuffer> out, size_t out_off);
+                 size_t x_off, id<MTLBuffer> out, size_t out_off, id<MTLBuffer> xq = nil, size_t xq_off = 0);
+// xq (optional): act_quant(x) per 32 already computed (block's fp8_input, the same official act_quant of the same rows):
+// wq_a and wkv read it instead of a quantization here.
 
 // Every cache is addressed by absolute position, and no row of a position at or after pos is read by a later
 // position before being written again, so going back to pos needs no copy: the next call just passes pos. This
@@ -87,8 +89,7 @@ size_t attn_resident_bytes(const AttnModule *m);
 // The pieces, for tests and for other modules (each encodes into enc).
 struct AttnBuf { id<MTLBuffer> buf; size_t off; };
 // y[n][rows] = W x (W FP8 with scales, BF16 or F32; x already FP8-quantized for FP8 W); groups > 1: block-diagonal
-// (group g's rows read x[g * k ..]). The one place the projections go through: the linear module's kernels swap in
-// here.
+// (group g's rows read x[g * k ..]). The one place the projections go through: the linear module's GEMVs.
 void attn_linear(AttnModule *m, id<MTLComputeCommandEncoder> enc, const AttnTensor &w, const AttnTensor &s, int rows,
                  int k, int groups, AttnBuf x, size_t xstride, AttnBuf y, size_t ystride, int n, bool round_out);
 void attn_act_quant_fp8(AttnModule *m, id<MTLComputeCommandEncoder> enc, AttnBuf src, AttnBuf dst, int count);
