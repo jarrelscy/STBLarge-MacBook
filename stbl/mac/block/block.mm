@@ -7,7 +7,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #import "block/kernels.h"
@@ -39,6 +41,18 @@ struct Block {
     ModelCfg cfg;
     std::vector<Layer> L;
     id<MTLBuffer> embed, onorm, head;
+    // The embedding off the GPU (default; STBL_MAC_EMBED_RESIDENT=1: the whole table resident, 1.32 GB): each call's rows
+    // are copied into a ring of small staging sets, from a host cache of rows the checkpoint fills (embed_rows)
+    struct EmbedRows {
+        st::Model *ck = nullptr;
+        const st::Tensor *t = nullptr;
+        id<MTLBuffer> stage = nil, idx = nil;  // kSets sets of kRows rows; idx: 0 .. kRows - 1
+        int next = 0;
+        std::vector<uint16_t> pool;           // host rows, kCache of them
+        std::unordered_map<int, int> where;   // token -> row of pool
+        std::mutex mu;
+        static constexpr int kSets = 16, kRows = 64, kCache = 8192;
+    } er;
     BlkHeadScreen hs;
     bool screen = false, rank_sum = false;
     // the forward's state between calls, and scratch
@@ -168,7 +182,26 @@ Block *load(Ctx *c, st::Model *k, const ModelCfg &cfg, std::string &err) {
         l.w3 = {B(ld.get(s + "w3.weight", DType::F8_E4M3, {I, D})), B(ld.get(s + "w3.scale", DType::F8_E8M0, {I / 32, D / 32})), (int)I, (int)D};
         l.w2 = {B(ld.get(s + "w2.weight", DType::F8_E4M3, {D, I})), B(ld.get(s + "w2.scale", DType::F8_E8M0, {D / 32, I / 32})), (int)D, (int)I};
     }
-    b->embed = ld.get("embed.weight", DType::BF16, {V, D});
+    if (const char *r = getenv("STBL_MAC_EMBED_RESIDENT"); r && atoi(r)) {
+        b->embed = ld.get("embed.weight", DType::BF16, {V, D});
+    } else {
+        b->embed = nil;
+        b->er.ck = k, b->er.t = k->find("embed.weight");
+        if (!b->er.t) {
+            err = "block: tensor embed.weight not in the checkpoint";
+            unload(b);
+            return nullptr;
+        }
+        if (b->er.t->dtype != DType::BF16 || b->er.t->nbytes != (uint64_t)V * D * 2) {
+            err = "block: unexpected embed.weight";
+            unload(b);
+            return nullptr;
+        }
+        b->er.stage = scratch(b, (size_t)Block::EmbedRows::kSets * Block::EmbedRows::kRows * D * 2);
+        b->er.idx = scratch(b, Block::EmbedRows::kRows * 4);
+        for (int i = 0; i < Block::EmbedRows::kRows; i++) ((int *)b->er.idx.contents)[i] = i;
+        b->er.pool.resize((size_t)Block::EmbedRows::kCache * D);
+    }
     b->onorm = ld.get("norm.weight", DType::BF16, {D});
     b->head = ld.get("head.weight", DType::BF16, {V, D});
     if (!ld.run()) {
@@ -234,7 +267,42 @@ size_t resident_bytes(const Block *b) { return b->bytes; }
 
 static id<MTLComputeCommandEncoder> enc(Step &s) { return step_encoder(s); }
 
-void embed(Block *b, Step &s, const Acts &a, int n) { blk_embed(b->k, enc(s), B(b->embed), B(a.tokens), B(a.h), B(b->s->pre_mix), n); }
+id<MTLBuffer> embed_rows(Block *b, const int *tokens, int n, size_t *off) {
+    auto &r = b->er;
+    if (!r.t) throw std::runtime_error("block: the embedding is resident (embed_buffer)");
+    if (n > Block::EmbedRows::kRows) throw std::runtime_error("block: embed_rows: more rows than a staging set");
+    const size_t D = b->cfg.dim, rb = D * 2;
+    std::lock_guard<std::mutex> g(r.mu);
+    const int set = r.next;
+    r.next = (r.next + 1) % Block::EmbedRows::kSets;
+    *off = (size_t)set * Block::EmbedRows::kRows * rb;
+    uint8_t *dst = (uint8_t *)r.stage.contents + *off;
+    for (int j = 0; j < n; j++) {
+        const int tok = tokens[j];
+        if (tok < 0 || tok >= b->cfg.vocab) throw std::runtime_error("block: embed_rows: token out of range");
+        auto it = r.where.find(tok);
+        int row;
+        if (it != r.where.end()) {
+            row = it->second;
+        } else {
+            if ((int)r.where.size() >= Block::EmbedRows::kCache) r.where.clear();  // full: start over (an answer uses few)
+            row = (int)r.where.size();
+            std::string e;
+            if (!r.ck->read(*r.t, r.pool.data() + (size_t)row * D, (uint64_t)tok * rb, rb, &e))
+                throw std::runtime_error("block: embedding row: " + e);
+            r.where[tok] = row;
+        }
+        memcpy(dst + (size_t)j * rb, r.pool.data() + (size_t)row * D, rb);
+    }
+    return r.stage;
+}
+
+void embed(Block *b, Step &s, const Acts &a, int n) {
+    if (b->embed) return blk_embed(b->k, enc(s), B(b->embed), B(a.tokens), B(a.h), B(b->s->pre_mix), n);
+    size_t off = 0;
+    id<MTLBuffer> rows = embed_rows(b, (const int *)a.tokens.contents, n, &off);
+    blk_embed(b->k, enc(s), BlkBuf{rows, off}, B(b->er.idx), B(a.h), B(b->s->pre_mix), n);
+}
 
 void attn_in(Block *b, Step &s, int il, const Acts &a, int n) {
     const Layer &l = b->L[il];

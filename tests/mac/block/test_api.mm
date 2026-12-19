@@ -248,7 +248,19 @@ int main(int argc, char **argv) {
         // 4) linear's kernels (the default) against this module's own (STBL_MAC_BLOCK_OWN=1) on the same forward: the
         // shared expert and the head differ only in FP32 summation order, so the routes and the greedy tokens agree except
         // where a sum sits on a BF16 / ranking boundary. Also the embedding accessor.
-        T.check(block::embed_buffer(b).length == (size_t)V * D * 2, "embed_buffer: embed.weight, BF16 vocab x dim");
+        {  // the embedding is not resident by default: embed_rows gives the checkpoint's rows
+            T.check(block::embed_buffer(b) == nil, "embed_buffer: nil (the table is not resident)");
+            const int tk[3] = {7, 1234, (int)V - 1};
+            size_t off = 0;
+            id<MTLBuffer> rb = block::embed_rows(b, tk, 3, &off);
+            std::vector<uint8_t> want((size_t)D * 2);
+            bool same = true;
+            for (int j = 0; j < 3; j++) {
+                same = same && ck.read(ck.need("embed.weight"), want.data(), (uint64_t)tk[j] * D * 2, D * 2) &&
+                       !memcmp(want.data(), (const uint8_t *)rb.contents + off + (size_t)j * D * 2, D * 2);
+            }
+            T.check(same, "embed_rows: the checkpoint's rows of tokens 7, 1234, vocab - 1");
+        }
         setenv("STBL_MAC_BLOCK_OWN", "1", 1);
         block::Block *b2 = block::load(c, &ck, cfg, err);
         unsetenv("STBL_MAC_BLOCK_OWN");

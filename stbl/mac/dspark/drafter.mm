@@ -132,6 +132,9 @@ struct Drafter::Impl {
     Lin main_proj, head8;
     id<MTLBuffer> main_norm, norm_last, mk_embed, mk_head, embed;
     size_t embed_off = 0;  // bytes (a shared table's place in its buffer)
+    Drafter::EmbedRows embed_rows;  // no table: each call's rows from the engine (set_embed_rows)
+    bool rows_mode = false;
+    id<MTLBuffer> eidx;  // 0 .. 63: the staged rows' indices
     bool embed_shared = false;
     std::vector<float> conf_w;
     std::unique_ptr<SlotLayout> slot;
@@ -512,8 +515,16 @@ struct Drafter::Impl {
             for (int k = 0; k < c.hc; k++) pm[j * c.hc + k] = k == 0 ? 1.f : 0.f;
         rope_table(cs, r0, n);
         const uint32_t a2[2] = {(uint32_t)c.hc, (uint32_t)c.dim};
-        [e setBuffer:embed offset:embed_off atIndex:0];
-        [e setBuffer:toks offset:0 atIndex:1];
+        if (rows_mode) {
+            if (!embed_rows) throw std::runtime_error("dspark: no embedding rows (set_embed_rows)");
+            size_t off = 0;
+            id<MTLBuffer> rb = embed_rows(tk, n, &off);
+            [e setBuffer:rb offset:off atIndex:0];
+            [e setBuffer:eidx offset:0 atIndex:1];
+        } else {
+            [e setBuffer:embed offset:embed_off atIndex:0];
+            [e setBuffer:toks offset:0 atIndex:1];
+        }
         [e setBuffer:h offset:0 atIndex:2];
         [e setBytes:a2 length:8 atIndex:3];
         grid_th(e, P("embed"), MTLSizeMake(c.dim, n, 1));
@@ -946,7 +957,8 @@ std::unique_ptr<Drafter> Drafter::open(const std::string &dir, int ctx) {
 }
 
 std::unique_ptr<Drafter> Drafter::open(const TensorSource &source, const Config &cfg, int ctx, id<MTLDevice> dev, id<MTLCommandQueue> q,
-                                       const std::string &metal, id<MTLBuffer> embed, size_t embed_off, bool stream) {
+                                       const std::string &metal, id<MTLBuffer> embed, size_t embed_off, bool stream,
+                                       bool embed_rows) {
     std::unique_ptr<Drafter> d(new Drafter());
     Impl &I = *d->p_;
     I.c = cfg;
@@ -1034,7 +1046,11 @@ std::unique_ptr<Drafter> Drafter::open(const TensorSource &source, const Config 
             else I.conf_w[i] = bf16_to_f32((uint16_t)(raw[2 * i] | raw[2 * i + 1] << 8));
         }
     }
-    if (embed) {  // the block module's table
+    if (embed_rows) {  // no table: the engine's rows per call
+        I.rows_mode = true;
+        I.eidx = [I.dev newBufferWithLength:64 * 4 options:MTLResourceStorageModeShared];
+        for (int i = 0; i < 64; i++) ((int *)I.eidx.contents)[i] = i;
+    } else if (embed) {  // the block module's table
         if ([embed length] < embed_off + (size_t)c.vocab * c.dim * 2) throw std::runtime_error("dspark: the shared embedding is too short");
         I.embed = embed, I.embed_off = embed_off, I.embed_shared = true;
     } else {
@@ -1044,7 +1060,7 @@ std::unique_ptr<Drafter> Drafter::open(const TensorSource &source, const Config 
     }
     I.head8 = quant_head(I, f);
     finish_setup(I);
-    if (!I.stream) warm_up(*d);  // streamed: the expert store opens after the drafter
+    if (!I.stream && !I.rows_mode) warm_up(*d);  // streamed: the expert store opens after the drafter
     return d;
 }
 
@@ -1135,6 +1151,7 @@ int Drafter::pos() const { return p_->pos; }
 size_t Drafter::resident_bytes() const { return p_->resident; }
 bool Drafter::streams() const { return p_->stream; }
 void Drafter::set_server(ExpertServer *s) { p_->server = s; }
+void Drafter::set_embed_rows(EmbedRows f) { p_->embed_rows = std::move(f); }
 bool Drafter::shares_embedding() const { return p_->embed_shared; }
 uint64_t Drafter::expert_slot_bytes() const { return p_->slot->bytes; }
 Drafter::ExpertOffsets Drafter::expert_offsets() const {

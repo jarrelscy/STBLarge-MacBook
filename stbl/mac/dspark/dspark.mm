@@ -143,7 +143,12 @@ Dspark *load(const Modules &m, std::string &err) {
             if (const char *v = getenv("DSPARK_OWN_EMBED"); v && v[0] && atoi(v)) emb = nil;
             // in the engine (it gives its routes; the expert store opens after the drafter) the routed experts are streamed
             // through the store by default (DSPARK_STREAM=0: resident, 6.7 GiB more fixed and that much less cache)
-            x->d = Drafter::open(src, c, ctx, m.ctx->dev, m.ctx->queue, embedded_source(), emb, 0, m.routes != nullptr);
+            const bool rows = m.block && !block::embed_buffer(m.block) && !(getenv("DSPARK_OWN_EMBED") && atoi(getenv("DSPARK_OWN_EMBED")));
+            x->d = Drafter::open(src, c, ctx, m.ctx->dev, m.ctx->queue, embedded_source(), emb, 0, m.routes != nullptr, rows);
+            if (rows) {
+                block::Block *bk = m.block;
+                x->d->set_embed_rows([bk](const int *t, int n, size_t *off) { return block::embed_rows(bk, t, n, off); });
+            }
         }
         // the rule's switches as the CUDA engine reads them (core/engine_load.cu): STBL_CONF_MARGIN (1), STBL_CONF_DYN_VER (1;
         // STBL_CONF_PRICE its older name)

@@ -38,6 +38,7 @@ using namespace stbl::mac;
 // the block module is not linked here (Modules::block stays null): its embedding accessor's stand-in
 namespace stbl::mac::block {
 id<MTLBuffer> embed_buffer(const Block *) { return nil; }
+id<MTLBuffer> embed_rows(Block *, const int *, int, size_t *) { return nil; }
 }  // namespace stbl::mac::block
 
 static int g_fail = 0;

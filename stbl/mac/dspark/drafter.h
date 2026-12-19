@@ -12,6 +12,7 @@
 // The drafter's state is the window ring of each block (positions < pos, written lazily at the next draft from the kept
 // rows' features: positions a rollback drops never enter it), so rollback is only a position.
 #pragma once
+#include <functional>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -90,7 +91,8 @@ class Drafter {
     // place of a copy of embed.weight of its own (1.32 GB); nil: its own copy.
     static std::unique_ptr<Drafter> open(const TensorSource &src, const Config &c, int ctx, id<MTLDevice> dev, id<MTLCommandQueue> q,
                                          const std::string &metal, id<MTLBuffer> embed = nil, size_t embed_off = 0,
-                                         bool stream = false);  // stream: no resident routed experts (set_server; DSPARK_STREAM overrides)
+                                         bool stream = false,  // stream: no resident routed experts (set_server; DSPARK_STREAM overrides)
+                                         bool embed_rows = false);  // no table: set_embed_rows
     static std::unique_ptr<Drafter> synthetic(uint64_t seed, int ctx, const Config &c, id<MTLDevice> dev, id<MTLCommandQueue> q,
                                               const std::string &metal);
     // The target side: the BF16 mean of the hc copies of the stream h (rows [n][hc][dim] at byte offset off) for target layer
@@ -99,6 +101,12 @@ class Drafter {
     void encode_capture(id<MTLComputeCommandEncoder> enc, int t, id<MTLBuffer> h, size_t off, int pos0, int n);
     id<MTLDevice> device() const;
     void set_server(ExpertServer *s);  // required before the first draft when streams()
+#ifdef __OBJC__
+    // The embedding rows of tokens[0 .. n - 1] in a buffer at byte offset *off (the block module's embed_rows), in place of
+    // a table: open with embed nil and embed_rows true, then this before the first draft.
+    using EmbedRows = std::function<id<MTLBuffer>(const int *tokens, int n, size_t *off)>;
+    void set_embed_rows(EmbedRows f);
+#endif
 #endif
     bool streams() const;  // opened with DSPARK_STREAM=1: no resident routed experts
     const Config &config() const;

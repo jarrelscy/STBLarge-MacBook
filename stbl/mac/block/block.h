@@ -79,7 +79,10 @@ id<MTLBuffer> spec_fp8_input(const Block *b);
 void spec_combine(Block *b, Step &s, int il, const Acts &a, const Acts &sa, int n, const Route &r);
 // embed.weight as loaded (BF16 [vocab][dim], row t at byte t * dim * 2, offset 0): the drafter's embedding is the same
 // tensor, so dspark can bind this buffer instead of a copy of its own. Lives until unload.
-id<MTLBuffer> embed_buffer(const Block *b);
+id<MTLBuffer> embed_buffer(const Block *b);  // nil when the table is not resident (embed_rows)
+// The BF16 embedding rows of tokens[0 .. n - 1] (n <= 64) in a staging buffer at byte offset *off, row j at
+// *off + j * dim * 2. Valid until 15 more calls; for the drafter when embed_buffer is nil.
+id<MTLBuffer> embed_rows(Block *b, const int *tokens, int n, size_t *off);
 // int32 [kMaxPos]: the candidate count of each row of the last screened head.
 id<MTLBuffer> screen_counts(const Block *b);
 
