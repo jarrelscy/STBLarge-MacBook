@@ -44,13 +44,14 @@ struct Block {
     id<MTLBuffer> win;      // [window][head_dim]
 };
 
-// one expert slot in the checkpoint's order, as linear's routed kernels read it (linear::expert_layout): the codes of w1,
-// w2, w3, then their scales (18,800,640 bytes)
+// one expert slot as linear's routed kernels read it (linear::expert_layout, the expert store's slot): the codes of w1,
+// w2, w3, a 16 KiB gap, then their scales; the slot's stride is the store's (18,825,216 bytes)
 struct SlotLayout {
     uint64_t w1, w1s, w3, w3s, w2, w2s, bytes;
     explicit SlotLayout(const Config &c) {
-        const uint64_t cc = (uint64_t)c.inter * c.dim / 2, sc = (uint64_t)c.inter * c.dim / 32;  // one matrix's codes, scales
-        w1 = 0, w2 = cc, w3 = 2 * cc, w1s = 3 * cc, w2s = 3 * cc + sc, w3s = 3 * cc + 2 * sc, bytes = 3 * (cc + sc);
+        const linear::ExpertLayout l = linear::ExpertLayout::store();
+        if (c.dim != l.dim || c.inter != l.inter) throw std::runtime_error("dspark: the expert slot is for 5120 x 2304");
+        w1 = l.w1, w2 = l.w2, w3 = l.w3, w1s = l.s1, w2s = l.s2, w3s = l.s3, bytes = l.slot;
     }
 };
 
