@@ -437,11 +437,12 @@ static void test_head() {
         for (int row : {0, 1, 777, 50000, V - 1}) {
             double d2 = 0;
             for (int b = 0; b < D / 32; b++) {
-                float amax = 1e-4f;
-                for (int i = 0; i < 32; i++) amax = std::max(amax, fabsf(bf16_val(W[(size_t)row * D + b * 32 + i])));
+                float amax = 1e-4f;  // over the 32 x 32 tile
+                for (int rr = row / 32 * 32; rr < row / 32 * 32 + 32; rr++)
+                    for (int i = 0; i < 32; i++) amax = std::max(amax, fabsf(bf16_val(W[(size_t)rr * D + b * 32 + i])));
                 const uint32_t tb = fbits(amax * (1.f / 448.f));
                 const float s = ldexpf(1.f, (int)((tb >> 23) & 0xff) - 127 + ((tb & 0x7fffff) != 0));
-                bad += P<uint8_t>(hs.s)[(size_t)row * (D / 32) + b] != (uint8_t)(fbits(s) >> 23);
+                bad += P<uint8_t>(hs.s)[(size_t)(row / 32) * (D / 32) + b] != (uint8_t)(fbits(s) >> 23);
                 for (int i = 0; i < 32; i++) {
                     const float w = bf16_val(W[(size_t)row * D + b * 32 + i]);
                     const uint8_t c = e4m3_code_h(std::min(std::max(w / s, -448.f), 448.f));
@@ -452,7 +453,7 @@ static void test_head() {
             }
             cbbad += P<float>(hs.cb)[row] < sqrt(d2);
         }
-        T.check(bad == 0 && cbbad == 0, "screen copy: codes and scales as the E4M3 rounding; cb >= |w - q| (5 rows)", "%g / %g bad", bad, cbbad);
+        T.check(bad == 0 && cbbad == 0, "screen copy (32x32 tiles): codes and scales as the E4M3 rounding; cb >= |w - q| (5 rows)", "%g / %g bad", bad, cbbad);
     }
     for (int n : kNs) {
         char what[160];

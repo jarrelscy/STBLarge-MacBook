@@ -5,12 +5,12 @@ and verify (2 to 16 rows), plus the embedding and the output head. Files:
 
 | File | What |
 |---|---|
-| `stbl/mac/block/block.h`, `block.mm` | The engine's interface (`stbl::mac::block`): `load`, `embed`, `attn_in`, `attn_out`, `router`, `guess`, `shared`, `combine`, `final_norm`, `head`, `has_screen`, `screened_ok`, `resident_bytes`, plus `fp8_input` and `screen_counts`. Exactly the functions of the engine's expected header (`engine/expected/block/block.h`). |
+| `stbl/mac/block/block.h`, `block.mm` | The engine's interface (`stbl::mac::block`): `load`, `embed`, `attn_in`, `attn_out`, `router`, `guess`, `shared`, `combine`, `final_norm`, `head`, `has_screen`, `screened_ok`, `resident_bytes`, plus `fp8_input`, `screen_counts` and `embed_buffer`. Exactly the functions of the engine's expected header (`engine/expected/block/block.h`). The shared expert, the full head and the screen's FP8 pass run on the `linear` module's kernels (`linear::Linear`, docs/mac/linear.md); `STBL_MAC_BLOCK_OWN=1` uses this module's own instead (comparison). |
 | `stbl/mac/block/kernels.h`, `kernels.mm` | The kernel-level API (`blk_*`): plain functions that encode into a `MTLComputeCommandEncoder` on `BlkBuf` (buffer + offset) arguments. Usable without the engine (the tests use it). |
 | `stbl/mac/block/block.metal` | The kernels. Compiled at load from `stbl_mac_metal_sources` (`block/block.metal`) with `MTLMathModeSafe` and `#pragma METAL fp contract(off)`. |
 | `stbl/mac/block/module.mk` | `MAC_SRCS += kernels.mm block.mm`, `MAC_METAL += block.metal`. |
 | `stbl/mac/block/Makefile` | `test` (`test-synth`, `test-real`, `test-api`), `bench`. It builds core's shared copy and a one-entry `stbl_mac_metal_sources` of its own. |
-| `tests/mac/block/` | `ref.h` (CPU references), `test_block.mm` (synthetic data, real shapes), `test_real.mm` (one layer + embedding + head from the checkpoint), `test_api.mm` (the engine interface, 40 real layers), `bench_block.mm`, `util.h`. |
+| `tests/mac/block/` | `ref.h` (CPU references), `test_block.mm` (synthetic data, real shapes), `test_real.mm` (one layer + embedding + head from the checkpoint), `test_api.mm` (the engine interface, 40 real layers, linear's kernels against the own ones), `screen_real.cpp` (real decode through libstbl.dylib: the head screen's candidate counts; `make screen-real`), `bench_block.mm`, `util.h`. |
 
 ## The step as the block module sees it (engine order)
 
@@ -95,19 +95,37 @@ routed experts' outputs are zeros here, since they belong to other modules:
 
 ### The head screen's exactness argument
 
-The screen is the CUDA engine's STBL_HEAD_SCREEN. Each head row has an FP8 copy q: E4M3, with one UE8M0 scale per 32
-values of the row (finer than the CUDA engine's 32 x 32 tiles). Each row also has a bound cb >= |w - q| + gamma(|w| +
-|q|), where gamma = m u / (1 - m u) with m = k/32 + 42 = 202. That m covers the longest rounding chain of either kernel:
-the BF16 GEMV has 160 FMAs per lane plus 5 simd_sum levels, and the FP8 one has 32 + 5 + 5. cb is computed in FP32 with
-a 1e-3 margin, which covers its own rounding.
+The screen is the CUDA engine's STBL_HEAD_SCREEN. Each head row has an FP8 copy q: E4M3 with UE8M0 32 x 32 tile scales,
+the checkpoint's FP8 layout, so that linear's FP8 GEMV computes z = q . x (as `stbl_quant_fp8_tiles` in the CUDA engine).
+Each row also has a bound cb >= |w - q| + gamma(|w| + |q|) with gamma = m u / (1 - m u), m = k + 64. Any FP32
+evaluation of a k-term dot product, in any order or blocking, is within gamma_{k+1} sum |w_i x_i| of the exact value
+(Higham 3.1). That covers linear's row-dot and simdgroup-matrix kernels for z, and this module's own. cb is computed
+in FP32 with a 1e-3 margin.
 
-The screen then works per position. z_r = q_r . x. L = max_r (z_r - cb_r |x|), rounded down. The candidates are the rows
-with z_r + cb_r |x| >= L, rounded up, each margin including 1e-30 for flushed subnormals. The candidates are re-scored
-with `dot_bf16_row`. That is the same per-row arithmetic as `blk_gemv_bf16`, so the values are bit for bit those of the
-full head. The true argmax is always a candidate, so the result is the full head's argmax, ties to the lower row.
+Per position: L = max_r (z_r - cb_r |x|), rounded down, and the candidates are the rows with z_r + cb_r |x| >= L, rounded
+up; each margin includes 1e-30 for flushed subnormals. The candidates are re-scored with `dot_bf16_row`, so the result is
+the argmax (ties to the lower row) of the BF16 head evaluated in that row arithmetic, for any candidate count, in the
+same pass. The candidate list holds every row (cap = vocab).
 
-The candidate list holds every row (cap = vocab), so no count needs a second pass. On real decode states the count is
-what decides whether the screen pays, and that is still to be measured with real attention (see "Not done").
+With linear's kernels the full head (`head(full=true)`) is linear's BF16 GEMV, whose summation order differs from
+`dot_bf16_row`. Screened and full then give the same token and logits equal to FP32 rounding (measured: 1e-7 relative).
+They can pick different tokens only when two logits are within about 1e-6 relative of each other. With
+`STBL_MAC_BLOCK_OWN=1` both use `dot_bf16_row` and agree bit for bit (tested).
+
+**On real decode states** (`make screen-real`: 4 chat prompts, greedy, 155 screened steps of the full model through
+libstbl.dylib): 1 candidate in 86 steps, at most 16 in 141, 22.9 on average, 642 at most. Re-scoring 642 rows reads 6.4
+MB, nothing next to the FP8 pass's 0.68 GB. The tokens with `STBL_HEAD_SCREEN=1` and `=0` were identical on all four
+prompts. So the screen pays at every row count. The head alone, GPU time, with few candidates (test_api):
+
+| rows | screened (linear FP8 pass) | full (linear BF16 GEMV) | own screened | own full |
+|---|---:|---:|---:|---:|
+| 1 | 1.20 to 1.38 ms | 2.38 to 2.50 ms | 1.34 ms | 2.59 ms |
+| 2 | 1.25 ms | 2.41 ms | 1.34 ms | 2.52 ms |
+| 4 | 1.33 to 1.41 ms | 2.43 to 2.62 ms | 1.51 ms | 2.39 ms |
+| 8 | 1.48 ms | 2.59 ms | 3.12 to 4.96 ms | 3.00 to 4.08 ms |
+
+`head(full=false)` is therefore screened at every n (`STBL_MAC_SCREEN_ROWS=k` limits it to k rows; with the own kernels
+the default is 4).
 
 ## Timings (GPU, per call)
 
@@ -143,6 +161,13 @@ so these are the minima seen.
 At n = 1 this is 40 x 140 us = 5.6 ms of block work per forward (5.1 ms concurrent), plus the head: 1.25 ms screened when
 the candidates are few, 2.5 ms full.
 
+**Update after the switch to linear's kernels**: the table above is this module's own kernels (`STBL_MAC_BLOCK_OWN=1`).
+The library path now runs the shared expert as linear's `shared_gate_up` + `gemv(w2)` (76 us at 1 row, 89 us at 8 per
+docs/mac/linear.md), the full head as linear's BF16 GEMV (2.4 ms at 1 row, 2.6 ms at 8, against 2.5 / 3.1 / 6.2 ms at
+1 / 8 / 16 rows of the own one) and the screen's FP8 pass as linear's FP8 GEMV (the screened head 1.2 to 1.5 ms at 1 to 8
+rows, against 1.25 / 5.8 ms). Each layer through both paths from the same input: streams within 1.8e-5 relative
+(summation order and BF16 steps).
+
 Real weights, the whole block part of a forward in one command buffer (`test_api`: 40 layers of attn_in, attn_out,
 router, guess, shared, combine, then final_norm and head; contended GPU): n = 1: 8.9 to 9.5 ms with the screened head, 8.4 to 10.0 ms with the full head; n = 4: 11.8 to 14.1 / 10.6 to 11.5 ms; n = 8 (full head either way): 16.2 to 17.0 ms (the range over runs; the stand-in hidden gives 37,500 candidates, so the screen saves nothing here).
 
@@ -169,21 +194,19 @@ What the numbers say:
 | **40 layers** | **1.73 GB** |
 | embed.weight (BF16 129280 x 5120) | 1.32 GB |
 | head.weight (BF16) | 1.32 GB |
-| head screening copy (E4M3 + 1x32 UE8M0 + bound) | 0.68 GB |
-| scratch (8 positions) | about 0.01 GB |
-| **Total** (`resident_bytes`, measured) | **5.07 GB** |
+| head screening copy (E4M3 + 32x32 UE8M0 + bound) | 0.66 GB |
+| scratch (8 positions, including linear's gate/up and the screen's z) | about 0.02 GB |
+| **Total** (`resident_bytes`, measured) | **5.06 GB** |
 
-The embedding needs only one 10 KB row per token. Mapping the shard without copying (core's `ctx_wrap` over
+The embedding is shared: `block::embed_buffer(b)` (below) lets dspark drop its own 1.32 GB copy. It needs only one
+10 KB row per token. Mapping the shard without copying (core's `ctx_wrap` over
 `map_shard`) would take 1.3 GB out of the count, if Metal does not wire the whole range. Not tried.
 
 ## Not done
 
-- **The screen's payoff on real decode states.** With zeros standing in for the attention and the routed experts, the
-  final hidden gives flat logits and about 37,500 candidates out of 129,280. At that count the screen costs about the
-  same as the full head. On a real model's confident tokens the count should be small, as it is on the synthetic
-  "peaked" rows, where it is 1. The engine should log `screen_counts` on real prompts. If counts are large, an MXFP6 copy
-  (the CUDA engine's STBL_HEAD_MX6) tightens the bound at 0.99 GB read instead of 0.68.
-- **Multi-row (verify) speed** of the FP8 and BF16 GEMVs. See above.
+- **Multi-row speed of the router** (BF16 384 x 5120, this module's split-k kernel: 16 us at 1 row, 30 at 16) and of the
+  mHC dots: not moved to linear (the router's scores feed the top-k in the next dispatch; linear's `gemv` would do the
+  GEMV part). The rest of the block is latency-bound.
 - **The VL routing bias** (`bias_vl`) for image tokens. The router takes one bias for all rows.
 - **DSpark's blocks** (mtp.0..2) have the same hc, norm, gate and shared-expert tensors, with 128 experts and top 3. The
   kernels cover that (`BlkCfg.experts` / `topk`). `block::load` loads only the 40 main layers. dspark can make its own
@@ -197,18 +220,21 @@ The embedding needs only one 10 KB row per token. Mapping the shard without copy
   - `combine` adds the routed outputs in ascending expert id, the official `MoE.forward` order. That is bit for bit the
     reference's, given the same expert outputs. The engine's doc says rank order, the CUDA engine's; `STBL_MAC_MOE_SUM=rank`
     gives that.
-  - `head(full=false)` is screened only for n <= 4 and uses the full head above. `screened_ok` is always true, because
-    every candidate count is handled on the GPU in the same pass.
+  - `head(full=false)` is screened at every n (faster at 1 to 8 rows). `screened_ok` is always true, because every
+    candidate count is handled on the GPU in the same pass. With `STBL_MAC_SCREEN_LOG=1` it prints each screened head's
+    candidate counts to stderr.
   - `guess` with `il_next` past the last layer writes count 0 from the host at encode time.
   - In a concurrent encoder, put a barrier before each call that reads an earlier call's output. `router` and `shared`
     both read only `xn` / `fp8_input`, so they can overlap. Measured: a layer takes 121 us against 135 us serial.
 - **attn**: `block::fp8_input(b)` after `attn_in` is `act_quant(acts.xn)` per 32, exactly the official `linear()`'s FP8
   input for wq_a and wkv. It saves the attention its own quantize dispatch.
 - **linear / experts**: the same buffer after `attn_out` is the routed experts' FP8 input (the official `linear()`
-  quantizes x to FP8 before `fp4_gemm`). `blk_linear_fp8` (kernels.h) is the one function to replace with your FP8 GEMV
-  for the shared expert. At 4 to 16 rows mine is 2 to 7 times slower than at one row, and a simdgroup-matrix kernel
-  should fix that. The same applies to the BF16 head and router GEMVs, but the head's row arithmetic must stay
-  `dot_bf16_row`'s for the screen to stay exact: change both together.
-- **dspark**: `BlkCfg{experts = 128, topk = 3}` gives the drafter's router. `blk_hc_front`, `blk_shared_expert` and
+  quantizes x to FP8 before `fp4_gemm`). block now calls `Linear::shared_gate_up`, `gemv` (w2, BF16 head, the FP8 head
+  copy [129,280 x 5,120], which is not in `prepare()`'s list: block builds those pipelines at load).
+- **dspark**: the embedding table is block's: `id<MTLBuffer> stbl::mac::block::embed_buffer(const Block *b)` (block.h)
+  returns `embed.weight` as loaded, BF16 [vocab = 129,280][dim = 5,120], row t at byte offset t * 5,120 * 2, buffer
+  offset 0, shared storage, alive until `block::unload`. Bind it where drafter.mm binds its own `embed` (and skip
+  loading `embed.weight` in `dspark/drafter.mm` around line 853), with `Modules::block` from the engine. That saves
+  1.32 GB. Also: `BlkCfg{experts = 128, topk = 3}` gives the drafter's router; `blk_hc_front`, `blk_shared_expert` and
   `blk_moe_combine_post` take the mtp blocks' tensors unchanged.
 - **core**: nothing needed. The module uses `ctx_alloc`, `step_encoder` and `st::Model::read`.

@@ -140,17 +140,21 @@ void blk_topk(BlkKernels *k, id<MTLComputeCommandEncoder> enc, BlkBuf vals, int 
               BlkBuf scratch, int n);
 
 // The certified screen (the CUDA engine's STBL_HEAD_SCREEN, core/head_screen.cu + ops/head_screen.cu): an FP8 copy q of
-// the BF16 head (1 x 32 blocks of a row, UE8M0 scales) and per row a bound cb >= |w - q| + gamma (|w| + |q|), gamma covering
-// both kernels' FP32 rounding. Per position z = q . x, |x|; L = max_r (z_r - cb_r |x|); the candidates are the rows with
+// the BF16 head (E4M3 with UE8M0 32 x 32 tile scales: the checkpoint's FP8 layout) and per row a bound
+// cb >= |w - q| + gamma (|w| + |q|), gamma covering any FP32 evaluation order of a k-term dot product. Per position z = q . x, |x|; L = max_r (z_r - cb_r |x|); the candidates are the rows with
 // z_r + cb_r |x| >= L; their exact values (blk_head_logits' arithmetic, bit for bit) give the argmax, which is therefore
 // the full head's argmax (ties to the lower row) whatever the candidates. Past `cap` candidates the kernel computes every
 // row (exact, slower). out_ids int32 [n], out_vals FP32 [n] (the argmax and its value); counts int32 [n] the candidates
 // per row (more than cap: that row was computed in full) when counts.b is set.
-// Build once (its own command buffer on queue, waited): q V*dim bytes, s V*dim/32, cb V*4.
+// Build once (its own command buffer on queue, waited): q V*dim bytes, s (V/32)*(dim/32), cb V*4.
 bool blk_head_screen_build(BlkKernels *k, id<MTLCommandQueue> q, BlkBuf head, BlkHeadScreen *hs, char *err, size_t err_len);
 size_t blk_head_screen_scratch_bytes(const BlkHeadScreen &hs, int n, int cap);
 void blk_head_screen(BlkKernels *k, id<MTLComputeCommandEncoder> enc, const BlkHeadScreen &hs, BlkBuf head, BlkBuf xn, BlkBuf out_ids,
                      BlkBuf out_vals, BlkBuf counts, BlkBuf scratch, int n, int cap = 4096);
+// The same after the FP8 pass: z [n][V] = q . xn computed by the caller (linear's FP8 GEMV on hs.q / hs.s, a Matrix in the
+// checkpoint's FP8 layout); the bound covers any FP32 summation order. z may be the start of scratch.
+void blk_head_screen_z(BlkKernels *k, id<MTLComputeCommandEncoder> enc, const BlkHeadScreen &hs, BlkBuf head, BlkBuf xn, BlkBuf z,
+                       BlkBuf out_ids, BlkBuf out_vals, BlkBuf counts, BlkBuf scratch, int n, int cap = 4096);
 
 #endif  // __OBJC__
 
