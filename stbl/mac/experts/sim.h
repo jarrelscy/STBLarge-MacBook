@@ -1,0 +1,80 @@
+// The expert-stream simulator: from a route trace (the experts each layer routes each token to), the cache's hits and
+// misses at a given slot count (same policy as ExpertCache), the bytes read, and the time blocked on the SSD per
+// token, with this Mac's measured SSD rates; then the decode speed the I/O allows.
+//
+// Route trace file (text): a header line `routes <layers> <experts> <topk>`, then one line per token and layer:
+// `<token> <layer> <e1> ... <ek>`. The engine and ref modules write these; until real ones exist, synth_trace() makes
+// traces with a reuse model calibrated to the CUDA engine's reported miss counts (docs/mac/experts.md).
+#pragma once
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace stbl::mac::experts {
+
+struct Trace {
+  int layers = 40, experts = 384, topk = 6;
+  std::vector<uint16_t> ids;  // [token][layer][topk]
+  int tokens() const { return (int)(ids.size() / ((size_t)layers * topk)); }
+  const uint16_t* at(int t, int l) const { return &ids[((size_t)t * layers + l) * topk]; }
+};
+bool load_trace(const std::string& path, Trace* t, std::string* err);
+bool save_trace(const std::string& path, const Trace& t, std::string* err);
+
+// Synthetic routes. For each layer: a fixed popularity (Zipf with exponent `zipf`, random order of experts); each of
+// a token's top-k picks is, with probability `reuse`, a draw from the picks of this layer in the last `window`
+// tokens (so frequently used experts come back more often), else a draw from the popularity; no duplicates in a token.
+// `drift_every` > 0 re-draws the popularity order of a random 1/8 of the experts every that many tokens (a topic
+// change).
+struct SynthParams {
+  int tokens = 2000, layers = 40, experts = 384, topk = 6;
+  double reuse = 0.8, zipf = 0.6;
+  int window = 64, drift_every = 0;
+  uint64_t seed = 1;
+};
+Trace synth_trace(const SynthParams& p);
+
+// The SSD: aggregate GB/s for c concurrent expert-sized reads (c = 1..), and the latency of one read alone.
+struct SsdModel {
+  std::vector<double> gbps;  // gbps[c-1]: aggregate rate with c reads in flight; the last entry holds for more
+  double expert_bytes = 18800640;
+  // Time to read n experts with up to `readers` in flight.
+  double read_ms(int n, int readers) const;
+  static SsdModel measured_m5max();  // this Mac's numbers (docs/mac/experts.md)
+};
+
+struct SimConfig {
+  int slots = 4800;
+  double half_life = 128, tail_frac = 0.5;  // eviction policy, as ExpertCache
+  int readers = 8;
+  int step_tokens = 1;      // positions verified per forward (speculative decoding): routes of that many tokens
+  double accepted = 1;      // tokens produced per step on average
+  double gpu_ms_step = -1;  // GPU time per step outside the expert stream; <0: estimate from bytes / bandwidth
+  double gpu_gbps = 550 * 0.7;
+  double dense_bytes = 7.9e9;  // non-routed weights read per step (attention, shared experts, head; FP8/BF16)
+  double guess_cover = 0;   // fraction of each layer's misses whose reads start `guess_lead_ms` early
+  double guess_lead_ms = 1.0;
+  double guess_waste = 0;   // extra reads per step of guesses not used, as a fraction of misses
+  int warm_tokens = 0;      // tokens whose misses are not counted (the cache filling from a prompt)
+};
+
+struct SimResult {
+  int tokens = 0, steps = 0;
+  double lookups = 0, misses = 0;           // per counted token... see per_token below
+  double misses_per_token = 0, hit_rate = 0, gb_per_token = 0;
+  double stall_ms_per_token = 0;            // time blocked on reads (after overlap with guesses)
+  double io_ms_per_token = 0;               // SSD busy time per token
+  double gpu_ms_per_token = 0;
+  double tok_s = 0;                         // 1000 / (gpu + stall) per token
+  double tok_s_io_bound = 0;                // if reads overlapped compute perfectly: 1000 / max(io, gpu)
+  std::string str() const;
+};
+
+// Replays the trace through the cache policy and the timing model.
+SimResult simulate(const Trace& tr, const SimConfig& cfg, const SsdModel& ssd);
+
+// The cache policy alone (used by simulate, and by the test that checks it against ExpertCache): returns, per
+// lookup in trace order (token, layer, pick; duplicates within a token skipped), whether it hit.
+std::vector<bool> replay_policy(const Trace& tr, int slots, double half_life, double tail_frac, int step_tokens = 1);
+
+}  // namespace stbl::mac::experts

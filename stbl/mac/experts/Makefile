@@ -2,7 +2,8 @@
 #   make test        layout, cache (synthetic + real shards when present, Metal), simulator; TSan run of the cache
 #   make bench       the SSD benchmark binary (run it by hand, see ssd_bench.mm)
 #   make sim         the route-trace simulator binary
-BUILD := ../../../build/mac/experts
+# Build products go to stbl/build/ (git-ignored).
+BUILD := ../../build/mac/experts
 TESTS := ../../../tests/mac/experts
 
 CXX ?= clang++
@@ -22,11 +23,11 @@ $(BUILD):
 $(BUILD)/test_layout: layout.cpp layout.h $(TESTS)/test_layout.cpp Makefile | $(BUILD)
 	$(CXX) $(CXXFLAGS) layout.cpp $(TESTS)/test_layout.cpp -o $@
 
-$(BUILD)/test_cache: $(LIB_SRCS) $(HDRS) $(TESTS)/test_cache.mm Makefile | $(BUILD)
-	$(CXX) $(OBJCFLAGS) $(LIB_SRCS) $(TESTS)/test_cache.mm $(METAL) -o $@
+$(BUILD)/test_cache: $(LIB_SRCS) $(HDRS) sim.cpp sim.h $(TESTS)/test_cache.mm Makefile | $(BUILD)
+	$(CXX) $(OBJCFLAGS) $(LIB_SRCS) sim.cpp $(TESTS)/test_cache.mm $(METAL) -o $@
 
-$(BUILD)/test_cache_tsan: $(LIB_SRCS) $(HDRS) $(TESTS)/test_cache.mm Makefile | $(BUILD)
-	$(CXX) $(OBJCFLAGS) -O1 -g -fsanitize=thread $(LIB_SRCS) $(TESTS)/test_cache.mm $(METAL) -o $@
+$(BUILD)/test_cache_tsan: $(LIB_SRCS) $(HDRS) sim.cpp sim.h $(TESTS)/test_cache.mm Makefile | $(BUILD)
+	$(CXX) $(OBJCFLAGS) -O1 -g -fsanitize=thread $(LIB_SRCS) sim.cpp $(TESTS)/test_cache.mm $(METAL) -o $@
 
 $(BUILD)/test_sim: sim.cpp sim.h layout.h $(TESTS)/test_sim.cpp Makefile | $(BUILD)
 	$(CXX) $(CXXFLAGS) sim.cpp $(TESTS)/test_sim.cpp -o $@

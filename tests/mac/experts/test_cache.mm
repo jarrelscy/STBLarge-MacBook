@@ -3,6 +3,7 @@
 #import <Metal/Metal.h>
 
 #include "../../../stbl/mac/experts/experts.h"
+#include "../../../stbl/mac/experts/sim.h"
 
 #include <chrono>
 #include <cstdio>
@@ -233,6 +234,45 @@ static void test_stress(const SynthSource& src) {
   printf("stress: %s\n", s.str().c_str());
 }
 
+// The simulator's policy (sim.cpp) makes the same hit / miss decisions as the cache, lookup by lookup.
+static void test_sim_matches(const SynthSource& src) {
+  SynthParams sp;
+  sp.tokens = 40;
+  sp.layers = 2;
+  sp.experts = 16;
+  sp.reuse = 0.5;
+  sp.window = 8;
+  Trace tr = synth_trace(sp);
+  for (double tail : {0.5, 1.0}) {
+    std::vector<bool> want = replay_policy(tr, 10, 4.0, tail);  // short half-life: the counts matter
+    CacheConfig cfg;
+    cfg.slots = 10;
+    cfg.max_layers = 2;
+    cfg.max_experts = 16;
+    cfg.half_life = 4.0;
+    cfg.tail_frac = tail;
+    std::string err;
+    auto c = ExpertCache::create(cfg, &src, &err);
+    size_t at = 0;
+    int differ = 0;
+    for (int t = 0; t < tr.tokens(); ++t) {
+      c->begin_step(t);
+      for (int l = 0; l < tr.layers; ++l) {
+        uint64_t h0 = c->stats().hits;
+        std::vector<int> ids(tr.at(t, l), tr.at(t, l) + tr.topk);
+        Lease le = get(*c, l, ids);
+        c->release(le);
+        int got = (int)(c->stats().hits - h0), exp = 0;
+        for (int k = 0; k < tr.topk; ++k) exp += want[at++];
+        differ += got != exp;
+      }
+    }
+    CHECK(at == want.size());
+    CHECK(differ == 0);
+  }
+  printf("sim policy: same hits as the cache on every acquire\n");
+}
+
 // A GPU kernel reads a byte sum of each tensor of a slot through (buffer, offset): the slot is usable by Metal.
 static void test_metal(ExpertCache& c, const Lease& l, std::vector<uint64_t> want_sums) {
   id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
@@ -347,6 +387,7 @@ int main() {
     test_eviction(src);
     test_prefetch(src);
     test_stress(src);
+    test_sim_matches(src);
     test_metal_synth(src);
     unlink(path.c_str());
     test_real();
