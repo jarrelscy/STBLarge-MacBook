@@ -1,0 +1,335 @@
+// stbl/mac/block: the host side of the kernels in block.metal (API and math: block.h).
+#import "block.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#include <string>
+
+#include "block_metal_src.h"  // generated from block.metal by the Makefile (block.mk): kBlkMetalSrc
+
+namespace {
+
+enum Pipe {
+    P_EMBED,
+    P_HC_DOT,
+    P_HC_SINKHORN,
+    P_HC_PRE_NORM,
+    P_RMS_NORM,
+    P_HC_POST,
+    P_GEMV_BF16,
+    P_ROUTER_TOPK,
+    P_ACT_QUANT,
+    P_GEMV_FP8,
+    P_ARGMAX_PART,
+    P_ARGMAX_FIN,
+    P_TOPK_PART,
+    P_HEAD_QUANT,
+    P_HEAD_Z,
+    P_SCREEN_LO,
+    P_SCREEN_SELECT,
+    P_SCREEN_ROWS,
+    P_COUNT
+};
+const char *kPipeNames[P_COUNT] = {"blk_embed",       "blk_hc_dot",       "blk_hc_sinkhorn", "blk_hc_pre_norm", "blk_rms_norm",
+                                   "blk_hc_post",     "blk_gemv_bf16",    "blk_router_topk", "blk_act_quant",   "blk_gemv_fp8",
+                                   "blk_argmax_part", "blk_argmax_fin",   "blk_topk_part",   "blk_head_quant",  "blk_head_z",
+                                   "blk_screen_lo",   "blk_screen_select", "blk_screen_rows"};
+
+constexpr int kHcChunk = 1024;   // columns per blk_hc_dot threadgroup
+constexpr int kArgParts = 128;   // blk_argmax_part chunks per row
+constexpr int kTopkParts = 64;   // blk_topk_part chunks per row
+constexpr int kScreenParts = 64; // blk_screen_lo chunks per row
+constexpr size_t kAlign = 256;
+
+size_t up(size_t v) { return (v + kAlign - 1) / kAlign * kAlign; }
+
+}  // namespace
+
+struct BlkKernels {
+    id<MTLDevice> dev;
+    id<MTLComputePipelineState> p[P_COUNT];
+    BlkCfg c;
+};
+
+namespace {
+
+void set_err(char *err, size_t len, const std::string &s) {
+    if (err && len) snprintf(err, len, "%s", s.c_str());
+}
+
+// a dispatch's start: pipeline; a barrier first when the encoder runs dispatches concurrently
+void begin(BlkKernels *k, id<MTLComputeCommandEncoder> enc, Pipe p) {
+    if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    [enc setComputePipelineState:k->p[p]];
+}
+void buf(id<MTLComputeCommandEncoder> enc, BlkBuf b, int i) { [enc setBuffer:b.b offset:b.off atIndex:i]; }
+template <class T>
+void val(id<MTLComputeCommandEncoder> enc, const T &v, int i) {
+    [enc setBytes:&v length:sizeof(T) atIndex:i];
+}
+// a stand-in for an optional buffer argument the kernel does not read
+BlkBuf or_any(BlkBuf b, BlkBuf any) { return b.b ? b : any; }
+BlkBuf at(BlkBuf b, size_t bytes) { return {b.b, b.off + bytes}; }
+void tgs(id<MTLComputeCommandEncoder> enc, int x, int y, int threads) {
+    [enc dispatchThreadgroups:MTLSizeMake(x, y, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+}
+
+void check_n(int n) {
+    if (n < 1 || n > kBlkMaxRows) {
+        fprintf(stderr, "block: n = %d rows out of 1..%d\n", n, kBlkMaxRows);
+        abort();
+    }
+}
+
+}  // namespace
+
+BlkKernels *blk_create(id<MTLDevice> dev, const BlkCfg &cfg, char *err, size_t err_len) {
+    if (cfg.hc != 4 || cfg.dim > 5120 || cfg.dim % 256 || cfg.experts > 512 || cfg.topk > 8 || cfg.inter % 32) {
+        set_err(err, err_len, "block: shape not covered (hc 4, dim <= 5120 and % 256, experts <= 512, topk <= 8)");
+        return nullptr;
+    }
+    MTLCompileOptions *o = [MTLCompileOptions new];
+    o.mathMode = MTLMathModeSafe;
+    o.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+    NSError *e = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kBlkMetalSrc] options:o error:&e];
+    if (!lib) {
+        set_err(err, err_len, std::string("block.metal: ") + e.localizedDescription.UTF8String);
+        return nullptr;
+    }
+    BlkKernels *k = new BlkKernels;
+    k->dev = dev;
+    k->c = cfg;
+    for (int i = 0; i < P_COUNT; i++) {
+        id<MTLFunction> f = [lib newFunctionWithName:[NSString stringWithUTF8String:kPipeNames[i]]];
+        k->p[i] = f ? [dev newComputePipelineStateWithFunction:f error:&e] : nil;
+        if (!k->p[i]) {
+            set_err(err, err_len, std::string("block: pipeline ") + kPipeNames[i] + (e ? std::string(": ") + e.localizedDescription.UTF8String : ""));
+            delete k;
+            return nullptr;
+        }
+    }
+    return k;
+}
+
+void blk_destroy(BlkKernels *k) { delete k; }
+const BlkCfg &blk_cfg(const BlkKernels *k) { return k->c; }
+
+void blk_embed(BlkKernels *k, id<MTLComputeCommandEncoder> enc, BlkBuf table, BlkBuf tok, BlkBuf h, BlkBuf pre_mix, int n) {
+    check_n(n);
+    begin(k, enc, P_EMBED);
+    buf(enc, table, 0), buf(enc, tok, 1), buf(enc, h, 2), buf(enc, pre_mix, 3), val(enc, k->c.dim, 4);
+    [enc dispatchThreads:MTLSizeMake(k->c.dim, n, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+size_t blk_hc_scratch_bytes(int n) { return up((size_t)n * 25 * 32 * 4); }
+
+void blk_hc_mixes(BlkKernels *k, id<MTLComputeCommandEncoder> enc, BlkBuf x, BlkBuf fn, BlkBuf scale, BlkBuf base, BlkBuf pre,
+                  BlkBuf post, BlkBuf comb, BlkBuf scratch, int n) {
+    check_n(n);
+    const int len = k->c.hc * k->c.dim, nch = (len + kHcChunk - 1) / kHcChunk, mix = (2 + k->c.hc) * k->c.hc;
+    begin(k, enc, P_HC_DOT);
+    buf(enc, x, 0), buf(enc, fn, 1), buf(enc, scratch, 2), val(enc, len, 3), val(enc, n, 4);
+    tgs(enc, nch, mix + 1, 256);
+    begin(k, enc, P_HC_SINKHORN);
+    buf(enc, scratch, 0), buf(enc, scale, 1), buf(enc, base, 2), buf(enc, pre, 3), buf(enc, post, 4), buf(enc, comb, 5);
+    val(enc, len, 6), val(enc, nch, 7), val(enc, k->c.sinkhorn_iters, 8), val(enc, k->c.norm_eps, 9), val(enc, k->c.hc_eps, 10);
+    tgs(enc, n, 1, 32);
+}
+
+static void hc_pre_norm(BlkKernels *k, id<MTLComputeCommandEncoder> enc, BlkBuf x, BlkBuf pre, BlkBuf norm_w, BlkBuf xn,
+                        BlkBuf t0, int n, int flags) {
+    check_n(n);
+    begin(k, enc, P_HC_PRE_NORM);
+    buf(enc, x, 0), buf(enc, pre, 1), buf(enc, or_any(norm_w, x), 2), buf(enc, or_any(xn, x), 3), buf(enc, or_any(t0, x), 4);
+    val(enc, k->c.dim, 5), val(enc, k->c.norm_eps, 6), val(enc, flags, 7);
+    tgs(enc, n, 1, 256);
+}
+void blk_hc_pre_norm(BlkKernels *k, id<MTLComputeCommandEncoder> enc, BlkBuf x, BlkBuf pre, BlkBuf norm_w, BlkBuf xn, BlkBuf t0,
+                     int n) {
+    hc_pre_norm(k, enc, x, pre, norm_w, xn, t0, n, t0.b ? 1 : 0);
+}
+void blk_hc_pre(BlkKernels *k, id<MTLComputeCommandEncoder> enc, BlkBuf x, BlkBuf pre, BlkBuf t0, int n) {
+    hc_pre_norm(k, enc, x, pre, BlkBuf{}, BlkBuf{}, t0, n, 3);
+}
+
+void blk_rms_norm(BlkKernels *k, id<MTLComputeCommandEncoder> enc, BlkBuf x, BlkBuf w, BlkBuf out, int n) {
+    check_n(n);
+    begin(k, enc, P_RMS_NORM);
+    buf(enc, x, 0), buf(enc, w, 1), buf(enc, out, 2), val(enc, k->c.dim, 3), val(enc, k->c.norm_eps, 4);
+    tgs(enc, n, 1, 256);
+}
+
+static void hc_post(BlkKernels *k, id<MTLComputeCommandEncoder> enc, BlkBuf sub, BlkBuf res, BlkBuf post, BlkBuf comb, BlkBuf out,
+                    BlkBuf routed, BlkBuf ids, BlkBuf shared, int K, BlkBuf y, int flags, int n) {
+    check_n(n);
+    begin(k, enc, P_HC_POST);
+    buf(enc, or_any(sub, res), 0), buf(enc, res, 1), buf(enc, post, 2), buf(enc, comb, 3), buf(enc, out, 4), val(enc, k->c.dim, 5);
+    buf(enc, or_any(routed, res), 6), buf(enc, or_any(ids, res), 7), buf(enc, or_any(shared, res), 8), val(enc, K, 9);
+    buf(enc, or_any(y, res), 10), val(enc, flags, 11);
+    [enc dispatchThreads:MTLSizeMake(k->c.dim, n, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+void blk_hc_post(BlkKernels *k, id<MTLComputeCommandEncoder> enc, BlkBuf sub, BlkBuf res, BlkBuf post, BlkBuf comb, BlkBuf out,
+                 int n) {
+    hc_post(k, enc, sub, res, post, comb, out, BlkBuf{}, BlkBuf{}, BlkBuf{}, 0, BlkBuf{}, 0, n);
+}
+void blk_moe_combine_post(BlkKernels *k, id<MTLComputeCommandEncoder> enc, BlkBuf routed, BlkBuf ids, int K, BlkBuf shared,
+                          BlkBuf res, BlkBuf post, BlkBuf comb, BlkBuf out, BlkBuf y_out, int n, bool as_given) {
+    if (K < 1 || K > 8) {
+        fprintf(stderr, "block: combine of %d routed outputs (1..8)\n", K);
+        abort();
+    }
+    hc_post(k, enc, BlkBuf{}, res, post, comb, out, routed, ids, shared, K, y_out, (y_out.b ? 1 : 0) | (as_given ? 2 : 0), n);
+}
+
+static void gemv_bf16(BlkKernels *k, id<MTLComputeCommandEncoder> enc, BlkBuf W, BlkBuf x, BlkBuf y, int rows, int kk, int n,
+                      int mode) {
+    check_n(n);
+    begin(k, enc, P_GEMV_BF16);
+    buf(enc, W, 0), buf(enc, x, 1), buf(enc, y, 2), val(enc, rows, 3), val(enc, kk, 4), val(enc, n, 5), val(enc, mode, 6);
+    tgs(enc, (rows + 7) / 8, 1, 256);
+}
+
+void blk_router_scores(BlkKernels *k, id<MTLComputeCommandEncoder> enc, BlkBuf xn, BlkBuf gate_w, BlkBuf scores, int n) {
+    gemv_bf16(k, enc, gate_w, xn, scores, k->c.experts, k->c.dim, n, 1);
+}
+void blk_router(BlkKernels *k, id<MTLComputeCommandEncoder> enc, BlkBuf xn, BlkBuf gate_w, BlkBuf bias, BlkBuf scores, BlkBuf ids,
+                BlkBuf weights, int n) {
+    blk_router_scores(k, enc, xn, gate_w, scores, n);
+    begin(k, enc, P_ROUTER_TOPK);
+    buf(enc, scores, 0), buf(enc, bias, 1), buf(enc, ids, 2), buf(enc, weights, 3);
+    val(enc, k->c.experts, 4), val(enc, k->c.topk, 5), val(enc, k->c.route_scale, 6);
+    tgs(enc, n, 1, 32);
+}
+
+void blk_act_quant(BlkKernels *k, id<MTLComputeCommandEncoder> enc, BlkBuf x, BlkBuf u, BlkBuf xq, int count) {
+    const int nblk = count / 32, mode = u.b ? 1 : 0;
+    begin(k, enc, P_ACT_QUANT);
+    buf(enc, x, 0), buf(enc, xq, 1), val(enc, nblk, 2), buf(enc, or_any(u, x), 3), val(enc, mode, 4), val(enc, k->c.swiglu_limit, 5);
+    [enc dispatchThreads:MTLSizeMake((size_t)nblk * 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+void blk_linear_fp8(BlkKernels *k, id<MTLComputeCommandEncoder> enc, const BlkFp8 &w0, BlkBuf y0, const BlkFp8 *w1, BlkBuf y1,
+                    BlkBuf xq, int n, bool round_out) {
+    check_n(n);
+    const int rows1 = w1 ? w1->rows : 0, ro = round_out ? 1 : 0;
+    if (w0.k % 32 || w0.rows % 32 || (w1 && (w1->k != w0.k || w1->rows % 32))) {
+        fprintf(stderr, "block: FP8 linear shape not covered\n");
+        abort();
+    }
+    begin(k, enc, P_GEMV_FP8);
+    buf(enc, w0.w, 0), buf(enc, w0.s, 1), buf(enc, w1 ? w1->w : w0.w, 2), buf(enc, w1 ? w1->s : w0.s, 3), buf(enc, xq, 4);
+    buf(enc, y0, 5), buf(enc, w1 ? y1 : y0, 6), val(enc, w0.rows, 7), val(enc, rows1, 8), val(enc, w0.k, 9), val(enc, n, 10);
+    val(enc, ro, 11);
+    tgs(enc, (w0.rows + rows1 + 7) / 8, 1, 256);
+}
+
+size_t blk_shared_scratch_bytes(const BlkKernels *k, int n) {
+    return up((size_t)n * k->c.dim * 4) + 3 * up((size_t)n * k->c.inter * 4);
+}
+void blk_shared_expert(BlkKernels *k, id<MTLComputeCommandEncoder> enc, BlkBuf xn, const BlkFp8 &w1, const BlkFp8 &w3,
+                       const BlkFp8 &w2, BlkBuf out, BlkBuf scratch, int n) {
+    const BlkCfg &c = k->c;
+    const BlkBuf xq = scratch, g = at(xq, up((size_t)n * c.dim * 4)), u = at(g, up((size_t)n * c.inter * 4)),
+                 mq = at(u, up((size_t)n * c.inter * 4));
+    blk_act_quant(k, enc, xn, BlkBuf{}, xq, n * c.dim);
+    blk_linear_fp8(k, enc, w1, g, &w3, u, xq, n, true);
+    blk_act_quant(k, enc, g, u, mq, n * c.inter);
+    blk_linear_fp8(k, enc, w2, out, nullptr, BlkBuf{}, mq, n, true);
+}
+
+void blk_head_logits(BlkKernels *k, id<MTLComputeCommandEncoder> enc, BlkBuf xn, BlkBuf head, BlkBuf logits, int n) {
+    gemv_bf16(k, enc, head, xn, logits, k->c.vocab, k->c.dim, n, 0);
+}
+
+size_t blk_argmax_scratch_bytes(int n) { return up((size_t)n * kArgParts * 8); }
+void blk_argmax(BlkKernels *k, id<MTLComputeCommandEncoder> enc, BlkBuf vals, int rows, BlkBuf out, BlkBuf scratch, int n) {
+    check_n(n);
+    begin(k, enc, P_ARGMAX_PART);
+    buf(enc, vals, 0), buf(enc, scratch, 1), val(enc, rows, 2);
+    tgs(enc, kArgParts, n, 256);
+    begin(k, enc, P_ARGMAX_FIN);
+    buf(enc, scratch, 0), buf(enc, out, 1), val(enc, kArgParts, 2);
+    tgs(enc, n, 1, 32);
+}
+
+size_t blk_topk_scratch_bytes(int n, int kk) { return 2 * up((size_t)n * kTopkParts * kk * 4); }
+void blk_topk(BlkKernels *k, id<MTLComputeCommandEncoder> enc, BlkBuf vals, int rows, int kk, BlkBuf vals_out, BlkBuf ids_out,
+              BlkBuf scratch, int n) {
+    check_n(n);
+    if (kk < 1 || kk > 64) {
+        fprintf(stderr, "block: top %d (1..64)\n", kk);
+        abort();
+    }
+    const BlkBuf pv = scratch, pi = at(scratch, up((size_t)n * kTopkParts * kk * 4));
+    int merge = 0;
+    begin(k, enc, P_TOPK_PART);
+    buf(enc, vals, 0), buf(enc, vals, 1), buf(enc, pv, 2), buf(enc, pi, 3), val(enc, rows, 4), val(enc, kk, 5), val(enc, merge, 6);
+    tgs(enc, kTopkParts, n, 256);
+    merge = 1;
+    const int mrows = kTopkParts * kk;
+    begin(k, enc, P_TOPK_PART);
+    buf(enc, pv, 0), buf(enc, pi, 1), buf(enc, vals_out, 2), buf(enc, ids_out, 3), val(enc, mrows, 4), val(enc, kk, 5), val(enc, merge, 6);
+    tgs(enc, 1, n, 256);
+}
+
+bool blk_head_screen_build(BlkKernels *k, id<MTLCommandQueue> q, BlkBuf head, BlkHeadScreen *hs, char *err, size_t err_len) {
+    const int V = k->c.vocab, D = k->c.dim;
+    hs->rows = V, hs->k = D;
+    hs->q = [k->dev newBufferWithLength:(size_t)V * D options:MTLResourceStorageModeShared];
+    hs->s = [k->dev newBufferWithLength:(size_t)V * (D / 32) options:MTLResourceStorageModeShared];
+    hs->cb = [k->dev newBufferWithLength:(size_t)V * 4 options:MTLResourceStorageModeShared];
+    if (!hs->q || !hs->s || !hs->cb) {
+        set_err(err, err_len, "block: head screen buffers");
+        return false;
+    }
+    // gamma: each computed dot product (blk_gemv_bf16: k / 256 * 8 fmas per lane, then 5 levels of simd_sum; blk_head_z:
+    // 32 fmas per block, one exact power-of-two scale, k / 1024 additions per lane, 5 levels) is within gamma_m sum |w_i x_i|
+    // of the exact one, m the longest chain of roundings a product goes through (Higham 3.1): m <= k / 32 + 32 + 10 covers
+    // both. sum |w_i x_i| <= |w| |x| (Cauchy-Schwarz).
+    const double m = D / 32 + 32 + 10, u = 1.0 / (1 << 24);
+    const float gamma = (float)(m * u / (1 - m * u) * 1.01);
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    begin(k, enc, P_HEAD_QUANT);
+    buf(enc, head, 0), [enc setBuffer:hs->q offset:0 atIndex:1], [enc setBuffer:hs->s offset:0 atIndex:2];
+    [enc setBuffer:hs->cb offset:0 atIndex:3], val(enc, V, 4), val(enc, D, 5), val(enc, gamma, 6);
+    tgs(enc, (V + 7) / 8, 1, 256);
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) {
+        set_err(err, err_len, "block: head screen build failed");
+        return false;
+    }
+    return true;
+}
+
+size_t blk_head_screen_scratch_bytes(const BlkHeadScreen &hs, int n, int cap) {
+    return up((size_t)n * hs.rows * 4) + up((size_t)n * kScreenParts * 4) + up((size_t)n * 4) + up((size_t)n * 4) +
+           up((size_t)n * cap * 4);
+}
+void blk_head_screen(BlkKernels *k, id<MTLComputeCommandEncoder> enc, const BlkHeadScreen &hs, BlkBuf head, BlkBuf xn, BlkBuf out,
+                     BlkBuf scratch, int n, int cap) {
+    check_n(n);
+    const int V = hs.rows, D = hs.k;
+    const BlkBuf z = scratch, part = at(z, up((size_t)n * V * 4)), xnorm = at(part, up((size_t)n * kScreenParts * 4)),
+                 count = at(xnorm, up((size_t)n * 4)), cand = at(count, up((size_t)n * 4));
+    begin(k, enc, P_HEAD_Z);
+    [enc setBuffer:hs.q offset:0 atIndex:0], [enc setBuffer:hs.s offset:0 atIndex:1], buf(enc, xn, 2), buf(enc, z, 3);
+    val(enc, V, 4), val(enc, D, 5), val(enc, n, 6);
+    tgs(enc, (V + 7) / 8, 1, 256);
+    begin(k, enc, P_SCREEN_LO);
+    buf(enc, z, 0), [enc setBuffer:hs.cb offset:0 atIndex:1], buf(enc, xn, 2), buf(enc, part, 3), buf(enc, xnorm, 4);
+    val(enc, V, 5), val(enc, D, 6), buf(enc, count, 7);
+    tgs(enc, kScreenParts, n, 256);
+    begin(k, enc, P_SCREEN_SELECT);
+    buf(enc, z, 0), [enc setBuffer:hs.cb offset:0 atIndex:1], buf(enc, xnorm, 2), buf(enc, part, 3), buf(enc, cand, 4);
+    buf(enc, count, 5), val(enc, V, 6), val(enc, kScreenParts, 7), val(enc, cap, 8);
+    [enc dispatchThreads:MTLSizeMake(64 * 256, n, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    begin(k, enc, P_SCREEN_ROWS);
+    buf(enc, head, 0), buf(enc, xn, 1), buf(enc, cand, 2), buf(enc, count, 3), buf(enc, out, 4), val(enc, V, 5), val(enc, D, 6);
+    val(enc, cap, 7);
+    tgs(enc, n, 1, 1024);
+}
