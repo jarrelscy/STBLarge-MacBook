@@ -16,6 +16,150 @@
 
 <p align="center"><sub><b>English</b>&ensp;·&ensp;<a href="README.zh-CN.md">简体中文</a></sub></p>
 
+## This branch: DeepSeek-V4.1-Flash-1214 on Apple silicon (Metal)
+
+Branch `mac-dsv41` runs DeepSeek-V4.1-Flash-1214 on a 128 GB Apple M5 Max with Metal kernels. It uses the
+released weights as they are: FP8 with 32x32 block scales, FP4 routed experts and BF16. Nothing is
+requantized. The Python front end (`stblarge run`, `stblarge serve`, `scripts/bench_suite.py`) is upstream's,
+unchanged. The engine behind it is new and lives in `stbl/mac/`. It builds `stbl/libstbl.dylib` and
+implements the same C interface as the CUDA engine (`stbl/stbl.h`).
+
+It is a work in progress. It produces correct text, but it is not yet as fast as one DGX Spark.
+
+### Speed
+
+Decode speed in tokens per second, from `scripts/bench_suite.py` at its defaults: one sample per process,
+cold start, greedy, DSpark drafting on. Measured on an Apple M5 Max (40-core GPU, 128 GB) on 2026-12-19, at
+commit `64dfb98`. Spark figures are upstream's chart.
+
+| Sample | Mac, 90 GiB cap | Mac, 100 GiB cap | DGX Spark |
+|---|---:|---:|---:|
+| Code, C | 26.2 | 29.7 | 31.0 |
+| Code, Python | 21.6 | 24.2 | 26.7 |
+| Tool call, simple | 16.9 | 15.2 | 26.4 |
+| Tool call, parallel | 17.0 | 16.6 | 26.2 |
+| Tool call, multiple | 18.8 | 18.2 | 26.2 |
+| Airline support | 18.2 | 21.3 | 22.2 |
+| Chat | 21.2 | 22.1 | 19.3 |
+| Long document 1 | 15.6 | 16.4 | 21.3 |
+| Long writing, English | 19.9 | 20.9 | 18.4 |
+| Long writing, Chinese | 20.1 | 21.1 | 19.0 |
+| Essay, Chinese | 18.5 | 19.2 | 17.4 |
+| Story, English | 19.1 | 19.7 | 15.5 |
+| **Average of these 12** | **19.4** | **20.4** | **22.5** |
+
+- Long document 2 (a 22,435-token prompt) does not run yet. Prompts longer than 16,384 tokens need a
+  prefill change that is not done.
+- Prefill is 103 to 123 tokens per second on the 16K-token prompt, against the Spark's 277.
+- The 100 GiB cap is faster on longer outputs. On the short tool-call samples it was slower, because macOS
+  started to swap with other apps open.
+- What limits decode is reading routed experts from the SSD. The expert cache is 68 GiB under the 90 GiB cap
+  (78 GiB under 100), against about 104 GiB on the Spark. Short answers are mostly first-time loads.
+
+### Quality
+
+- Every weight keeps the bits of the released checkpoint. Activations are quantized as the official code
+  quantizes them, and sums are kept in FP32.
+- Against the official implementation, run on this Mac's CPU (`ref/mac/`), the logit differences are, at the
+  median, the same size as the official implementation's own differences when only its chunking changes. The
+  largest differences are somewhat bigger (6.8 against 4.5).
+- With drafting off, the output is identical across cache sizes, and with the stall-time guess on or off.
+- Known gap: some kernels add in a different order depending on how many rows they process. With drafting on,
+  a near-tie between two tokens can then depend on timing. Making the kernels independent of the row count is
+  the next correctness fix.
+
+### What you need
+
+- An Apple silicon Mac with 128 GB of memory. Tested only on an M5 Max.
+- Xcode 26 with its licence accepted (`sudo xcodebuild -license accept`).
+- [`uv`](https://docs.astral.sh/uv/) and Python 3.12.
+- About 810 GB of free disk: 510 GB for the checkpoint and 296 GB for the packed copy of the experts.
+
+### Install and run
+
+```bash
+git clone --branch mac-dsv41 https://github.com/jarrelscy/STBLarge-MacBook.git && cd STBLarge-MacBook
+uv venv .venv --python 3.12 && . .venv/bin/activate && uv pip install -e .
+make -C stbl/mac                      # builds stbl/libstbl.dylib
+```
+
+Download the checkpoint (about 510 GB) to `~/models/DeepSeek-V4.1-Flash-1214`. The tested revision is
+`1589ebaad349c28fa53ee02584ff0b48c1728522`.
+
+```bash
+huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
+  --revision 1589ebaad349c28fa53ee02584ff0b48c1728522 --local-dir ~/models/DeepSeek-V4.1-Flash-1214
+```
+
+Write the packed copy of the routed experts. This is a one-time step of a few minutes that writes 296 GB to
+`~/models/DeepSeek-V4.1-Flash-1214.mac-experts`. Each expert becomes one page-aligned block, so a cache miss
+is one direct read. Without it, the engine reads from the shards; a lone miss then takes 3.1 ms instead of
+1.9 ms, and the simulator puts decode about 25% slower.
+
+```bash
+make -C stbl/mac/experts pack
+stbl/build/mac/experts/pack --rev 1589ebaad349c28fa53ee02584ff0b48c1728522
+stbl/build/mac/experts/pack --check --deep   # optional: re-reads every expert and checks its CRC
+```
+
+Then run it as upstream does:
+
+```bash
+stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1214            # chat in the terminal
+stblarge serve deepseek-ai/DeepSeek-V4.1-Flash-1214          # HTTP API on port 8008
+```
+
+### Memory
+
+The engine keeps about 18 GiB of weights resident: attention, shared experts, the head, the DSpark drafter
+and Engram's small parts. Everything left under the cap is the expert cache.
+
+- The default cap is **90 GiB**. That leaves room for macOS and a few apps.
+- Use `--mem-cap 100` (or `STBL_MEM_CAP_GIB=100`) when little else is open. It is about 5% faster on average.
+- Upstream's `--reserve`, `--headroom` and `--cache-max-gib` still work.
+- Nothing else large can run at the same time.
+
+### Benchmark
+
+```bash
+python scripts/bench_suite.py fetch && python scripts/bench_suite.py build
+python scripts/bench_suite.py run OUT SAMPLE --lib stbl/libstbl.dylib   # one sample; repeat for each
+python scripts/bench_suite.py summary OUT
+```
+
+### Where things are
+
+| Path | What it is |
+|---|---|
+| `docs/mac/PLAN.md` | The plan: goals, quality bar, modules |
+| `docs/mac/<module>.md` | Each module: what it computes, how it was checked, measured times, what is not done |
+| `stbl/mac/core/` | Metal context, checkpoint reader, FP8 / FP4 / BF16 decoding |
+| `stbl/mac/linear/` | FP8 and BF16 matrix kernels for 1 to 16 rows, and the fused FP4 expert kernels |
+| `stbl/mac/experts/` | The SSD expert stream: cache, reader threads, packed copy, simulator |
+| `stbl/mac/attn/` | Attention of all 40 layers: compressed KV, indexer, candidate blocks |
+| `stbl/mac/block/` | mHC, router, shared expert, embedding, screened output head |
+| `stbl/mac/engram/` | Engram on layers 1 and 14, rows read from the SSD |
+| `stbl/mac/dspark/` | The DSpark drafter and the draft-and-verify protocol |
+| `stbl/mac/prefill/` | The layer-wise prompt pass |
+| `stbl/mac/engine/` | The step, the stall-time guess of the next layer's experts, and the C interface |
+| `ref/mac/` | The official implementation on the CPU, golden data, comparisons |
+
+### Next
+
+1. Compute each missing expert as soon as its read lands, so a layer does not wait for all of its misses.
+2. Free resident memory for the expert cache, starting with the drafter's 7 GB of experts.
+3. Kernels that give the same bits whatever the row count, so drafting never changes the text.
+4. Prompts over 16,384 tokens, and faster prefill.
+
+The Metal work builds on [Yide-Milo-Li/STBLarge-MacBook](https://github.com/Yide-Milo-Li/STBLarge-MacBook)'s
+earlier Metal port (its dispatcher and SSD expert cache design). Licence: AGPL-3.0, as upstream.
+
+---
+
+
+## Upstream: STBLarge on the DGX Spark
+
+
 **Single NVIDIA DGX Spark • 131 GB memory • single stream • cold start**
 
 <p align="center">
