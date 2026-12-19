@@ -11,8 +11,8 @@ CXXFLAGS := -O2 -std=c++17 -Wall -Wextra -Wno-unused-parameter -I$(HERE)
 OBJCFLAGS := $(CXXFLAGS) -fobjc-arc -DDSPARK_METAL_SRC='"$(HERE)dspark.metal"'
 LDFLAGS := -framework Metal -framework Foundation -pthread
 
-LIB_SRC := $(HERE)dspark.mm $(HERE)st_reader.cpp
-LIB_HDR := $(HERE)dspark.h $(HERE)protocol.h $(HERE)formats.h $(HERE)st_reader.h
+LIB_SRC := $(HERE)drafter.mm $(HERE)st_reader.cpp
+LIB_HDR := $(HERE)drafter.h $(HERE)protocol.h $(HERE)formats.h $(HERE)st_reader.h
 
 .PHONY: all test test-protocol test-drafter bench clean
 

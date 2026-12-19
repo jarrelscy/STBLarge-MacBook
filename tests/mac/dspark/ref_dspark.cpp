@@ -9,7 +9,7 @@
 
 #include "../../../stbl/mac/dspark/formats.h"
 
-using namespace dspark;
+using namespace stbl::mac::dspark;
 
 namespace dspark_ref {
 
@@ -29,6 +29,8 @@ void par(size_t n, F f) {
 using Vec = std::vector<float>;
 
 // a linear layer as the official linear(): FP8 weights quantize x to FP8 per 32 first; BF16 out when round
+bool g_rev = false;  // set around a Ref's calls (the tests run one reference at a time)
+
 Vec linear(const Drafter::Tensor &W, const float *x, int n, size_t xs, bool round = true, int grp = 0) {
     Vec xq((size_t)n * xs);
     memcpy(xq.data(), x, xq.size() * 4);
@@ -41,12 +43,20 @@ Vec linear(const Drafter::Tensor &W, const float *x, int n, size_t xs, bool roun
     par((size_t)W.rows, [&](size_t r) {
         const size_t xo = grp ? (r / grp) * K : 0;
         double acc[8] = {0};
-        for (int k = 0; k < K; k++) {
+        float accf[8] = {0};
+        for (int kk = 0; kk < K; kk++) {
+            const int k = g_rev ? K - 1 - kk : kk;
             const double w = W.type == 2 ? (double)e4m3_to_f32(w8[r * K + k]) * e8m0_to_f32(s8[(r / 32) * kb + k / 32])
                                          : (double)bf16_to_f32(w16[r * K + k]);
-            for (int j = 0; j < n; j++) acc[j] += w * xq[(size_t)j * xs + xo + k];
+            if (g_rev)
+                for (int j = 0; j < n; j++) accf[j] += (float)w * xq[(size_t)j * xs + xo + k];
+            else
+                for (int j = 0; j < n; j++) acc[j] += w * xq[(size_t)j * xs + xo + k];
         }
-        for (int j = 0; j < n; j++) y[(size_t)j * W.rows + r] = round ? bf16r((float)acc[j]) : (float)acc[j];
+        for (int j = 0; j < n; j++) {
+            const float v = g_rev ? accf[j] : (float)acc[j];
+            y[(size_t)j * W.rows + r] = round ? bf16r(v) : v;
+        }
     });
     return y;
 }
@@ -80,9 +90,10 @@ void quant_rows(float *x, size_t count) { act_quant_fp8(x, (int)count); }
 
 }  // namespace
 
-Ref::Ref(const Drafter &d) : d_(d), c_(d.config()), win_(c_.blocks, std::vector<float>((size_t)c_.window * c_.head_dim, 0.f)) {}
+Ref::Ref(const Drafter &d, bool fp32_reverse) : d_(d), rev_(fp32_reverse), c_(d.config()), win_(c_.blocks, std::vector<float>((size_t)c_.window * c_.head_dim, 0.f)) {}
 
 void Ref::feed(int p, const float *mh) {
+    g_rev = rev_;
     const Config &c = c_;
     Vec x = linear(d_.tensor("main_proj"), mh, 1, (size_t)c.T() * c.dim);
     Vec mx = rmsnorm(x.data(), (const float *)d_.tensor("main_norm").data, 1, c.dim, c.eps);
@@ -97,6 +108,7 @@ void Ref::feed(int p, const float *mh) {
 }
 
 Out Ref::draft(int pos, int token, int n, bool with_head) const {
+    g_rev = rev_;
     const Config &c = c_;
     const int i = pos - 1, r0 = i + 1, nwin = std::min(c.window, i + 1), D = c.dim, HC = c.hc, H = HC * D;
     const int qd = c.heads * c.head_dim, mix = (2 + HC) * HC;

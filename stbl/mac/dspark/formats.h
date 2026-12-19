@@ -7,7 +7,7 @@
 #include <stdint.h>
 #include <string.h>
 
-namespace dspark {
+namespace stbl::mac::dspark {
 
 inline float bf16_to_f32(uint16_t b) {
     uint32_t u = (uint32_t)b << 16;
@@ -81,4 +81,4 @@ inline void act_quant_fp8(float *x, int n) {
     }
 }
 
-}  // namespace dspark
+}  // namespace stbl::mac::dspark

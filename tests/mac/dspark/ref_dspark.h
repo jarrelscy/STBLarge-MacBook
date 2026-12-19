@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-#include "../../../stbl/mac/dspark/dspark.h"
+#include "../../../stbl/mac/dspark/drafter.h"
 
 namespace dspark_ref {
 
@@ -25,7 +25,9 @@ struct Out {
 
 class Ref {
    public:
-    explicit Ref(const dspark::Drafter &d);
+    // fp32_reverse: the products of every linear summed in FP32 from the last column to the first (the same math in another
+    // order and precision: how far the reference moves from itself, the yardstick for the GPU's distance from it)
+    explicit Ref(const stbl::mac::dspark::Drafter &d, bool fp32_reverse = false);
     // the window rows of position p from its target features mh [T][dim] (DSparkAttention's main_kv, written at p % window)
     void feed(int p, const float *mh);
     // the drafts after `token` with the last position i = pos - 1 (forward_spec at start_pos = i, block of n)
@@ -36,8 +38,9 @@ class Ref {
     mutable std::map<std::string, std::vector<float>> dbg;
 
    private:
-    const dspark::Drafter &d_;
-    dspark::Config c_;
+    const stbl::mac::dspark::Drafter &d_;
+    bool rev_ = false;
+    stbl::mac::dspark::Config c_;
     std::vector<std::vector<float>> win_;
 };
 

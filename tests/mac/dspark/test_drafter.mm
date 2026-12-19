@@ -12,12 +12,12 @@
 #include <string>
 #include <vector>
 
-#include "../../../stbl/mac/dspark/dspark.h"
+#include "../../../stbl/mac/dspark/drafter.h"
 #include "../../../stbl/mac/dspark/formats.h"
 #include "../../../stbl/mac/dspark/st_reader.h"
 #include "ref_dspark.h"
 
-using namespace dspark;
+using namespace stbl::mac::dspark;
 
 static int g_fail = 0;
 #define CHECK(cond, ...)                         \
@@ -65,18 +65,20 @@ static std::vector<float> random_features(uint64_t seed, int rows, size_t TD) {
     return v;
 }
 
-// One draft compared with the reference. Tolerances: the GPU sums in FP32 in another order than the FP64 reference, so a
-// value can land on the other side of a BF16 or FP8 rounding boundary; one such flip moves its element by a BF16 unit
-// (0.4 %) or an FP8 unit (6 %), and the blocks carry it on. Over 3 blocks of 5 positions this stays well below 1 % of the
-// L2 norm (measured: about 1e-3); a kernel error (a wrong index, scale or rounding) gives O(1).
-static void check_draft(Drafter &d, const dspark_ref::Ref &ref, int pos, int token, int n, const char *label) {
+// One draft compared with the reference. The GPU sums in FP32 in another order than the FP64 reference, so a value can land
+// on the other side of a BF16 or FP8 rounding boundary and move by a BF16 unit (0.4 %) or an FP8 unit (6 to 12 %); every
+// FP8-quantized linear turns a 1e-3 input difference into about 1e-2 that way, and the router's top 3 flips on near ties.
+// So the bar is the reference's own drift when only its summation order and precision change (FP32, reversed; the plan's
+// quality bar), times 3; past a routing near tie (checked to be one) only the drafts up to it are compared. The stage
+// tests (stage_tests: equal inputs, a stage at a time) are the tight check of the kernels.
+static void check_draft(Drafter &d, const dspark_ref::Ref &ref, const dspark_ref::Ref &ref32, int pos, int token, int n, const char *label) {
     printf("%s: pos %d, token %d, %d drafts\n", label, pos, token, n);
     int ids[kMaxPos];
     float conf[kMaxPos];
     d.draft(token, ids, conf, n);
     const DraftTiming t = d.timing();
     const auto t0 = std::chrono::steady_clock::now();
-    const dspark_ref::Out r = ref.draft(pos, token, n);
+    const dspark_ref::Out r = ref.draft(pos, token, n), r32 = ref32.draft(pos, token, n);
     printf("  (reference %.1f s; GPU draft %.0f us)\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
            t.total_us);
     const Config &c = d.config();
@@ -118,7 +120,11 @@ static void check_draft(Drafter &d, const dspark_ref::Ref &ref, int pos, int tok
         printf("  block %d: router products max |d| %.2e, smallest top-k gap %.2e%s\n", b, sdiff, min_gap,
                flips ? ": a near tie, later values not compared" : "");
     }
-    const double tol = flips ? 1.0 : 1e-2;  // past a near tie, only the drafts' agreement up to it is checked
+    // the yardstick: the reference against itself summed in FP32 in reverse order (the same math, another order: its FP8 and
+    // BF16 rounding boundaries fall elsewhere just as the GPU's do); the GPU may be at most 3x as far from the reference
+    const Err sf = compare(r32.features, r.features), sl = compare(r32.logits, r.logits);
+    printf("  self-drift (FP32 reversed): features rel %.2e, logits rel %.2e\n", sf.rel, sl.rel);
+    const double tol = flips ? 1e30 : 3 * sf.rel + 2e-3, tol_l = flips ? 1e30 : 3 * sl.rel + 2e-3;  // past a near tie: drafts only
     const Err ef = compare(d.last_features(), r.features), eh = compare(d.last_head_input(), r.head_in);
     const Err el = compare(d.last_logits(n), r.logits);
     show("features", ef, r.features.size());
@@ -126,12 +132,12 @@ static void check_draft(Drafter &d, const dspark_ref::Ref &ref, int pos, int tok
     show("draft logits", el, r.logits.size());
     CHECK(ef.rel < tol, "features rel %.3e", ef.rel);
     CHECK(eh.rel < tol, "head input rel %.3e", eh.rel);
-    CHECK(el.rel < tol, "logits rel %.3e", el.rel);
+    CHECK(el.rel < tol_l, "logits rel %.3e", el.rel);
     // the drafts: equal, unless the reference's top two are closer than the logits' error allows; the chain stops at the
     // first such draft (the next context differs)
     int same = 0, close = 0;
     for (int k = 0; k < n; k++) {
-        const double tol = flips ? 1e30 : 8 * el.maxabs;
+        const double tol = flips ? 1e30 : 8 * std::max(el.maxabs, sl.maxabs);
         printf("  draft %d: GPU %6d conf %+.4f | ref %6d conf %+.4f margin %.4f\n", k, ids[k], conf[k], r.ids[k], r.conf[k], r.margin[k]);
         if (ids[k] != r.ids[k]) {
             CHECK(r.margin[k] < tol, "draft %d differs with a reference margin %.4f (tolerance %.4f)", k, r.margin[k], tol);
@@ -139,7 +145,9 @@ static void check_draft(Drafter &d, const dspark_ref::Ref &ref, int pos, int tok
             break;
         }
         same++;
-        if (!flips) CHECK(fabs(conf[k] - r.conf[k]) < 0.02 + 0.02 * fabs(r.conf[k]), "confidence %d: %.4f vs %.4f", k, conf[k], r.conf[k]);
+        if (!flips)
+            CHECK(fabs(conf[k] - r.conf[k]) < 0.02 + 3 * fabs(r32.conf[k] - r.conf[k]), "confidence %d: %.4f vs %.4f (self-drift %.4f)", k, conf[k],
+                  r.conf[k], r32.conf[k]);
     }
     printf("  drafts equal %d, stopped at a near tie %d\n", same, close);
 }
@@ -164,28 +172,28 @@ static void synthetic_tests() {
     const size_t TD = (size_t)c.T() * c.dim;
     {
         // a prefill of 140 positions (the ring wraps: its last 128 enter the windows), a draft after it
-        dspark_ref::Ref ref(*d);
+        dspark_ref::Ref ref(*d), ref32(*d, true);
         const int P = 140;
         std::vector<float> mh = random_features(7, P, TD);
         d->set_features(0, P, mh.data());
-        for (int p = P - c.window; p < P; p++) ref.feed(p, mh.data() + (size_t)p * TD);
-        check_draft(*d, ref, P, 1234, c.block, "prefill 140, draft");
+        for (int p = P - c.window; p < P; p++) ref.feed(p, mh.data() + (size_t)p * TD), ref32.feed(p, mh.data() + (size_t)p * TD);
+        check_draft(*d, ref, ref32, P, 1234, c.block, "prefill 140, draft");
         // a verify of 4 rows at 140 keeping 2: positions 140, 141 enter the windows at the next draft, 142, 143 never
         std::vector<float> mv = random_features(8, 4, TD);
         d->set_features(P, 4, mv.data());
         d->rollback(P + 2);
-        ref.feed(P, mv.data()), ref.feed(P + 1, mv.data() + TD);
-        check_draft(*d, ref, P + 2, 99, c.block, "verify 4 keep 2, draft");
+        ref.feed(P, mv.data()), ref.feed(P + 1, mv.data() + TD), ref32.feed(P, mv.data()), ref32.feed(P + 1, mv.data() + TD);
+        check_draft(*d, ref, ref32, P + 2, 99, c.block, "verify 4 keep 2, draft");
     }
     {
         // a short sequence: the window not yet full (nwin = 10), and a block of 7 (STBL_DRAFT_EXT's)
-        dspark_ref::Ref ref(*d);
+        dspark_ref::Ref ref(*d), ref32(*d, true);
         d->reset();
         const int P = 10;
         std::vector<float> mh = random_features(9, P, TD);
         d->set_features(0, P, mh.data());
-        for (int p = 0; p < P; p++) ref.feed(p, mh.data() + (size_t)p * TD);
-        check_draft(*d, ref, P, 128000, 7, "prefill 10, long block");
+        for (int p = 0; p < P; p++) ref.feed(p, mh.data() + (size_t)p * TD), ref32.feed(p, mh.data() + (size_t)p * TD);
+        check_draft(*d, ref, ref32, P, 128000, 7, "prefill 10, long block");
     }
     {
         // the Markov bias and its cache: a kept vector is the one computed afresh
@@ -349,6 +357,17 @@ int main(int argc, char **argv) {
             if (!strcmp(argv[i], "--real") && i + 1 < argc) real = argv[++i];
             else if (!strcmp(argv[i], "--bench") && i + 1 < argc) iters = atoi(argv[++i]);
             else if (!strcmp(argv[i], "--skip-synthetic")) syn = false;
+            else if (!strcmp(argv[i], "--profile")) {
+                auto d = Drafter::synthetic(2, 4096);
+                const Config &c = d->config();
+                std::vector<float> mh = random_features(11, 128, (size_t)c.T() * c.dim);
+                d->set_features(0, 128, mh.data());
+                int ids[kMaxPos];
+                float conf[kMaxPos];
+                d->draft(5, ids, conf);
+                for (auto &p : d->profile(5, 10)) printf("  %-30s %8.1f us\n", p.first.c_str(), p.second);
+                return 0;
+            }
 
         }
         try {
@@ -373,12 +392,12 @@ int main(int argc, char **argv) {
                            d->resident_bytes() / 1e9);
                     const Config &c = d->config();
                     const size_t TD = (size_t)c.T() * c.dim;
-                    dspark_ref::Ref ref(*d);
+                    dspark_ref::Ref ref(*d), ref32(*d, true);
                     // target features: random BF16 at the hidden stream's scale (the real ones need the main model: the engine's test)
                     std::vector<float> mh = random_features(21, 40, TD);
                     d->set_features(0, 40, mh.data());
-                    for (int p = 0; p < 40; p++) ref.feed(p, mh.data() + (size_t)p * TD);
-                    check_draft(*d, ref, 40, 671, c.block, "real weights, prefill 40");
+                    for (int p = 0; p < 40; p++) ref.feed(p, mh.data() + (size_t)p * TD), ref32.feed(p, mh.data() + (size_t)p * TD);
+                    check_draft(*d, ref, ref32, 40, 671, c.block, "real weights, prefill 40");
                     bench(*d, iters);
                 }
             }

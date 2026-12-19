@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace dspark {
+namespace stbl::mac::dspark {
 
 // A JSON value (enough for config.json and safetensors headers).
 struct Json {
@@ -50,7 +50,29 @@ class StDir {
     std::map<std::string, StTensor> by_name_;
 };
 
+}  // namespace stbl::mac::dspark
+#include "drafter.h"
+namespace stbl::mac::dspark {
+
+// StDir as the drafter's TensorSource
+class StDirSource : public TensorSource {
+   public:
+    explicit StDirSource(const StDir &d) : d_(d) {}
+    bool find(const std::string &name, SrcTensor &out) const override {
+        const StTensor *t = d_.find(name);
+        if (!t) return false;
+        out.dtype = t->dtype, out.shape = t->shape, out.nbytes = t->nbytes, out.handle = t;
+        return true;
+    }
+    void read(const SrcTensor &t, uint64_t off, uint64_t n, void *dst) const override {
+        d_.read_range(*(const StTensor *)t.handle, off, n, dst);
+    }
+
+   private:
+    const StDir &d_;
+};
+
 // The text of a file (throws when it cannot be read).
 std::string read_file(const std::string &path);
 
-}  // namespace dspark
+}  // namespace stbl::mac::dspark

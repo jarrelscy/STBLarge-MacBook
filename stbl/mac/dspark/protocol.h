@@ -16,7 +16,7 @@
 #include <string>
 #include <vector>
 
-namespace dspark {
+namespace stbl::mac::dspark {
 
 constexpr int kMaxPos = 8;  // a forward's widest (the engine's kMaxPos): the token and at most 7 drafts (STBL_DRAFT_EXT)
 
@@ -176,4 +176,4 @@ inline double now_seconds() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-}  // namespace dspark
+}  // namespace stbl::mac::dspark

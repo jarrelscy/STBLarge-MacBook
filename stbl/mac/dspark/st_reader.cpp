@@ -8,7 +8,7 @@
 #include <algorithm>
 #include <stdexcept>
 
-namespace dspark {
+namespace stbl::mac::dspark {
 
 namespace {
 
@@ -219,4 +219,4 @@ void StDir::read_range(const StTensor &t, uint64_t off, uint64_t n, void *dst) c
 
 void StDir::read(const StTensor &t, void *dst) const { read_range(t, 0, t.nbytes, dst); }
 
-}  // namespace dspark
+}  // namespace stbl::mac::dspark

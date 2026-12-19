@@ -77,6 +77,88 @@ kernel void gemv_fp8(device const uchar *W [[buffer(0)]], device const uchar *S 
         }
 }
 
+// The same products specialized on the position count NP and the rows a simdgroup takes RS (function constants): each lane
+// holds its 8 columns of the NP inputs in registers and runs them over RS rows, so a weight byte costs 4 NP / RS bytes of
+// activation reads (from the cache) instead of 4 NP / 2. Threadgroups of 8 simdgroups: 8 RS rows.
+constant uint NP [[function_constant(0)]];
+constant uint RS [[function_constant(1)]];
+kernel void gemv_fp8_np(device const uchar *W [[buffer(0)]], device const uchar *S [[buffer(1)]], device const float *x [[buffer(2)]],
+                        device float *y [[buffer(3)]], constant GemvArgs &a [[buffer(4)]], uint tg [[threadgroup_position_in_grid]],
+                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint r0 = (tg * 8 + sg) * RS;
+    if (r0 >= a.R) return;
+    const uint K = a.K, kb = K / 32;
+    float acc[16][8];
+    for (uint q = 0; q < RS; q++)
+        for (uint j = 0; j < NP; j++) acc[q][j] = 0.f;
+    const uint xoff = a.grp ? (r0 / a.grp) * K : 0;  // RS rows never straddle a group (grp % RS == 0)
+    for (uint k0 = lane * 8; k0 < K; k0 += 256) {
+        float xv[8][8];
+        for (uint j = 0; j < NP; j++) {
+            device const float4 *xp = (device const float4 *)(x + (ulong)j * a.xs + xoff + k0);
+            const float4 u = xp[0], v = xp[1];
+            xv[j][0] = u.x, xv[j][1] = u.y, xv[j][2] = u.z, xv[j][3] = u.w, xv[j][4] = v.x, xv[j][5] = v.y, xv[j][6] = v.z, xv[j][7] = v.w;
+        }
+        for (uint q = 0; q < RS; q++) {
+            const ulong r = r0 + q;
+            if (r >= a.R) break;
+            const uint2 wb = *(device const uint2 *)(W + r * K + k0);
+            const float sc = e8m0(S[(r / 32) * kb + k0 / 32]);
+            float w[8];
+            w[0] = e4m3(wb.x & 0xff), w[1] = e4m3((wb.x >> 8) & 0xff), w[2] = e4m3((wb.x >> 16) & 0xff), w[3] = e4m3(wb.x >> 24);
+            w[4] = e4m3(wb.y & 0xff), w[5] = e4m3((wb.y >> 8) & 0xff), w[6] = e4m3((wb.y >> 16) & 0xff), w[7] = e4m3(wb.y >> 24);
+            for (uint j = 0; j < NP; j++) {
+                float s = 0.f;
+                for (uint i = 0; i < 8; i++) s += w[i] * xv[j][i];
+                acc[q][j] += s * sc;
+            }
+        }
+    }
+    for (uint q = 0; q < RS; q++) {
+        if (r0 + q >= a.R) break;
+        for (uint j = 0; j < NP; j++) {
+            const float v = simd_sum(acc[q][j]);
+            if (lane == 0) y[(ulong)j * a.ys + r0 + q] = a.round_out ? bf16r(v) : v;
+        }
+    }
+}
+kernel void gemv_bf16_np(device const ushort *W [[buffer(0)]], device const float *x [[buffer(2)]], device float *y [[buffer(3)]],
+                         constant GemvArgs &a [[buffer(4)]], uint tg [[threadgroup_position_in_grid]],
+                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint r0 = (tg * 8 + sg) * RS;
+    if (r0 >= a.R) return;
+    float acc[16][8];
+    for (uint q = 0; q < RS; q++)
+        for (uint j = 0; j < NP; j++) acc[q][j] = 0.f;
+    for (uint k0 = lane * 8; k0 < a.K; k0 += 256) {
+        float xv[8][8];
+        for (uint j = 0; j < NP; j++) {
+            device const float4 *xp = (device const float4 *)(x + (ulong)j * a.xs + k0);
+            const float4 u = xp[0], v = xp[1];
+            xv[j][0] = u.x, xv[j][1] = u.y, xv[j][2] = u.z, xv[j][3] = u.w, xv[j][4] = v.x, xv[j][5] = v.y, xv[j][6] = v.z, xv[j][7] = v.w;
+        }
+        for (uint q = 0; q < RS; q++) {
+            const ulong r = r0 + q;
+            if (r >= a.R) break;
+            const uint4 wb = *(device const uint4 *)(W + r * a.K + k0);
+            float w[8];
+            for (uint t = 0; t < 4; t++) w[2 * t] = as_type<float>(wb[t] << 16), w[2 * t + 1] = as_type<float>(wb[t] & 0xffff0000u);
+            for (uint j = 0; j < NP; j++) {
+                float s = 0.f;
+                for (uint i = 0; i < 8; i++) s += w[i] * xv[j][i];
+                acc[q][j] += s;
+            }
+        }
+    }
+    for (uint q = 0; q < RS; q++) {
+        if (r0 + q >= a.R) break;
+        for (uint j = 0; j < NP; j++) {
+            const float v = simd_sum(acc[q][j]);
+            if (lane == 0) y[(ulong)j * a.ys + r0 + q] = a.round_out ? bf16r(v) : v;
+        }
+    }
+}
+
 // y[j][r] = sum_k bf16(W[r][k]) x[j][k], one simdgroup a row, 8 values a lane a step.
 kernel void gemv_bf16(device const ushort *W [[buffer(0)]], device const float *x [[buffer(2)]], device float *y [[buffer(3)]],
                       constant GemvArgs &a [[buffer(4)]], uint tg [[threadgroup_position_in_grid]],
@@ -388,9 +470,9 @@ kernel void embed(device const ushort *table [[buffer(0)]], device const int *to
     for (uint c = 0; c < hc; c++) h[((ulong)j * hc + c) * dim + d] = v;
 }
 
-// The draft head's input from the target: mh[row][t] = bf16(mean of the hc copies of the stream h[j]) for target layer t
+// The draft head's input from the target: mh[ring row of position][t] = bf16(mean of the hc copies of the stream h[j]) for target layer t
 struct MeanArgs {
-    uint hc, dim, t, T, row0, n;
+    uint hc, dim, t, T, row0, n, rows, pad;  // rows: the ring's (row (row0 + j) % rows)
 };
 kernel void hc_mean(device const float *h [[buffer(0)]], device float *mh [[buffer(1)]], constant MeanArgs &a [[buffer(2)]],
                     uint2 g [[thread_position_in_grid]]) {
@@ -398,7 +480,7 @@ kernel void hc_mean(device const float *h [[buffer(0)]], device float *mh [[buff
     if (d >= a.dim || j >= a.n) return;
     float s = 0.f;
     for (uint c = 0; c < a.hc; c++) s += h[((ulong)j * a.hc + c) * a.dim + d];
-    mh[((ulong)(a.row0 + j) * a.T + a.t) * a.dim + d] = bf16r(s / float(a.hc));
+    mh[((ulong)((a.row0 + j) % a.rows) * a.T + a.t) * a.dim + d] = bf16r(s / float(a.hc));
 }
 
 // rows j of src into rows slot[j] of dst (width floats each)

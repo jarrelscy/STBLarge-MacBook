@@ -11,10 +11,10 @@
 #include <functional>
 #include <vector>
 
-#include "../../../stbl/mac/dspark/dspark.h"
+#include "../../../stbl/mac/dspark/drafter.h"
 #include "../../../stbl/mac/dspark/protocol.h"
 
-using namespace dspark;
+using namespace stbl::mac::dspark;
 
 static int g_fail = 0;
 #define CHECK(cond, ...)                \

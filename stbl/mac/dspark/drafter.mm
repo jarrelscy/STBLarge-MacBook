@@ -3,13 +3,14 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include "dspark.h"
+#include "drafter.h"
 
 #include <math.h>
 #include <string.h>
 
 #include <algorithm>
 #include <chrono>
+#include <functional>
 #include <map>
 #include <stdexcept>
 #include <thread>
@@ -21,7 +22,7 @@
 #define DSPARK_METAL_SRC "stbl/mac/dspark/dspark.metal"
 #endif
 
-namespace dspark {
+namespace stbl::mac::dspark {
 
 namespace {
 
@@ -68,7 +69,7 @@ struct HcArgs {
     float norm_eps, hc_eps, pad0, pad1;
 };
 struct MeanArgs {
-    uint32_t hc, dim, t, T, row0, n;
+    uint32_t hc, dim, t, T, row0, n, rows, pad;
 };
 struct AttnArgs {
     uint32_t heads, d, nwin, n;
@@ -123,8 +124,10 @@ struct Drafter::Impl {
     id<MTLBuffer> logits, mkcache, emb, top2, pick, toks, cs, cs_f, slots_f, mh, mx, ctxs;
     int ctx = 0;
 
-    // positions: pos (the target's), ds_pos (windows written below it), the feature rows' first position and count
-    int pos = 0, ds_pos = 0, feat_pos0 = 0, feat_n = 0;
+    // positions: pos (the target's), ds_pos (windows written below it), the last forward's first position and rows.
+    // The target features are a ring of ring_rows rows by position (p % ring_rows): the window's positions and a forward's,
+    // so that forwards with no draft between them (a prefill in forwards of 8) leave their rows for the next flush.
+    int pos = 0, ds_pos = 0, batch_pos0 = 0, batch_n = 0, ring_rows = 0;
     DraftCalib cal;
     RuleState rule{cal};
     RuleSwitches sw;
@@ -139,17 +142,20 @@ struct Drafter::Impl {
     uint64_t mk_clock = 0, mk_hits = 0, mk_misses = 0;
 
     // ---- setup -----------------------------------------------------------------------------------------
-    void init_metal(id<MTLDevice> d, id<MTLCommandQueue> qq0) {
+    // metal: the kernels' source text (the engine's embedded copy), or empty: the file (DSPARK_METAL, else the build's path)
+    void init_metal(id<MTLDevice> d, id<MTLCommandQueue> qq0, const std::string &metal) {
         dev = d ? d : MTLCreateSystemDefaultDevice();
         if (!dev) throw std::runtime_error("dspark: no Metal device");
         q = qq0 ? qq0 : [dev newCommandQueue];
         const char *src_path = getenv("DSPARK_METAL");
-        const std::string src = read_file(src_path && src_path[0] ? src_path : DSPARK_METAL_SRC);
+        const std::string src = !metal.empty() ? metal : read_file(src_path && src_path[0] ? src_path : DSPARK_METAL_SRC);
         MTLCompileOptions *opt = [MTLCompileOptions new];
         opt.mathMode = MTLMathModeSafe;
         NSError *err = nil;
         lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:src.c_str()] options:opt error:&err];
         if (!lib) throw std::runtime_error(std::string("dspark: kernels: ") + [[err localizedDescription] UTF8String]);
+        if (const char *v = getenv("DSPARK_RS"); v && v[0]) rs_fp8 = std::max(1, std::min(16, atoi(v)));
+        if (const char *v = getenv("DSPARK_RS16"); v && v[0]) rs_bf16 = std::max(1, std::min(16, atoi(v)));
         for (const char *k : {"gemv_fp8", "gemv_bf16", "expert_gate_up", "expert_down", "route_topk", "moe_sum", "swiglu", "act_quant",
                               "rms_norm", "rope", "hc_dot", "hc_split", "hc_pre", "hc_post", "embed", "hc_mean", "scatter_rows", "attn",
                               "argmax2"}) {
@@ -179,7 +185,8 @@ struct Drafter::Impl {
         mid = fbuf(M * c.topk * c.inter), eo = fbuf(M * c.topk * D), shout = fbuf(M * D);
         logits = fbuf(M * (size_t)c.vocab), emb = fbuf(c.rank), top2 = fbuf(M * 2), pick = fbuf(M), toks = fbuf(M), cs = fbuf(M * c.rope);
         cs_f = fbuf((size_t)c.window * c.rope), slots_f = fbuf(c.window), ctxs = fbuf(M * c.rank);
-        mh = fbuf((size_t)c.window * c.T() * D), mx = fbuf(M * D);
+        ring_rows = c.window + kMaxPos;
+        mh = fbuf((size_t)ring_rows * c.T() * D), mx = fbuf(M * D);
         mk_cap = std::max(1, c.rank / 2);
         mkcache = buf((size_t)mk_cap * c.vocab * 4);
         mk_slot.assign(c.vocab, -1), mk_tok.assign(mk_cap, -1), mk_used.assign(mk_cap, 0);
@@ -191,6 +198,23 @@ struct Drafter::Impl {
 
     // ---- encoding helpers ---------------------------------------------------------------------------------
     id<MTLComputePipelineState> P(const char *k) { return ps.at(k); }
+    int rs_fp8 = 4, rs_bf16 = 8;  // rows a simdgroup (DSPARK_RS / DSPARK_RS16 to try others)
+    // gemv_fp8_np / gemv_bf16_np for np positions and rs rows a simdgroup, made at first use
+    id<MTLComputePipelineState> PN(const char *k, int np, int rs) {
+        const std::string key = std::string(k) + "#" + std::to_string(np) + "#" + std::to_string(rs);
+        auto it = ps.find(key);
+        if (it != ps.end()) return it->second;
+        MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+        uint32_t a = (uint32_t)np, b = (uint32_t)rs;
+        [cv setConstantValue:&a type:MTLDataTypeUInt atIndex:0];
+        [cv setConstantValue:&b type:MTLDataTypeUInt atIndex:1];
+        NSError *err = nil;
+        id<MTLFunction> f = [lib newFunctionWithName:[NSString stringWithUTF8String:k] constantValues:cv error:&err];
+        if (!f) throw std::runtime_error(std::string("dspark: no kernel ") + k);
+        id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:f error:&err];
+        if (!p) throw std::runtime_error(std::string("dspark: pipeline ") + key);
+        return ps[key] = p;
+    }
     static void grid_tg(id<MTLComputeCommandEncoder> e, id<MTLComputePipelineState> p, MTLSize tgs, NSUInteger threads) {
         [e setComputePipelineState:p];
         [e dispatchThreadgroups:tgs threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
@@ -217,9 +241,10 @@ struct Drafter::Impl {
         [e setBytes:&a length:sizeof(a) atIndex:4];
         if (L.type == 2) {
             [e setBuffer:L.s offset:0 atIndex:1];
-            grid_tg(e, P("gemv_fp8"), MTLSizeMake((L.R + 15) / 16, 1, 1), 256);
+            const int rs = grp && grp % rs_fp8 ? 1 : rs_fp8;
+            grid_tg(e, PN("gemv_fp8_np", n, rs), MTLSizeMake((L.R + 8 * rs - 1) / (8 * rs), 1, 1), 256);
         } else {
-            grid_tg(e, P("gemv_bf16"), MTLSizeMake((L.R + 7) / 8, 1, 1), 256);
+            grid_tg(e, PN("gemv_bf16_np", n, rs_bf16), MTLSizeMake((L.R + 8 * rs_bf16 - 1) / (8 * rs_bf16), 1, 1), 256);
         }
     }
     // The official linear(): FP8 weights take their input quantized to FP8 per 32 (power-of-two scales), the output BF16.
@@ -371,20 +396,19 @@ struct Drafter::Impl {
         grid_th(e, P("moe_sum"), MTLSizeMake(c.dim, n, 1));
     }
 
-    // The windows of positions ds_pos .. pos - 1 from their feature rows (the last forward's kept rows), 8 at a time, each
-    // chunk with its own rope rows and ring slots (cs_f, slots_f), so that one command buffer takes them all.
+    // The windows of positions ds_pos .. pos - 1 from their feature rows (ring rows by position), up to 8 at a time and
+    // never across the ring's end, each chunk with its own rope rows and ring slots (cs_f, slots_f), so that one command
+    // buffer takes them all.
     int flush(id<MTLComputeCommandEncoder> e) {
+        ds_pos = std::max(ds_pos, pos - c.window);  // older positions are out of every window
         if (ds_pos >= pos) return 0;
-        if (ds_pos < feat_pos0) throw std::runtime_error("dspark: draft window has a gap (positions " + std::to_string(ds_pos) + " .. " +
-                                                         std::to_string(feat_pos0 - 1) + " were never captured)");
-        if (pos > feat_pos0 + feat_n) throw std::runtime_error("dspark: positions past the captured rows");
         const int total = pos - ds_pos;
         const size_t D = c.dim, TD = (size_t)c.T() * D;
         rope_table(cs_f, ds_pos, total);
         int *sl = (int *)[slots_f contents];
         for (int j = 0; j < total; j++) sl[j] = (ds_pos + j) % c.window;
-        for (int a = 0; a < total; a += kMaxPos) {
-            const int p0 = ds_pos + a, cnt = std::min(kMaxPos, total - a), row = p0 - feat_pos0;
+        for (int a = 0; a < total;) {
+            const int p0 = ds_pos + a, row = p0 % ring_rows, cnt = std::min({kMaxPos, total - a, ring_rows - row});
             // main_x = main_norm(main_proj(cat of the target layers' means))
             act_quant(e, mh, row * TD, xq, 0, (uint32_t)(cnt * TD));
             gemv(e, main_proj, xq, 0, (uint32_t)TD, mx, 0, (uint32_t)D, cnt, true);
@@ -401,6 +425,7 @@ struct Drafter::Impl {
                 [e setBytes:&w length:4 atIndex:3];
                 grid_th(e, P("scatter_rows"), MTLSizeMake(w, cnt, 1));
             }
+            a += cnt;
         }
         ds_pos = pos;
         return total;
@@ -546,14 +571,26 @@ Drafter::~Drafter() = default;
 
 namespace {
 
-id<MTLBuffer> upload_raw(Drafter::Impl &I, const StDir &f, const StTensor &t) {
+// the checkpoint through a TensorSource (core's st::Model in the engine, the local reader in the tests)
+struct Src {
+    const TensorSource &s;
+    SrcTensor need(const std::string &name) const {
+        SrcTensor t;
+        if (!s.find(name, t)) throw std::runtime_error("dspark: tensor " + name + " not found (or its shard incomplete)");
+        return t;
+    }
+    void read(const SrcTensor &t, void *dst) const { s.read(t, 0, t.nbytes, dst); }
+    void read_range(const SrcTensor &t, uint64_t off, uint64_t n, void *dst) const { s.read(t, off, n, dst); }
+};
+
+id<MTLBuffer> upload_raw(Drafter::Impl &I, const Src &f, const SrcTensor &t) {
     id<MTLBuffer> b = I.buf(t.nbytes);
     f.read(t, [b contents]);
     return b;
 }
 // a small F32 / BF16 vector as F32
-id<MTLBuffer> upload_f32(Drafter::Impl &I, const StDir &f, const std::string &name, size_t expect) {
-    const StTensor &t = f.need(name);
+id<MTLBuffer> upload_f32(Drafter::Impl &I, const Src &f, const std::string &name, size_t expect) {
+    const SrcTensor &t = f.need(name);
     std::vector<uint8_t> raw(t.nbytes);
     f.read(t, raw.data());
     size_t n = t.dtype == "F32" ? t.nbytes / 4 : t.dtype == "BF16" ? t.nbytes / 2 : 0;
@@ -566,8 +603,8 @@ id<MTLBuffer> upload_f32(Drafter::Impl &I, const StDir &f, const std::string &na
     }
     return b;
 }
-Lin load_lin(Drafter::Impl &I, const StDir &f, const std::string &name, int R, int K) {
-    const StTensor &w = f.need(name + ".weight");
+Lin load_lin(Drafter::Impl &I, const Src &f, const std::string &name, int R, int K) {
+    const SrcTensor &w = f.need(name + ".weight");
     if (w.shape.size() != 2 || w.shape[0] != R || w.shape[1] != K)
         throw std::runtime_error("dspark: unexpected shape of " + name);
     Lin L;
@@ -585,9 +622,9 @@ Lin load_lin(Drafter::Impl &I, const StDir &f, const std::string &name, int R, i
 }
 
 // The draft output head: the CUDA engine's FP8 copy of the BF16 output head (32 x 32 tiles, UE8M0 scales, nearest even)
-Lin quant_head(Drafter::Impl &I, const StDir &f) {
+Lin quant_head(Drafter::Impl &I, const Src &f) {
     const Config &c = I.c;
-    const StTensor &t = f.need("head.weight");
+    const SrcTensor &t = f.need("head.weight");
     if (t.dtype != "BF16" || t.nbytes != (uint64_t)c.vocab * c.dim * 2) throw std::runtime_error("dspark: unexpected head.weight");
     Lin L;
     L.R = c.vocab, L.K = c.dim, L.type = 2;
@@ -664,17 +701,22 @@ static void finish_setup(Drafter::Impl &I) {
     I.alloc_state();
 }
 
-std::unique_ptr<Drafter> Drafter::open(const std::string &dir, int ctx) { return open(dir, ctx, nil, nil); }
+std::unique_ptr<Drafter> Drafter::open(const std::string &dir, int ctx) {
+    StDir st(dir);
+    StDirSource src(st);
+    return open(src, Config::from_json(dir + "/config.json"), ctx, nil, nil, "");
+}
 
-std::unique_ptr<Drafter> Drafter::open(const std::string &dir, int ctx, id<MTLDevice> dev, id<MTLCommandQueue> q) {
+std::unique_ptr<Drafter> Drafter::open(const TensorSource &source, const Config &cfg, int ctx, id<MTLDevice> dev, id<MTLCommandQueue> q,
+                                       const std::string &metal) {
     std::unique_ptr<Drafter> d(new Drafter());
     Impl &I = *d->p_;
-    I.c = Config::from_json(dir + "/config.json");
+    I.c = cfg;
     I.ctx = ctx;
-    I.init_metal(dev, q);
+    I.init_metal(dev, q, metal);
     const Config &c = I.c;
     I.slot.reset(new SlotLayout(c));
-    StDir f(dir);
+    const Src f{source};
     const int qd = c.heads * c.head_dim;
     I.B.resize(c.blocks);
     for (int s = 0; s < c.blocks; s++) {
@@ -714,7 +756,7 @@ std::unique_ptr<Drafter> Drafter::open(const std::string &dir, int ctx, id<MTLDe
             try {
                 for (int m = 0; m < 3; m++) {
                     const std::string n = p + "ffn.experts." + std::to_string(e) + "." + w[m];
-                    const StTensor &tw = f.need(n + ".weight"), &ts = f.need(n + ".scale");
+                    const SrcTensor &tw = f.need(n + ".weight"), ts = f.need(n + ".scale");
                     const uint64_t codes = m < 2 ? (uint64_t)c.inter * c.dim / 2 : (uint64_t)c.dim * c.inter / 2;
                     if (tw.dtype != "I8" || ts.dtype != "F8_E8M0" || tw.nbytes != codes || ts.nbytes * 16 != codes)
                         throw std::runtime_error("dspark: unexpected expert tensor " + n);
@@ -733,13 +775,13 @@ std::unique_ptr<Drafter> Drafter::open(const std::string &dir, int ctx, id<MTLDe
     const std::string last = "mtp." + std::to_string(c.blocks - 1) + ".";
     I.norm_last = upload_f32(I, f, last + "norm.weight", c.dim);
     {
-        const StTensor &me = f.need(last + "markov_head.embed.weight"), &mh = f.need(last + "markov_head.head.weight");
+        const SrcTensor &me = f.need(last + "markov_head.embed.weight"), mh = f.need(last + "markov_head.head.weight");
         if (me.dtype != "BF16" || mh.dtype != "BF16" || me.nbytes != (uint64_t)c.vocab * c.rank * 2 || mh.nbytes != me.nbytes)
             throw std::runtime_error("dspark: unexpected Markov head");
         I.mk_embed = upload_raw(I, f, me), I.mk_head = upload_raw(I, f, mh);
     }
     {
-        const StTensor &cw = f.need(last + "confidence_head.proj.weight");
+        const SrcTensor &cw = f.need(last + "confidence_head.proj.weight");
         std::vector<uint8_t> raw(cw.nbytes);
         f.read(cw, raw.data());
         const size_t n = cw.dtype == "F32" ? cw.nbytes / 4 : cw.nbytes / 2;
@@ -751,7 +793,7 @@ std::unique_ptr<Drafter> Drafter::open(const std::string &dir, int ctx, id<MTLDe
         }
     }
     {
-        const StTensor &em = f.need("embed.weight");
+        const SrcTensor &em = f.need("embed.weight");
         if (em.dtype != "BF16" || em.nbytes != (uint64_t)c.vocab * c.dim * 2) throw std::runtime_error("dspark: unexpected embed.weight");
         I.embed = upload_raw(I, f, em);
     }
@@ -760,12 +802,15 @@ std::unique_ptr<Drafter> Drafter::open(const std::string &dir, int ctx, id<MTLDe
     return d;
 }
 
-std::unique_ptr<Drafter> Drafter::synthetic(uint64_t seed, int ctx, const Config &cfg) {
+std::unique_ptr<Drafter> Drafter::synthetic(uint64_t seed, int ctx, const Config &cfg) { return synthetic(seed, ctx, cfg, nil, nil, ""); }
+
+std::unique_ptr<Drafter> Drafter::synthetic(uint64_t seed, int ctx, const Config &cfg, id<MTLDevice> dev, id<MTLCommandQueue> q,
+                                            const std::string &metal) {
     std::unique_ptr<Drafter> d(new Drafter());
     Impl &I = *d->p_;
     I.c = cfg;
     I.ctx = ctx;
-    I.init_metal(nil, nil);
+    I.init_metal(dev, q, metal);
     const Config &c = I.c;
     I.slot.reset(new SlotLayout(c));
     const int qd = c.heads * c.head_dim;
@@ -844,10 +889,11 @@ uint64_t Drafter::expert_slot_bytes() const { return p_->slot->bytes; }
 const float *Drafter::confidence_weights() const { return p_->conf_w.data(); }
 id<MTLDevice> Drafter::device() const { return p_->dev; }
 
-void Drafter::encode_capture(id<MTLComputeCommandEncoder> enc, int t, id<MTLBuffer> hbuf, size_t off, int row, int n) {
+void Drafter::encode_capture(id<MTLComputeCommandEncoder> enc, int t, id<MTLBuffer> hbuf, size_t off, int pos0, int n) {
     Impl &I = *p_;
-    if (t < 0 || t >= I.c.T() || row < 0 || n < 1 || row + n > I.c.window) throw std::runtime_error("dspark: bad capture");
-    MeanArgs a{(uint32_t)I.c.hc, (uint32_t)I.c.dim, (uint32_t)t, (uint32_t)I.c.T(), (uint32_t)row, (uint32_t)n};
+    if (t < 0 || t >= I.c.T() || pos0 < 0 || n < 1 || n > I.ring_rows) throw std::runtime_error("dspark: bad capture");
+    MeanArgs a{(uint32_t)I.c.hc, (uint32_t)I.c.dim, (uint32_t)t, (uint32_t)I.c.T(), (uint32_t)(pos0 % I.ring_rows), (uint32_t)n,
+               (uint32_t)I.ring_rows, 0};
     [enc setBuffer:hbuf offset:off atIndex:0];
     [enc setBuffer:I.mh offset:0 atIndex:1];
     [enc setBytes:&a length:sizeof(a) atIndex:2];
@@ -856,24 +902,21 @@ void Drafter::encode_capture(id<MTLComputeCommandEncoder> enc, int t, id<MTLBuff
 
 void Drafter::set_features(int pos0, int n, const float *mhost) {
     Impl &I = *p_;
-    const int keep = std::min(n, I.c.window);
+    const int keep = std::min(n, I.c.window);  // the window's positions of a longer forward
     const size_t TD = (size_t)I.c.T() * I.c.dim;
-    memcpy([I.mh contents], mhost + (size_t)(n - keep) * TD, keep * TD * 4);
+    float *ring = (float *)[I.mh contents];
+    for (int j = n - keep; j < n; j++) memcpy(ring + (size_t)((pos0 + j) % I.ring_rows) * TD, mhost + (size_t)j * TD, TD * 4);
     forward_done(pos0, n);
 }
 
 void Drafter::forward_done(int pos0, int n) {
     Impl &I = *p_;
     if (n < 1 || pos0 < 0) throw std::runtime_error("dspark: bad forward");
-    // kept positions of the forward before that never entered the windows are gone now (flush() before a forward), which
-    // matters only for those the window still reaches
-    const int from = std::min(I.ds_pos, pos0);
-    if (from < pos0 && from >= pos0 + n - I.c.window)
-        throw std::runtime_error("dspark: positions " + std::to_string(from) + " .. " + std::to_string(pos0 - 1) +
-                                 " not in the windows (call flush() before a forward)");
-    const int keep = std::min(n, I.c.window);
-    I.feat_pos0 = pos0 + n - keep, I.feat_n = keep;
-    I.ds_pos = I.feat_pos0;
+    // kept positions not yet in the windows whose ring rows this forward overwrote, and that a window still reaches
+    if (I.ds_pos < pos0 && pos0 + n - I.ring_rows > I.ds_pos && I.ds_pos >= pos0 + n - I.c.window)
+        throw std::runtime_error("dspark: draft window has a gap at position " + std::to_string(I.ds_pos));
+    I.batch_pos0 = pos0, I.batch_n = n;
+    I.ds_pos = std::min(I.ds_pos, pos0);  // a forward over positions already in the windows rewrites them
     I.pos = pos0 + n;
 }
 
@@ -881,14 +924,14 @@ void Drafter::flush() { p_->flush_now(); }
 
 void Drafter::rollback(int p) {
     Impl &I = *p_;
-    if (p < I.feat_pos0 || p > I.pos) throw std::runtime_error("dspark: bad rollback to " + std::to_string(p));
+    if (p < I.batch_pos0 || p > I.pos) throw std::runtime_error("dspark: bad rollback to " + std::to_string(p));
     I.pos = p;
     I.ds_pos = std::min(I.ds_pos, p);
 }
 
 void Drafter::sync(int p) {
     Impl &I = *p_;
-    I.pos = I.ds_pos = I.feat_pos0 = p, I.feat_n = 0;
+    I.pos = I.ds_pos = I.batch_pos0 = p, I.batch_n = 0;
 }
 
 void Drafter::reset() {
@@ -1011,6 +1054,62 @@ std::vector<float> Drafter::window(int b) const {
     return std::vector<float>(p, p + (size_t)p_->c.window * p_->c.head_dim);
 }
 
+std::vector<std::pair<std::string, double>> Drafter::profile(int n, int reps) {
+    Impl &I = *p_;
+    std::vector<std::pair<std::string, double>> out;
+    auto time = [&](const char *what, const std::function<void(id<MTLComputeCommandEncoder>)> &f) {
+        double best = 1e30;
+        for (int t = 0; t < 3; t++) {
+            id<MTLCommandBuffer> cb = [I.q commandBuffer];
+            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+            for (int r = 0; r < reps; r++) f(e);
+            [e endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            best = std::min(best, ([cb GPUEndTime] - [cb GPUStartTime]) * 1e6 / reps);
+        }
+        out.push_back({what, best});
+    };
+    Block &b = I.B[0];
+    const size_t qd = (size_t)I.c.heads * I.c.head_dim;
+    const int nwin = std::min(I.c.window, I.pos);
+    time("blocks (whole pass, all 3)", [&](id<MTLComputeCommandEncoder> e) {
+        id<MTLBuffer> h0 = I.h;
+        I.blocks(e, 5, n, 0);
+        if (I.h != h0) std::swap(I.h, I.res);
+    });
+    time("attention (1 block)", [&](id<MTLComputeCommandEncoder> e) { I.attention(e, b, n, nwin); });
+    time("moe (1 block)", [&](id<MTLComputeCommandEncoder> e) { I.moe(e, b, n); });
+    time("hc_mixes", [&](id<MTLComputeCommandEncoder> e) { I.hc_mixes(e, b, 0, I.pre_alt, n); });
+    time("linear wq_b 32768x1280", [&](id<MTLComputeCommandEncoder> e) { I.linear(e, b.wq_b, I.qr, 0, I.qq, 0, n); });
+    time("linear wo_b 5120x8192", [&](id<MTLComputeCommandEncoder> e) { I.linear(e, b.wo_b, I.low, 0, I.sub, 0, n); });
+    time("gemv wo_a 8x1024x4096", [&](id<MTLComputeCommandEncoder> e) {
+        I.gemv(e, b.wo_a, I.o, 0, (uint32_t)qd, I.low, 0, (uint32_t)(I.c.o_groups * I.c.o_rank), n, true, (uint32_t)I.c.o_rank);
+    });
+    time("linear shared w1 2304x5120", [&](id<MTLComputeCommandEncoder> e) { I.linear(e, b.sh1, I.xn, 0, I.gsh, 0, n); });
+    time("attn kernel", [&](id<MTLComputeCommandEncoder> e) {
+        AttnArgs a{(uint32_t)I.c.heads, (uint32_t)I.c.head_dim, (uint32_t)nwin, (uint32_t)n, (float)(1.0 / sqrt((double)I.c.head_dim)), 0, 0, 0};
+        [e setBuffer:I.qq offset:0 atIndex:0];
+        [e setBuffer:b.win offset:0 atIndex:1];
+        [e setBuffer:I.kvs offset:0 atIndex:2];
+        [e setBuffer:b.sinks offset:0 atIndex:3];
+        [e setBuffer:I.o offset:0 atIndex:4];
+        [e setBytes:&a length:sizeof(a) atIndex:5];
+        Impl::grid_tg(e, I.P("attn"), MTLSizeMake(I.c.heads, n, 1), 256);
+    });
+    time("head 129280x5120 FP8", [&](id<MTLComputeCommandEncoder> e) { I.head(e, n); });
+    time("markov bias 129280x256", [&](id<MTLComputeCommandEncoder> e) {
+        Lin L{I.mk_head, nil, I.c.vocab, I.c.rank, 1};
+        I.gemv(e, L, I.emb, 0, I.c.rank, I.mkcache, 0, I.c.vocab, 1, false);
+    });
+    time("argmax2 over the vocabulary", [&](id<MTLComputeCommandEncoder> e) { I.argmax2(e, 0, 0); });
+    time("flush of 2 positions", [&](id<MTLComputeCommandEncoder> e) {
+        I.ds_pos = I.pos - 2;
+        I.flush(e);
+    });
+    return out;
+}
+
 std::vector<float> Drafter::debug(const std::string &b, size_t count) const {
     const Impl &I = *p_;
     const std::map<std::string, id<MTLBuffer>> m = {{"qa", I.qa}, {"qr", I.qr}, {"kvs", I.kvs}, {"q", I.qq}, {"o", I.o}, {"low", I.low},
@@ -1068,4 +1167,4 @@ Drafter::Tensor Drafter::tensor(const std::string &name) const {
     throw std::runtime_error("dspark: no tensor " + name);
 }
 
-}  // namespace dspark
+}  // namespace stbl::mac::dspark

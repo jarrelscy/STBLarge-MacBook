@@ -25,7 +25,7 @@
 #import <Metal/Metal.h>
 #endif
 
-namespace dspark {
+namespace stbl::mac::dspark {
 
 // The drafter's shape (config.json text_config: hidden_size .. dspark_*; the attention's from the main model's).
 struct Config {
@@ -37,6 +37,21 @@ struct Config {
     double rope_theta = 10000;  // the draft blocks' compress ratio is 0: plain RoPE, no YaRN
     static Config from_json(const std::string &config_json);  // throws on a missing key
     int T() const { return (int)targets.size(); }
+};
+
+// A checkpoint's tensors as the drafter reads them at load: core's st::Model in the engine (dspark.mm), the local reader
+// (st_reader.h) in the tests.
+struct SrcTensor {
+    std::string dtype;  // safetensors spelling: "F8_E4M3", "F8_E8M0", "BF16", "F32", "I8"
+    std::vector<int64_t> shape;
+    uint64_t nbytes = 0;
+    const void *handle = nullptr;  // the source's own
+};
+class TensorSource {
+   public:
+    virtual ~TensorSource() = default;
+    virtual bool find(const std::string &name, SrcTensor &out) const = 0;  // false: missing, or its shard not complete
+    virtual void read(const SrcTensor &t, uint64_t off, uint64_t n, void *dst) const = 0;  // throws on error
 };
 
 // Times of the last draft call (microseconds; wall clock on the host around the GPU waits).
@@ -54,11 +69,16 @@ class Drafter {
     // Random weights at the real shapes (seeded), the same formats: for tests while the shards download.
     static std::unique_ptr<Drafter> synthetic(uint64_t seed, int ctx, const Config &c = Config());
 #ifdef __OBJC__
-    // Share the engine's device and queue (default: the system default device and a queue of the drafter's own).
-    static std::unique_ptr<Drafter> open(const std::string &dir, int ctx, id<MTLDevice> dev, id<MTLCommandQueue> q);
+    // From any tensor source, on the engine's device and queue (nil: the system default device, a queue of its own);
+    // metal: the kernels' source text (empty: dspark.metal read from DSPARK_METAL or the path compiled in).
+    static std::unique_ptr<Drafter> open(const TensorSource &src, const Config &c, int ctx, id<MTLDevice> dev, id<MTLCommandQueue> q,
+                                         const std::string &metal);
+    static std::unique_ptr<Drafter> synthetic(uint64_t seed, int ctx, const Config &c, id<MTLDevice> dev, id<MTLCommandQueue> q,
+                                              const std::string &metal);
     // The target side: the BF16 mean of the hc copies of the stream h (rows [n][hc][dim] at byte offset off) for target layer
-    // t (0 .. T - 1), into feature row `row` of the forward (0 .. 127). Encoded on the engine's encoder.
-    void encode_capture(id<MTLComputeCommandEncoder> enc, int t, id<MTLBuffer> h, size_t off, int row, int n);
+    // t (0 .. T - 1), positions pos0 .. pos0 + n - 1 (n <= window + 8; a longer prefill captures its last `window`
+    // positions). Encoded on the engine's encoder; forward_done follows.
+    void encode_capture(id<MTLComputeCommandEncoder> enc, int t, id<MTLBuffer> h, size_t off, int pos0, int n);
     id<MTLDevice> device() const;
 #endif
     const Config &config() const;
@@ -69,10 +89,9 @@ class Drafter {
     // Host features (tests, or an engine that has them on the host): rows [n][T][dim] for the forward at pos0.
     void set_features(int pos0, int n, const float *mh);
     // The target forward of n rows from pos0 is encoded (its features captured); its kept rows enter the windows at the next
-    // draft. A prefill longer than 128 captures its last 128 rows (row j = position pos0 + n - 128 + j) and says so here.
+    // draft (the features are kept in a ring by position, so forwards may follow each other with no draft between).
     void forward_done(int pos0, int n);
-    // Writes the windows of the kept positions not yet in them (waits). The engine calls it before a forward that follows
-    // another forward with no draft between (prefill chunks, plain steps); a draft does it itself.
+    // Writes the windows of the kept positions not yet in them now (waits); a draft and a state save do it themselves.
     void flush();
     // The target kept positions < pos (a verify's rollback: pos = pos0 + keep).
     void rollback(int pos);
@@ -102,6 +121,9 @@ class Drafter {
     std::vector<float> markov_embed(int token) const;
     // an internal buffer's floats after the last call (tests): qa qr kvs q o low sub h scores ids wts mid eo shout xq
     std::vector<float> debug(const std::string &buf, size_t count) const;
+    // GPU microseconds of each piece of a draft at n positions (each encoded `reps` times in a command buffer of its own):
+    // for tuning; run after a draft (it reuses that draft's buffers)
+    std::vector<std::pair<std::string, double>> profile(int n, int reps);
     // the window ring of block b (window x head_dim)
     std::vector<float> window(int b) const;
 
@@ -123,4 +145,4 @@ class Drafter {
     std::unique_ptr<Impl> p_;
 };
 
-}  // namespace dspark
+}  // namespace stbl::mac::dspark
