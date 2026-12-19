@@ -32,10 +32,12 @@ static double gamma_for(int k, int g) {
     return gamma_n(8 * per + 2 + (int)log2((double)L) + 1);
 }
 static double gamma_cfg(int k, const Cfg &c) {
+    if (c.mma == 2) return gamma_n(k + 16);  // matmul2d: k / 64 steps into FP32, the unit's order inside
     if (c.mma) return gamma_n(k / c.nsg + c.nsg + 8);
     return gamma_for(k, c.g);
 }
 static double gamma_gu(int k, const Cfg &c) {  // gate/up: the simdgroup-matrix kernel splits k over nsg / (8 / rs)
+    if (c.mma == 2) return gamma_n(k + 16);
     if (c.mma) {
         const int ks = c.nsg / (8 / c.rs);
         return gamma_n(k / ks + ks + 8);
@@ -196,7 +198,7 @@ static void test_gemv(Dev &d, Rng &r, int fmt, int rows, int k, std::vector<int>
         std::string det;
         const bool ok = check_gemv(o.m, xs, d.ptr<float>(y), d.ptr<float>(yr), rows, row_step, gamma_cfg(k, cfg), det);
         char t[120];
-        snprintf(t, sizeof t, "gemv%s %s %s [%d x %d] x %d col%s", cfg.mma ? "(mma)" : "", fmt == FP8 ? "fp8" : fmt == FP4 ? "fp4" : fmt == BF16 ? "bf16" : "f32",
+        snprintf(t, sizeof t, "gemv%s %s %s [%d x %d] x %d col%s", cfg.mma == 2 ? "(matmul2d)" : cfg.mma ? "(mma)" : "", fmt == FP8 ? "fp8" : fmt == FP4 ? "fp4" : fmt == BF16 ? "bf16" : "f32",
                  what, rows, k, ncol, row_step > 1 ? " (rows sampled)" : "");
         report(t, ok, det);
     }

@@ -115,9 +115,11 @@ static void check_dense(Dev &d, st::Model &md, const std::string &name, std::vec
     (void)round;
 }
 
-// six routed experts of `layer`, each read into a slot as its two preads (codes of w1 w2 w3, then their scales)
+// six routed experts of `layer`, each read into a slot of the expert store's layout as its two preads (codes of w1 w2 w3
+// at 0, their scales at s1, 16 KiB past the codes): the layout routed() reads
 static void check_experts(Dev &d, st::Model &md, int layer) {
-    const ExpertLayout lay;  // the checkpoint order
+    const ExpertLayout lay = stbl::mac::linear::expert_layout(5120, 2304, 18825216);
+    const uint64_t codes = 3ull * 2304 * 5120 / 2, scales = 3ull * 2304 * 5120 / 32;
     const int E[6] = {0, 7, 42, 133, 256, 383};
     Buf slots = d.buf(lay.slot * 6);
     std::vector<Mat> w1, w2, w3;
@@ -139,7 +141,7 @@ static void check_experts(Dev &d, st::Model &md, int layer) {
         }
         uint8_t *sl = d.ptr<uint8_t>(slots) + lay.slot * i;
         std::string err;
-        if (!md.pread_range(c->shard, c->offset, lay.s1, sl, &err) || !md.pread_range(s->shard, s->offset, lay.slot - lay.s1, sl + lay.s1, &err)) {
+        if (!md.pread_range(c->shard, c->offset, codes, sl, &err) || !md.pread_range(s->shard, s->offset, scales, sl + lay.s1, &err)) {
             report("expert preads", false, err);
             return;
         }

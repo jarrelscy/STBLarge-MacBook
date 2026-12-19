@@ -5,6 +5,9 @@
 #import <Metal/Metal.h>
 
 #include "linear.h"
+#if __has_include("experts/layout.h")
+#include "experts/layout.h"
+#endif
 
 #include <algorithm>
 #include <memory>
@@ -49,13 +52,17 @@ State &state(id<MTLDevice> dev, int dim, int inter) {
 
 }  // namespace
 
+#if __has_include("experts/layout.h")
+static_assert(experts::SlotOffsets::w1 == 0 && experts::SlotOffsets::w2 == 5898240 &&
+                  experts::SlotOffsets::w3 == 11796480 && experts::SlotOffsets::s1 == 17711104 &&
+                  experts::SlotOffsets::s2 == 18079744 && experts::SlotOffsets::s3 == 18448384,
+              "ExpertLayout::store() must be the expert store's slot (experts/layout.h)");
+#endif
+
 ExpertLayout expert_layout(int dim, int inter, size_t expert_bytes) {
-    ExpertLayout l;
-    const uint64_t c = (uint64_t)dim * inter / 2, sc = (uint64_t)dim * inter / 32;  // one matrix's codes, scales
-    l.dim = dim, l.inter = inter;
-    l.w1 = 0, l.w2 = c, l.w3 = 2 * c, l.s1 = 3 * c, l.s2 = 3 * c + sc, l.s3 = 3 * c + 2 * sc;
-    l.slot = expert_bytes;
-    if (expert_bytes < 3 * (c + sc)) throw std::invalid_argument("linear::routed: expert_bytes below one expert");
+    if (dim != 5120 || inter != 2304) throw std::invalid_argument("linear::routed: the store's slot is for 5120 x 2304");
+    const ExpertLayout l = ExpertLayout::store(expert_bytes);
+    if (expert_bytes < l.s3 + (uint64_t)inter * dim / 32) throw std::invalid_argument("linear::routed: slot below the layout");
     return l;
 }
 

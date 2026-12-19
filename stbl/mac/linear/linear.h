@@ -51,6 +51,14 @@ struct ExpertLayout {
     uint64_t w1 = 0, w2 = 5898240, w3 = 11796480, s1 = 17694720, s2 = 18063360, s3 = 18432000;
     uint64_t slot = 18800640;
     int dim = 5120, inter = 2304;
+    // The expert store's slot (experts/layout.h SlotOffsets, docs/mac/experts.md): w1 | w2 | w3 codes, a 16 KiB gap
+    // (room for the page-aligned pread's overhang), then s1 | s2 | s3. What routed() reads.
+    static ExpertLayout store(uint64_t slot_bytes = 18825216) {
+        ExpertLayout l;
+        l.w1 = 0, l.w2 = 5898240, l.w3 = 11796480, l.s1 = 17711104, l.s2 = 18079744, l.s3 = 18448384;
+        l.slot = slot_bytes;
+        return l;
+    }
     static ExpertLayout cuda() {
         ExpertLayout l;
         l.w1 = 0, l.s1 = 5898240, l.w3 = 6266880, l.s3 = 12165120, l.w2 = 12533760, l.s2 = 18432000;
@@ -177,14 +185,14 @@ private:
 };
 
 // ---- the routed experts as the engine calls them (docs/mac/engine.md) ----------------------------------------------------
-// One layer's routed experts for n <= 16 positions, from the cache's slots (pool, expert_bytes apart; each slot the
-// checkpoint's order: w1, w2, w3 codes then w1, w2, w3 scales, as two preads give it): for every (j, k) with k < topk
+// One layer's routed experts for n <= 16 positions, from the expert store's slots (pool, expert_bytes apart; each slot
+// in the store's layout, ExpertLayout::store(): w1 | w2 | w3 codes, 16 KiB on, s1 | s2 | s3): for every (j, k) with k < topk
 // whose pair belongs to this pass (pass 0: hit != 0; pass 1: the others, their slot written by then),
 // out row j kt + k = bf16(w2 act_quant_fp8(bf16(silu(min(bf16(w1 xq_j), limit)) * clamp(bf16(w3 xq_j), +-limit) *
 // w[j][k]))), xq_j = act_quant_fp8(xn row j); w / hit / slot are [.][kt] (float / int32 / int32). Each expert is read
 // once per pass (its positions are one job). Four dispatches (n <= 2) or six: the job tables (built on the GPU), then
 // gate/up and down for the jobs of 1-2 positions and for those of 3+.
-ExpertLayout expert_layout(int dim, int inter, size_t expert_bytes);
+ExpertLayout expert_layout(int dim, int inter, size_t expert_bytes);  // the store's layout at this stride (5120 x 2304)
 void routed_encode(id<MTLComputeCommandEncoder> e, int dim, int inter, float limit, int kt, id<MTLBuffer> pool,
                    size_t expert_bytes, int topk, id<MTLBuffer> xn, id<MTLBuffer> out, int n, id<MTLBuffer> w,
                    id<MTLBuffer> hit, id<MTLBuffer> slot, int pass);
