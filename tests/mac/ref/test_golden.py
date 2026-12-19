@@ -93,3 +93,14 @@ def test_moe_is_shared_plus_routed(g):
 def test_last_position_logits(g, run):
     assert np.allclose(g["final.logits"][-1], run["logits"][0], atol=1e-3)
     assert int(run["logits"][0].argmax()) == int(run["ids"][0])
+
+
+@pytest.mark.skipif(not os.path.isfile(os.path.join(GOLD, "routes", "c-hashtable", "run.npz")), reason="no route trace")
+def test_route_trace():
+    r = np.load(os.path.join(GOLD, "routes", "c-hashtable", "run.npz"))
+    n = len(r["prompt_ids"]) + len(r["ids"]) - 1  # every fed position
+    assert r["routes"].shape == (n, 40, 6) and r["route_weights"].shape == (n, 40, 6)
+    assert r["routes"].min() >= 0 and r["routes"].max() < 384
+    assert all(len(set(row)) == 6 for row in r["routes"].reshape(-1, 6)[:1000])
+    assert np.allclose(r["route_weights"].sum(-1), 1.5, atol=1e-3)
+    assert r["mtp_routes"].max() < 128
