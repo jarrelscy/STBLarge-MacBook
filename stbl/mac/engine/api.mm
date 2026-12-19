@@ -1,0 +1,553 @@
+// The C interface of stbl/stbl.h on the Mac engine (docs/mac/engine.md, "The C interface"): every entry point the CUDA
+// library exports, so that ctypes finds each name run.py, serve.py, serve_conc.py, conc.py and scripts/bench_suite.py
+// look up. What the Mac engine does not have answers as stbl.h says a library without it answers (-1 / -2 with
+// stbl_error, zero counters), never by crashing.
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+
+#include "engine/engine.h"
+#include "stbl.h"
+
+using namespace stbl::mac;
+
+namespace {
+
+bool env_on(const char *name, bool dflt) {
+    const char *v = getenv(name);
+    if (!v || !*v) return dflt;
+    return strcmp(v, "0") != 0;
+}
+long env_int(const char *name, long dflt) {
+    const char *v = getenv(name);
+    return v && *v ? atol(v) : dflt;
+}
+double env_f(const char *name, double dflt) {
+    const char *v = getenv(name);
+    return v && *v ? atof(v) : dflt;
+}
+
+constexpr double kGiB = 1024.0 * 1024 * 1024;
+
+id<MTLBuffer> alloc(stbl_model *m, size_t bytes, const char *label) {
+    id<MTLBuffer> b = ctx_alloc(m->mods.ctx, bytes, label);
+    if (!b) throw std::runtime_error(std::string("buffer ") + label + ": Metal refused " + std::to_string(bytes) + " bytes");
+    memset(buf_ptr(b), 0, bytes);
+    return b;
+}
+
+// The forward's activations and the routes (engine/types.h).
+void alloc_acts(stbl_model *m) {
+    const ModelCfg &c = m->cfg;
+    const size_t P = kMaxPos, D = c.dim, H = (size_t)c.hc * D;
+    Acts &a = m->acts;
+    a.tokens = alloc(m, P * 4, "acts.tokens");
+    a.h = alloc(m, P * H * 4, "acts.h");
+    a.res = alloc(m, P * H * 4, "acts.res");
+    a.xn = alloc(m, P * D * 4, "acts.xn");
+    a.sub = alloc(m, P * D * 4, "acts.sub");
+    a.shared = alloc(m, P * D * 4, "acts.shared");
+    a.routed = alloc(m, P * kMaxTopk * D * 4, "acts.routed");
+    a.logits = alloc(m, P * (size_t)c.vocab * 4, "acts.logits");
+    a.top = alloc(m, P * 8, "acts.top");
+    m->routes.resize((size_t)c.layers + c.ds_layers);
+    for (size_t g = 0; g < m->routes.size(); g++) {
+        Route &r = m->routes[g];
+        r.group = (int)g;
+        r.ids = alloc(m, P * kMaxTopk * 4, "route.ids");
+        r.w = alloc(m, P * kMaxTopk * 4, "route.w");
+        r.hit = alloc(m, P * kMaxTopk * 4, "route.hit");
+        r.slot = alloc(m, P * kMaxTopk * 4, "route.slot");
+        r.miss = alloc(m, (1 + P * kMaxTopk) * 4, "route.miss");
+        r.guess = alloc(m, (1 + kMaxGuess) * 4, "route.guess");
+    }
+}
+
+void free_all(stbl_model *m) {
+    Modules &md = m->mods;
+    if (md.prefill) prefill::close(md.prefill);
+    if (md.dspark) dspark::close(md.dspark);
+    if (md.experts) experts::close(md.experts);
+    if (md.engram) engram::close(md.engram);
+    if (md.attn) attn::unload(md.attn);
+    if (md.block) block::unload(md.block);
+    Ctx *ctx = md.ctx;
+    st::Model *ckpt = md.ckpt;
+    md = Modules();
+    m->acts = Acts();
+    m->routes.clear();
+    m->ev = nil, m->ev_rows = nil;
+    delete ckpt;
+    if (ctx) ctx_destroy(ctx);
+}
+
+// The expert cache's bytes (docs/mac/engine.md, "Memory"). The engine's whole footprint stays under STBL_MEM_CAP_GIB
+// (default 100 GiB of the 128: the rest is macOS's and the apps'): the resident weights, the attention caches, the
+// activations, Engram's rows and the drafter (fixed), the engine's host headroom (STBL_CACHE_HEADROOM_GIB, default 4 GiB +
+// 4 KiB per position of ctx, which run.py's --reserve raises) and STBL_CACHE_RESERVE_GIB (the sessions' host memory) come
+// off it, and the cache takes the rest; never more than the GPU's working set (recommendedMaxWorkingSetSize, which
+// sysctl iogpu.wired_limit_mb raises) less the fixed part, nor STBL_CACHE_MAX_GIB. expert_slots > 0: that many slots
+// (returned negative: experts::open takes a negative size as a slot count).
+int64_t cache_bytes(stbl_model *m, int ctx, int expert_slots) {
+    if (expert_slots > 0) return -(int64_t)expert_slots;
+    const Modules &md = m->mods;
+    const double cap = env_f("STBL_MEM_CAP_GIB", 100.0) * kGiB;
+    const double head = env_f("STBL_CACHE_HEADROOM_GIB", 4.0 + ctx * 4096.0 / kGiB) * kGiB + env_f("STBL_CACHE_RESERVE_GIB", 0) * kGiB;
+    double acts = 0;
+    for (id<MTLBuffer> b : {m->acts.tokens, m->acts.h, m->acts.res, m->acts.xn, m->acts.sub, m->acts.shared, m->acts.routed,
+                            m->acts.logits, m->acts.top})
+        acts += (double)b.length;
+    for (const Route &r : m->routes)
+        for (id<MTLBuffer> b : {r.ids, r.w, r.hit, r.slot, r.miss, r.guess}) acts += (double)b.length;
+    const double fixed = (double)block::resident_bytes(md.block) + attn::resident_bytes(md.attn) + attn::cache_bytes(md.attn) +
+                         (md.engram ? engram::resident_bytes(md.engram) : 0) + (md.dspark ? dspark::resident_bytes(md.dspark) : 0) + acts;
+    const double ws = (double)md.ctx->dev.recommendedMaxWorkingSetSize;
+    double cache = std::min(cap - fixed - head, ws - fixed - 0.5 * kGiB);
+    if (const char *mx = getenv("STBL_CACHE_MAX_GIB"); mx && *mx) cache = std::min(cache, atof(mx) * kGiB);
+    cache = std::max(cache, 0.0);
+    fprintf(stderr, "stbl: memory: cap %.1f GiB (STBL_MEM_CAP_GIB), fixed %.1f GiB, headroom and reserve %.1f GiB, GPU working set "
+            "%.1f GiB: expert cache %.1f GiB\n", cap / kGiB, fixed / kGiB, head / kGiB, ws / kGiB, cache / kGiB);
+    if (ws > 0 && ws - fixed - 0.5 * kGiB < cap - fixed - head)
+        fprintf(stderr, "stbl: memory: the GPU's working set bounds the cache below the cap (sudo sysctl iogpu.wired_limit_mb=N "
+                "raises it)\n");
+    return (int64_t)cache;
+}
+
+void load(stbl_model *m, const char *path, int ctx, int expert_slots) {
+    std::string e;
+    if (!path || !*path) throw std::runtime_error("no checkpoint directory");
+    if (ctx < 16) throw std::runtime_error("ctx must be at least 16 positions");
+    if (!read_config(path, m->cfg, e)) throw std::runtime_error(e);
+    const std::string stubs = STBL_MAC_STUBS;
+    if (!stubs.empty() && !env_on("STBL_MAC_STUBS", false))
+        throw std::runtime_error("DeepSeek-V4.1 on Metal is not implemented yet in this build: the modules " + stubs +
+                                 " are stubs (stbl/mac/<module>/module.mk missing; make -C stbl/mac modules). STBL_MAC_STUBS=1 "
+                                 "opens it anyway, and each call that needs a missing module says which.");
+    m->ctx = ctx;
+    m->use_dspark = env_on("STBL_DSPARK", false) && m->cfg.ds_layers > 0;
+    m->draft_lazy = env_on("STBL_DRAFT_LAZY", true);
+    m->guess_top = (int)env_int("STBL_PREFETCH", 5);
+    m->commit_layers = (int)std::max(1L, env_int("STBL_MAC_COMMIT_LAYERS", 4));
+    m->spin_ns = (uint64_t)std::max(0L, env_int("STBL_MAC_SPIN_US", 200)) * 1000;
+    Modules &md = m->mods;
+    md.cfg = &m->cfg;
+    md.acts = &m->acts;
+    md.routes = &m->routes;
+    md.ctx = ctx_create();  // throws when there is no Metal device
+    CtxOptions &co = md.ctx->opt;
+    co.include_dirs = {core_dir(), core_dir() + "/.."};  // "x.metal.h" from core, "<module>/x.metal.h" from stbl/mac
+    md.ckpt = new st::Model();
+    if (!md.ckpt->open(path, &e)) throw std::runtime_error("checkpoint: " + e);
+    if (!(md.block = block::load(md.ctx, md.ckpt, m->cfg, e))) throw std::runtime_error("block: " + e);
+    if (!(md.attn = attn::load(md.ctx, md.ckpt, m->cfg, ctx, e))) throw std::runtime_error("attention: " + e);
+    if (!m->cfg.engram_layers.empty() && !(md.engram = engram::open(md.ctx, md.ckpt, m->cfg, ctx, e)))
+        throw std::runtime_error("Engram: " + e);
+    if (m->use_dspark && !(md.dspark = dspark::load(md, e))) throw std::runtime_error("draft head: " + e);  // (md: stable, its
+    // experts member is set below; the drafter reaches the store through it)
+    alloc_acts(m);
+    if (!(m->ev = ev::make(md.ctx)) || !(m->ev_rows = ev::make(md.ctx))) throw std::runtime_error("Metal: no shared event");
+    const int64_t cache = cache_bytes(m, ctx, expert_slots);
+    if (!(md.experts = experts::open(md.ctx, md.ckpt, m->cfg, cache, e))) throw std::runtime_error("expert cache: " + e);
+    md.prefill = prefill::open(md, ctx, e);  // none: forwards of 8
+    if (!md.prefill && !e.empty()) throw std::runtime_error("prefill: " + e);
+    const long hs = env_int("STBL_HEAD_SCREEN", -1);
+    m->head_screen = block::has_screen(md.block) ? (hs < 0 ? 1 : (int)hs) : 0;
+}
+
+void seq_ready(const stbl_model *m) {
+    if (m->seq_bad) throw std::runtime_error("this sequence was left half written by a forward that failed: stbl_reset or a state load first");
+}
+
+void seq_checks(const stbl_model *m, const int *tokens, int n, int most) {
+    if (n < 1 || n > most) throw std::runtime_error("bad position count");
+    if (m->pos + n > m->ctx) throw std::runtime_error("context full");
+    for (int j = 0; j < n; j++)
+        if (tokens[j] < 0 || tokens[j] >= m->cfg.vocab) throw std::runtime_error("token out of range");
+}
+
+template <class F>
+void seq_forward(stbl_model *m, F run) {
+    try {
+        run();
+    } catch (...) {
+        m->seq_bad = true;
+        throw;
+    }
+}
+
+template <class F>
+int guarded(stbl_model *m, int on_error, F f) {
+    if (!m) return on_error;
+    try {
+        return f();
+    } catch (const std::exception &e) {
+        m->err = e.what();
+        return on_error;
+    }
+}
+
+int unsupported(stbl_model *m, const char *what, int code = -1) {
+    if (m) m->err = std::string(what) + ": not supported by the Mac engine (docs/mac/engine.md)";
+    return code;
+}
+
+// ---- session state (docs/mac/engine.md, "State"): "STBLMAC1", version, positions, a fingerprint of the model's shape, then
+// the attention's, Engram's and the drafter's sections, each its byte count first.
+constexpr char kMagic[8] = {'S', 'T', 'B', 'L', 'M', 'A', 'C', '1'};
+constexpr uint32_t kStateVersion = 1;
+struct StateHead {
+    char magic[8];
+    uint32_t version, pos;
+    uint32_t parts, pad;  // bit 0: Engram's section, bit 1: the drafter's
+    uint64_t shape, sections[3];
+};
+
+uint64_t shape_of(const ModelCfg &c) {
+    uint64_t h = 1469598103934665603ull;
+    for (int v : {c.vocab, c.dim, c.layers, c.heads, c.head_dim, c.window, c.experts, c.topk, c.hc, c.ds_layers, c.ds_block}) h = (h ^ (uint64_t)v) * 1099511628211ull;
+    for (int v : c.ratio) h = (h ^ (uint64_t)v) * 1099511628211ull;
+    return h;
+}
+
+}  // namespace
+
+extern "C" {
+
+stbl_model *stbl_open(const char *path, int ctx, int expert_slots, char *err, int errlen) {
+    auto *m = new stbl_model();
+    try {
+        load(m, path, ctx, expert_slots);
+        return m;
+    } catch (const std::exception &e) {
+        if (err && errlen > 0) snprintf(err, errlen, "%s", e.what());
+        fprintf(stderr, "stbl: open failed (%s)\n", e.what());
+        try {
+            free_all(m);
+        } catch (...) {
+        }
+        delete m;
+        return nullptr;
+    }
+}
+
+int stbl_step(stbl_model *m, int token, float *logits) {
+    return guarded(m, -1, [&] {
+        seq_ready(m);
+        seq_checks(m, &token, 1, 1);
+        int next = -1;
+        seq_forward(m, [&] { forward(m, &token, 1, logits, &next); });
+        return next;
+    });
+}
+
+int stbl_step_n(stbl_model *m, const int *tokens, int n, float *logits, int *next) {
+    return guarded(m, -1, [&] {
+        seq_ready(m);
+        seq_checks(m, tokens, n, kMaxPos);
+        seq_forward(m, [&] { forward(m, tokens, n, logits, next); });
+        return 0;
+    });
+}
+
+int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits) {
+    return guarded(m, -1, [&] {
+        seq_ready(m);
+        seq_checks(m, tokens, n, 1 << 30);
+        int r = -1;
+        seq_forward(m, [&] {
+            Modules &md = m->mods;
+            if (md.prefill && n >= prefill::min_tokens(md.prefill)) {
+                std::string e;
+                r = prefill::run(md.prefill, m->pos, tokens, n, logits, e);
+                if (r < 0) throw std::runtime_error(e);
+                return;
+            }
+            // forwards of 8 positions; the last one's logits (stbl.h: bit for bit as stbl_step_n in chunks of 8)
+            std::vector<float> lg(logits ? (size_t)kMaxPos * m->cfg.vocab : 0);
+            int nx[kMaxPos];
+            for (int p = 0; p < n; p += kMaxPos) {
+                const int k = std::min(kMaxPos, n - p);
+                const bool last = p + k == n;
+                forward(m, tokens + p, k, last && logits ? lg.data() : nullptr, nx);
+                if (last) {
+                    if (logits) memcpy(logits, lg.data() + (size_t)(k - 1) * m->cfg.vocab, sizeof(float) * m->cfg.vocab);
+                    r = nx[k - 1];
+                }
+            }
+        });
+        m->batch_n = 0;  // stbl.h: afterwards stbl_rollback has nothing to drop
+        return r;
+    });
+}
+
+int stbl_head_screen_mode(const stbl_model *m) { return m ? m->head_screen : 0; }
+
+int stbl_top1(const stbl_model *m, float *out) {
+    if (!m) return -1;
+    std::copy(m->top1, m->top1 + std::max(m->top1_n, 0), out);
+    return m->top1_n;
+}
+
+int stbl_logit_at(stbl_model *m, int, const int *, const int *, float *) { return unsupported(m, "stbl_logit_at (needs the screened head)"); }
+
+int stbl_sample_gpu(stbl_model *m, int n, const int64_t *, uint64_t, uint64_t, double, int, int *, int *, float *, double *, int *) {
+    if (n == 0) return -2;  // serve.py: no GPU sampling, it samples from the full logits
+    return unsupported(m, "stbl_sample_gpu", -2);
+}
+
+int stbl_sample_logits(stbl_model *m, int, float *) { return unsupported(m, "stbl_sample_logits", -2); }
+
+int stbl_rollback(stbl_model *m, int keep) {
+    return guarded(m, -1, [&] {
+        if (m->round_open) {  // a stbl_draft_auto round ends here: the drafter's online calibration
+            if (m->mods.dspark) dspark::round_end(m->mods.dspark, m->round_drafts, keep - 1);
+            m->round_open = false;
+        }
+        rollback(m, keep);
+        return 0;
+    });
+}
+
+void stbl_reset(stbl_model *m) {
+    if (!m) return;
+    m->seq_bad = false;
+    m->pos = 0;
+    m->batch_n = 0;
+    m->round_open = false;
+    Modules &md = m->mods;
+    if (md.attn) attn::reset(md.attn);
+    if (md.engram) engram::reset(md.engram);
+    if (md.dspark) dspark::reset(md.dspark);
+}
+
+int stbl_memguard_poll(stbl_model *) { return -1; }  // STBL_MEMGUARD: off on the Mac
+int64_t stbl_mem_lendable(stbl_model *) { return 0; }
+int64_t stbl_mem_borrow(stbl_model *m, int64_t) { return unsupported(m, "stbl_mem_borrow (STBL_CACHE_BANDS)"); }
+int stbl_mem_return(stbl_model *m, int64_t) { return unsupported(m, "stbl_mem_return"); }
+int stbl_mem_poll(stbl_model *) { return 0; }
+
+size_t stbl_state_size(stbl_model *m) {
+    if (!m) return 0;
+    const Modules &md = m->mods;
+    size_t s = sizeof(StateHead) + attn::state_bytes(md.attn, m->pos);
+    if (md.engram) s += engram::state_bytes(md.engram, m->pos);
+    if (md.dspark) s += dspark::state_bytes(md.dspark, m->pos);
+    return s;
+}
+
+int64_t stbl_state_save(stbl_model *m, void *dst, size_t cap) {
+    if (!m) return -1;
+    try {
+        const Modules &md = m->mods;
+        StateHead h{};
+        memcpy(h.magic, kMagic, 8);
+        h.version = kStateVersion, h.pos = (uint32_t)m->pos, h.shape = shape_of(m->cfg);
+        h.parts = (md.engram ? 1u : 0u) | (md.dspark ? 2u : 0u);
+        h.sections[0] = attn::state_bytes(md.attn, m->pos);
+        h.sections[1] = md.engram ? engram::state_bytes(md.engram, m->pos) : 0;
+        h.sections[2] = md.dspark ? dspark::state_bytes(md.dspark, m->pos) : 0;
+        const size_t total = sizeof h + h.sections[0] + h.sections[1] + h.sections[2];
+        if (!dst || cap < total) throw std::runtime_error("state buffer too small: " + std::to_string(total) + " bytes needed");
+        uint8_t *p = (uint8_t *)dst;
+        memcpy(p, &h, sizeof h);
+        p += sizeof h;
+        std::string e;
+        if (!attn::save(md.attn, m->pos, p, h.sections[0], e)) throw std::runtime_error("attention state: " + e);
+        p += h.sections[0];
+        if (md.engram && !engram::save(md.engram, m->pos, p, h.sections[1], e)) throw std::runtime_error("Engram state: " + e);
+        p += h.sections[1];
+        if (md.dspark && !dspark::save(md.dspark, m->pos, p, h.sections[2], e)) throw std::runtime_error("draft state: " + e);
+        return (int64_t)total;
+    } catch (const std::exception &e) {
+        m->err = e.what();
+        return -1;
+    }
+}
+
+int stbl_state_load(stbl_model *m, const void *src, size_t len) {
+    return guarded(m, -1, [&] {
+        const Modules &md = m->mods;
+        StateHead h;
+        if (!src || len < sizeof h) throw std::runtime_error("not a Mac engine state (too short)");
+        memcpy(&h, src, sizeof h);
+        if (memcmp(h.magic, kMagic, 8) != 0) throw std::runtime_error("not a Mac engine state (STBLMAC1): prefill the sequence again");
+        if (h.version != kStateVersion) throw std::runtime_error("a Mac engine state of another version: prefill the sequence again");
+        if (h.shape != shape_of(m->cfg)) throw std::runtime_error("the state of another model: prefill the sequence again");
+        if ((int)h.pos > m->ctx) throw std::runtime_error("the state is longer than this context");
+        if (sizeof h + h.sections[0] + h.sections[1] + h.sections[2] != len) throw std::runtime_error("state size does not match its sections");
+        if (((h.parts & 1) != 0) != (md.engram != nullptr) || ((h.parts & 2) && !md.dspark))
+            throw std::runtime_error("the state's parts do not match this engine's (Engram / draft head)");
+        const uint8_t *p = (const uint8_t *)src + sizeof h;
+        std::string e;
+        if (!attn::restore(md.attn, (int)h.pos, p, h.sections[0], e)) throw std::runtime_error("attention state: " + e);
+        p += h.sections[0];
+        if (md.engram && !engram::restore(md.engram, (int)h.pos, p, h.sections[1], e)) throw std::runtime_error("Engram state: " + e);
+        p += h.sections[1];
+        if (md.dspark && (h.parts & 2) && !dspark::restore(md.dspark, (int)h.pos, p, h.sections[2], e)) throw std::runtime_error("draft state: " + e);
+        if (md.dspark && !(h.parts & 2)) dspark::reset(md.dspark);  // a state saved without the drafter: its windows empty
+        m->pos = (int)h.pos, m->batch_n = 0, m->seq_bad = false, m->round_open = false;
+        return 0;
+    });
+}
+
+int stbl_pos(const stbl_model *m) { return m ? m->pos : -1; }
+
+int stbl_cache_keys(const stbl_model *m, uint64_t *keys, int cap) {
+    return m && m->mods.experts ? experts::keys(m->mods.experts, keys, keys ? cap : 0) : 0;
+}
+int stbl_cache_warm(stbl_model *m, const uint64_t *keys, int n) {
+    return guarded(m, -1, [&] { return experts::warm(m->mods.experts, keys, n); });
+}
+int stbl_cache_free_slots(const stbl_model *m) { return m && m->mods.experts ? experts::free_slots(m->mods.experts) : 0; }
+int stbl_slot_pools(const stbl_model *, int64_t *, int) { return 0; }  // one slot size
+
+int stbl_draft(stbl_model *m, int token, int *ids, float *conf) {
+    return guarded(m, -1, [&] {
+        if (!m->mods.dspark) throw std::runtime_error("no draft head loaded (STBL_DSPARK)");
+        if (m->pos < 2) throw std::runtime_error("draft needs at least two positions");
+        if (token < 0 || token >= m->cfg.vocab) throw std::runtime_error("token out of range");
+        std::string e;
+        const int r = dspark::draft(m->mods.dspark, token, m->pos, 0, nullptr, ids, conf, e);
+        if (r < 0) throw std::runtime_error(e);
+        return r;
+    });
+}
+
+int stbl_draft_lazy(const stbl_model *m) { return m && m->mods.dspark && m->draft_lazy; }
+
+int stbl_draft_auto(stbl_model *m, int token, int *ids, float *conf, double a, double s, double draft_s) {
+    return guarded(m, -1, [&] {
+        if (!m->mods.dspark) throw std::runtime_error("no draft head loaded (STBL_DSPARK)");
+        if (m->pos < 2) throw std::runtime_error("draft needs at least two positions");
+        if (token < 0 || token >= m->cfg.vocab) throw std::runtime_error("token out of range");
+        const dspark::Rule rule{a, s, draft_s};
+        std::string e;
+        const int r = dspark::draft(m->mods.dspark, token, m->pos, 0, &rule, ids, conf, e);
+        if (r < 0) throw std::runtime_error(e);
+        m->round_open = true, m->round_drafts = r;
+        return r;
+    });
+}
+
+int stbl_draft_leaf(const stbl_model *, int *, int *) { return 0; }  // no leaf on the Mac
+int stbl_rollback_path(stbl_model *m, int keep, int, int, int) { return stbl_rollback(m, keep); }
+int stbl_leaf_test(stbl_model *, int, int, int) { return -1; }
+int stbl_leaf_stats(const stbl_model *, double *, int) { return 0; }
+
+void stbl_draft_alt(const stbl_model *m, int *alt) {
+    if (m && m->mods.dspark) std::fill(alt, alt + dspark::block(m->mods.dspark), -1);
+}
+
+void stbl_draft_stats(const stbl_model *m, uint64_t *hits, uint64_t *misses) {
+    *hits = *misses = 0;
+    if (m && m->mods.dspark) dspark::stats(m->mods.dspark, hits, misses);
+}
+
+int stbl_vocab(const stbl_model *m) { return m ? m->cfg.vocab : 0; }
+int stbl_dim(const stbl_model *m) { return m ? m->cfg.dim : 0; }
+const char *stbl_error(const stbl_model *m) { return m ? m->err.c_str() : "no model"; }
+
+void stbl_stats(const stbl_model *m, uint64_t *hits, uint64_t *misses) {
+    *hits = *misses = 0;
+    if (m && m->mods.experts) experts::stats(m->mods.experts, hits, misses);
+}
+
+int stbl_bw_state(const stbl_model *, double *) { return -1; }
+void stbl_lookahead(const stbl_model *, uint64_t *out) { std::fill(out, out + 4, 0); }
+void stbl_dsguess(const stbl_model *m, uint64_t *out) { std::fill(out, out + 6 * (m ? m->cfg.layers : 0), 0); }
+void stbl_prefetch(const stbl_model *m, uint64_t *out) {
+    std::fill(out, out + 4, 0);
+    if (m && m->mods.experts) experts::prefetch_stats(m->mods.experts, out);
+}
+int stbl_io_bytes(const stbl_model *, uint64_t *out, int n) {
+    std::fill(out, out + std::max(0, std::min(n, 8)), 0);
+    return 8;
+}
+int stbl_read_wait(const stbl_model *m, uint64_t *out, int n) {
+    std::fill(out, out + std::max(0, n), 0);
+    return m ? m->cfg.layers : 0;
+}
+void stbl_blocking(const stbl_model *, uint64_t *out) { std::fill(out, out + 3, 0); }
+int stbl_pf_disposition(const stbl_model *, uint64_t *out, int n) {
+    std::fill(out, out + std::max(0, std::min(n, 10)), 0);
+    return 10;
+}
+int stbl_guess_stats(const stbl_model *, uint64_t *out, int n) {
+    std::fill(out, out + std::max(0, std::min(n, 209)), 0);
+    return 209;
+}
+int stbl_head_screen_stats(const stbl_model *, uint64_t, uint64_t *out) {
+    std::fill(out, out + 9, 0);
+    return 9;
+}
+
+int stbl_block_test(stbl_model *m, int, int, int, const float *, const float *, float *, float *, int) {
+    return unsupported(m, "stbl_block_test (tests/mac/<module> test the layers)");
+}
+
+// The host's seconds: forward (whole), waits for the GPU's routing, waits for expert reads; the rest of the 9 sections 0.
+int stbl_timing(const stbl_model *m, double *sec, int n) {
+    double v[9] = {};
+    if (m) v[0] = m->tsum[0], v[3] = m->host_wait_s, v[4] = m->read_wait_s;
+    for (int i = 0; i < n && i < 9; i++) sec[i] = v[i];
+    return 9;
+}
+
+int stbl_last_route(const stbl_model *m, int *ids) {
+    if (!m || m->routes.empty() || m->batch_n < 1) return 0;
+    const int *r = buf_as<const int>(m->routes[m->cfg.layers - 1].ids) + (size_t)(m->batch_n - 1) * kMaxTopk;
+    std::copy(r, r + m->cfg.topk, ids);
+    return m->cfg.topk;
+}
+
+int stbl_prefill_fast(stbl_model *m, int mode) {
+    if (mode <= 0) return 0;  // exact, the only mode here
+    return unsupported(m, "STBL_PF_FAST");
+}
+
+int stbl_cluster_netload(stbl_model *m, const char *, const uint64_t *, int, int, double *) { return unsupported(m, "cluster support"); }
+int stbl_cluster_serve(stbl_model *m, const char *, int) { return unsupported(m, "cluster support"); }
+
+void stbl_close(stbl_model *m) {
+    if (!m) return;
+    try {
+        free_all(m);
+    } catch (const std::exception &e) {
+        fprintf(stderr, "stbl: close: %s\n", e.what());
+    }
+    delete m;
+}
+
+// ---- concurrency (a batched forward of several sequences): not on the Mac engine
+stbl_conc *stbl_conc_open(stbl_model *m, int, int) {
+    unsupported(m, "stbl_conc_open (sequence slots)");
+    return nullptr;
+}
+int stbl_conc_bind(stbl_conc *, int) { return -1; }
+int stbl_conc_bound(const stbl_conc *) { return -1; }
+int stbl_conc_slots(const stbl_conc *) { return 0; }
+int stbl_conc_seq_ctx(const stbl_conc *, int) { return -1; }
+int stbl_conc_seq_pos(const stbl_conc *, int) { return -1; }
+int stbl_conc_draft(stbl_conc *, int, int, int, int *, float *, double, double, double) { return -1; }
+int stbl_conc_step(stbl_conc *, int, const int *, const int *, const int *, float *, int *) { return -1; }
+int stbl_conc_rollback(stbl_conc *, int, int) { return -1; }
+int stbl_conc_top1(stbl_conc *, int, float *) { return -1; }
+int stbl_conc_logit_at(stbl_conc *, int, int, const int *, const int *, float *) { return -1; }
+int stbl_conc_sample_gpu(stbl_conc *, int, int, const int64_t *, uint64_t, uint64_t, double, int, int *, int *, float *, double *, int *) {
+    return -1;
+}
+
+// ---- DeepSeek-V4.1 vision: not on the Mac engine (text only)
+int stbl_dsv_has_vision(const stbl_model *) { return 0; }
+int stbl_dsv_encode(stbl_model *m, const float *, int, int, const int *, int, uint16_t *) {
+    return unsupported(m, "images (the vision tower)");
+}
+int stbl_dsv_prefill(stbl_model *m, const int *tokens, int n, const uint16_t *, const int *, int n_img, float *logits) {
+    if (n_img == 0) return stbl_prefill(m, tokens, n, logits);
+    return unsupported(m, "images (the vision tower)");
+}
+
+}  // extern "C"
