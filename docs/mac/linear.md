@@ -155,7 +155,7 @@ by an ulp between the CPU and the GPU; none have so far.
   - GEMV for 1, 2, 3, 5, 6, 8, 12 and 16 rows on wq_a, wq_b, wkv, wo_b, shared w1/w2, ragged rows (100 x 160), the
     grouped wo_a, the BF16 router and head (rows sampled), F32, and FP4 at both expert shapes. Largest error / bound: 0.08.
   - `gemv_multi` bit-identical to separate calls; weights at an 8-byte offset bit-identical to aligned ones.
-  - Routed experts at decode (1 x top 6) and verify (6 and 16 x top 6) over 12 slots, in both slot layouts. 20% of the
+  - Routed experts at decode (1 x top 6) and verify (6 and 16 x top 6) over 12 slots, in both slot layouts. 12% of the
     sums go past the 10.0 clamp, so the clamps are exercised. The SwiGLU+quant output matches the reference
     recomputation from the kernel's own sums at 0 differences.
   - The shared expert, fused and through scratch.
@@ -250,8 +250,8 @@ None of the weights (they belong to the callers). `routed` keeps about 2.8 MB of
   `linear.mm` takes its Metal text from a global, unmangled `stbl_mac_metal_sources` table of `{name, text}` pairs. It
   finds the entry whose name ends in `linear.metal`; linear defines a weak empty table, which the library's strong one
   replaces. If that table is absent, it uses the copy its own Makefile embeds, then `linear.metal` next to `linear.mm`.
-  Call `Linear::prepare()` (or one routed call) during load so that the first decode does not compile kernels: about
-  50 ms each, 40 configurations.
+  Call `Linear::prepare()` (or one routed call) during load so that the first decode does not compile kernels: tens of ms
+  each, a few dozen configurations.
 - **block / attn / dspark**: hand the dense kernels FP8-quantized inputs for FP8 weights, as the CUDA engine's `k_norm_q`
   / `quant8_warp` do. Set `round_bf16` where the official linear returns bf16. Use `gemv_multi` for matrices that share
   an input (wq_a + wkv; compressor wkv + wgate; indexer wq_b and weights_proj have different formats, so they stay
