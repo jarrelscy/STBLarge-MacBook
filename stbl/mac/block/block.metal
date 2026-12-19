@@ -698,27 +698,47 @@ kernel void blk_topk_part(device const float *y [[buffer(0)]], device const int 
     }
 }
 
-// The head's screening copy at load: per 32 values of a row (1 x 32 blocks) s = 2^ceil(log2(max(amax, 1e-4) / 448)),
-// q = e4m3(w / s); and each row's bound cb[r] >= |w - q| + gamma (|w| + |q|) (see blk_head_screen in block.h), from float
-// sums with a margin covering their own rounding. One simdgroup per row.
+// The head's screening copy at load, in the checkpoint's FP8 layout (so linear's FP8 GEMV reads it): per 32 x 32 tile
+// s = 2^ceil(log2(max(amax, 1e-4) / 448)), q = e4m3(w / s) (the CUDA engine's stbl_quant_fp8_tiles). Threadgroup (tc, tr),
+// 256 threads, 4 values each.
 kernel void blk_head_quant(device const ushort *W [[buffer(0)]], device uchar *Q [[buffer(1)]], device uchar *S [[buffer(2)]],
+                           constant int &k [[buffer(3)]],
+                           uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]]) {
+    const int tc = (int)tg.x, tr = (int)tg.y, nt = k / 32;
+    threadgroup float part[8];
+    float v[4], amax = 0.0f;
+    for (int q = 0; q < 4; q++) {
+        const int e = (int)t * 4 + q, r = tr * 32 + e / 32, c = tc * 32 + e % 32;
+        v[q] = bf16_to_f(W[(size_t)r * k + c]);
+        amax = fmax(amax, fabs(v[q]));
+    }
+    amax = simd_max(amax);
+    if ((t & 31) == 0) part[sg] = amax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    amax = 0.0f;
+    for (int i = 0; i < 8; i++) amax = fmax(amax, part[i]);
+    const float s = pow2_ceil(fmax(amax, 1e-4f) * (1.0f / 448.0f));
+    if (t == 0) S[(size_t)tr * nt + tc] = (uchar)(as_type<uint>(s) >> 23);
+    for (int q = 0; q < 4; q++) {
+        const int e = (int)t * 4 + q, r = tr * 32 + e / 32, c = tc * 32 + e % 32;
+        Q[(size_t)r * k + c] = e4m3_code(fmin(fmax(v[q] / s, -448.0f), 448.0f));
+    }
+}
+
+// Each row's bound cb[r] >= |w - q| + gamma (|w| + |q|) (see blk_head_screen in kernels.h), from float sums with a margin
+// covering their own rounding. One simdgroup per row.
+kernel void blk_head_bound(device const ushort *W [[buffer(0)]], device const uchar *Q [[buffer(1)]], device const uchar *S [[buffer(2)]],
                            device float *cb [[buffer(3)]], constant int &rows [[buffer(4)]], constant int &k [[buffer(5)]],
                            constant float &gamma [[buffer(6)]],
                            uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                            uint lane [[thread_index_in_simdgroup]]) {
     const int r = (int)tg * 8 + (int)sg;
     if (r >= rows) return;
-    device const ushort *wr = W + (size_t)r * k;
     float d2 = 0.0f, w2 = 0.0f, q2 = 0.0f;
-    for (int b = 0; b < k / 32; b++) {
-        const float v = bf16_to_f(wr[b * 32 + lane]);
-        const float amax = fmax(simd_max(fabs(v)), 1e-4f);
-        const float s = pow2_ceil(amax * (1.0f / 448.0f));
-        const float a = fmin(fmax(v / s, -448.0f), 448.0f);
-        const uchar code = e4m3_code(a);
-        Q[(size_t)r * k + b * 32 + lane] = code;
-        if (lane == 0) S[(size_t)r * (k / 32) + b] = (uchar)(as_type<uint>(s) >> 23);
-        const float qv = e4m3_f(code) * s;
+    for (int i = (int)lane; i < k; i += 32) {
+        const float v = bf16_to_f(W[(size_t)r * k + i]);
+        const float qv = e4m3_f(Q[(size_t)r * k + i]) * e8m0_f(S[(size_t)(r / 32) * (k / 32) + i / 32]);
         const float dd = v - qv;
         d2 = fma(dd, dd, d2), w2 = fma(v, v, w2), q2 = fma(qv, qv, q2);
     }
@@ -726,7 +746,7 @@ kernel void blk_head_quant(device const ushort *W [[buffer(0)]], device uchar *Q
     if (lane == 0) cb[r] = (precise::sqrt(d2) + gamma * (precise::sqrt(w2) + precise::sqrt(q2))) * 1.001f + 1e-30f;
 }
 
-// z[p][r] = q[r] . x[p] with q the screening copy (E4M3, one UE8M0 scale per 32 of a row): one simdgroup per row, lane l takes
+// z[p][r] = q[r] . x[p] with q the screening copy (E4M3, UE8M0 32 x 32 tiles): one simdgroup per row, lane l takes
 // blocks l, l + 32, ...: products added in column order (fma) then scaled and added to its total; then simd_sum.
 kernel void blk_head_z(device const uchar *Q [[buffer(0)]], device const uchar *S [[buffer(1)]], device const float *x [[buffer(2)]],
                        device float *z [[buffer(3)]], constant int &rows [[buffer(4)]], constant int &k [[buffer(5)]],
@@ -737,7 +757,7 @@ kernel void blk_head_z(device const uchar *Q [[buffer(0)]], device const uchar *
     if (r >= rows) return;
     const int nb = k / 32;
     device const uchar *qr = Q + (size_t)r * k;
-    device const uchar *sr = S + (size_t)r * nb;
+    device const uchar *sr = S + (size_t)(r / 32) * nb;
     float acc[MAXP];
     for (int p = 0; p < NB; p++) if (p < np) acc[p] = 0.0f;
     for (int b = (int)lane; b < nb; b += 32) {

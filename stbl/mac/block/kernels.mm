@@ -33,13 +33,14 @@ enum Pipe {
     P_ROUTER_SCORES,
     P_HC_FINISH,
     P_GUESS,
+    P_HEAD_BOUND,
     P_COUNT
 };
 const char *kPipeNames[P_COUNT] = {"blk_embed",       "blk_hc_dot",       "blk_hc_sinkhorn", "blk_hc_pre_norm", "blk_rms_norm",
                                    "blk_hc_post",     "blk_gemv_bf16",    "blk_router_topk", "blk_act_quant",   "blk_gemv_fp8",
                                    "blk_argmax_part", "blk_argmax_fin",   "blk_topk_part",   "blk_head_quant",  "blk_head_z",
                                    "blk_screen_lo",   "blk_screen_select", "blk_screen_rows",
-                                   "blk_screen_fin", "blk_router_scores", "blk_hc_finish", "blk_guess"};
+                                   "blk_screen_fin", "blk_router_scores", "blk_hc_finish", "blk_guess", "blk_head_bound"};
 
 constexpr int kHcChunk = 1024;   // columns per blk_hc_dot threadgroup
 constexpr int kArgParts = 128;   // blk_argmax_part chunks per row
@@ -371,23 +372,29 @@ void blk_topk(BlkKernels *k, id<MTLComputeCommandEncoder> enc, BlkBuf vals, int 
 
 bool blk_head_screen_build(BlkKernels *k, id<MTLCommandQueue> q, BlkBuf head, BlkHeadScreen *hs, char *err, size_t err_len) {
     const int V = k->c.vocab, D = k->c.dim;
+    if (V % 32 || D % 32) {
+        set_err(err, err_len, "block: head screen needs vocab and dim % 32");
+        return false;
+    }
     hs->rows = V, hs->k = D;
     hs->q = [k->dev newBufferWithLength:(size_t)V * D options:MTLResourceStorageModeShared];
-    hs->s = [k->dev newBufferWithLength:(size_t)V * (D / 32) options:MTLResourceStorageModeShared];
+    hs->s = [k->dev newBufferWithLength:(size_t)(V / 32) * (D / 32) options:MTLResourceStorageModeShared];
     hs->cb = [k->dev newBufferWithLength:(size_t)V * 4 options:MTLResourceStorageModeShared];
     if (!hs->q || !hs->s || !hs->cb) {
         set_err(err, err_len, "block: head screen buffers");
         return false;
     }
-    // gamma: each computed dot product (blk_gemv_bf16: k / 256 * 8 fmas per lane, then 5 levels of simd_sum; blk_head_z:
-    // 32 fmas per block, one exact power-of-two scale, k / 1024 additions per lane, 5 levels) is within gamma_m sum |w_i x_i|
-    // of the exact one, m the longest chain of roundings a product goes through (Higham 3.1): m <= k / 32 + 32 + 10 covers
-    // both. sum |w_i x_i| <= |w| |x| (Cauchy-Schwarz).
-    const double m = D / 32 + 32 + 10, u = 1.0 / (1 << 24);
+    // gamma: any FP32 evaluation of a k-term dot product (any order, any blocking, products rounded or fused; the GEMV of
+    // the full head, the FP8 pass, whether this module's or linear's row-dot or simdgroup-matrix kernels) is within
+    // gamma_m sum |w_i x_i| of the exact one with m = k + 1 (Higham 3.1); m = k + 64 leaves room. sum |w_i x_i| <= |w| |x|.
+    const double m = D + 64, u = 1.0 / (1 << 24);
     const float gamma = (float)(m * u / (1 - m * u) * 1.01);
     id<MTLCommandBuffer> cb = [q commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     begin(k, enc, P_HEAD_QUANT);
+    buf(enc, head, 0), [enc setBuffer:hs->q offset:0 atIndex:1], [enc setBuffer:hs->s offset:0 atIndex:2], val(enc, D, 3);
+    tgs(enc, D / 32, V / 32, 256);
+    begin(k, enc, P_HEAD_BOUND, 16, true);
     buf(enc, head, 0), [enc setBuffer:hs->q offset:0 atIndex:1], [enc setBuffer:hs->s offset:0 atIndex:2];
     [enc setBuffer:hs->cb offset:0 atIndex:3], val(enc, V, 4), val(enc, D, 5), val(enc, gamma, 6);
     tgs(enc, (V + 7) / 8, 1, 256);
@@ -408,15 +415,21 @@ size_t blk_head_screen_scratch_bytes(const BlkHeadScreen &hs, int n, int cap) {
 void blk_head_screen(BlkKernels *k, id<MTLComputeCommandEncoder> enc, const BlkHeadScreen &hs, BlkBuf head, BlkBuf xn, BlkBuf out_ids,
                      BlkBuf out_vals, BlkBuf counts, BlkBuf scratch, int n, int cap) {
     check_n(n);
+    begin(k, enc, P_HEAD_Z, n);
+    [enc setBuffer:hs.q offset:0 atIndex:0], [enc setBuffer:hs.s offset:0 atIndex:1], buf(enc, xn, 2), buf(enc, scratch, 3);
+    val(enc, hs.rows, 4), val(enc, hs.k, 5), val(enc, n, 6);
+    tgs(enc, (hs.rows + 7) / 8, 1, 256);
+    barrier(enc);
+    blk_head_screen_z(k, enc, hs, head, xn, scratch, out_ids, out_vals, counts, scratch, n, cap);
+}
+void blk_head_screen_z(BlkKernels *k, id<MTLComputeCommandEncoder> enc, const BlkHeadScreen &hs, BlkBuf head, BlkBuf xn, BlkBuf z,
+                       BlkBuf out_ids, BlkBuf out_vals, BlkBuf counts, BlkBuf scratch, int n, int cap) {
+    check_n(n);
     const int V = hs.rows, D = hs.k;
-    const BlkBuf z = scratch, part = at(z, up((size_t)n * V * 4)), xnorm = at(part, up((size_t)n * kScreenParts * 4)),
+    const BlkBuf part = at(scratch, up((size_t)n * V * 4)), xnorm = at(part, up((size_t)n * kScreenParts * 4)),
                  count0 = at(xnorm, up((size_t)n * 4)), cand = at(count0, up((size_t)n * 4)), rpart = at(cand, up((size_t)n * cap * 4));
     const BlkBuf count = counts.b ? counts : count0;
-    begin(k, enc, P_HEAD_Z, n);
-    [enc setBuffer:hs.q offset:0 atIndex:0], [enc setBuffer:hs.s offset:0 atIndex:1], buf(enc, xn, 2), buf(enc, z, 3);
-    val(enc, V, 4), val(enc, D, 5), val(enc, n, 6);
-    tgs(enc, (V + 7) / 8, 1, 256);
-    begin(k, enc, P_SCREEN_LO, 16, true);  // also zeroes the counts
+    begin(k, enc, P_SCREEN_LO);  // also zeroes the counts
     buf(enc, z, 0), [enc setBuffer:hs.cb offset:0 atIndex:1], buf(enc, xn, 2), buf(enc, part, 3), buf(enc, xnorm, 4);
     val(enc, V, 5), val(enc, D, 6), buf(enc, count, 7);
     tgs(enc, kScreenParts, n, 256);

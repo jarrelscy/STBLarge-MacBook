@@ -1,6 +1,7 @@
 // stbl/mac/block/block.mm: the engine's interface of the block module (block.h) on the kernels (kernels.h).
 #import "block/block.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -10,6 +11,7 @@
 #include <vector>
 
 #import "block/kernels.h"
+#include "linear/linear.h"
 
 namespace stbl::mac::block {
 
@@ -24,8 +26,6 @@ struct Layer {
 
 // The screen's candidate list holds every row (cap = vocab): re-scoring a candidate reads its 10 KB BF16 row, so even
 // tens of thousands of candidates cost less than the full head's 1.3 GB, and the past-the-cap path (every row) never runs.
-// From kScreenMaxRows positions up the FP8 pass is compute-bound and the full head is faster (bench_block).
-constexpr int kScreenMaxRows = 4;
 
 BlkBuf B(id<MTLBuffer> b, size_t off = 0) { return BlkBuf{b, off}; }
 
@@ -34,6 +34,8 @@ BlkBuf B(id<MTLBuffer> b, size_t off = 0) { return BlkBuf{b, off}; }
 struct Block {
     Ctx *c = nullptr;
     BlkKernels *k = nullptr;
+    linear::Linear lin;  // the dense GEMVs: shared expert, full head, the screen's FP8 pass (docs/mac/linear.md)
+    bool own_kernels = false;  // STBL_MAC_BLOCK_OWN=1: this module's own GEMVs instead (comparison, debugging)
     ModelCfg cfg;
     std::vector<Layer> L;
     id<MTLBuffer> embed, onorm, head;
@@ -41,8 +43,15 @@ struct Block {
     bool screen = false, rank_sum = false;
     // the forward's state between calls, and scratch
     id<MTLBuffer> pre_mix, attn_pre, apost, acomb, fpost, fcomb, xq, front_scr, shared_scr, scores, gscores, argmax_scr, screen_scr,
-        counts;
+        counts, mid, gu, z;
     size_t bytes = 0;
+    // screened head for n up to this (STBL_MAC_SCREEN_ROWS), the full head above: with linear's FP8 pass the screen is the
+    // faster at every n (1.2 / 1.5 ms against 2.4 / 2.6 ms at 1 / 8 rows; real decode states leave 1 candidate at the median,
+    // 642 at most in 155 steps); with this module's own GEMVs (STBL_MAC_BLOCK_OWN=1) only up to 4 rows
+    int screen_max_rows = kBlkMaxRows;
+    bool screen_log = false;  // STBL_MAC_SCREEN_LOG=1: each screened head's candidate counts to stderr (screened_ok)
+    int last_n = 0;           // the last head call's rows and whether it was screened
+    bool last_screened = false;
 };
 
 namespace {
@@ -127,6 +136,14 @@ Block *load(Ctx *c, st::Model *k, const ModelCfg &cfg, std::string &err) {
         delete b;
         return nullptr;
     }
+    {
+        std::string le;
+        if (!b->lin.init(c->dev, &le)) {
+            err = "block: linear: " + le;
+            unload(b);
+            return nullptr;
+        }
+    }
     const int64_t D = cfg.dim, M = (2 + cfg.hc) * cfg.hc, HD = (int64_t)cfg.hc * cfg.dim, E = cfg.experts, I = cfg.inter, V = cfg.vocab;
     Loader ld{b, k, {}, {}};
     using st::DType;
@@ -165,7 +182,31 @@ Block *load(Ctx *c, st::Model *k, const ModelCfg &cfg, std::string &err) {
         b->screen = true;
         b->bytes += b->hs.q.length + b->hs.s.length + b->hs.cb.length;
     }
+    if (const char *o = getenv("STBL_MAC_BLOCK_OWN")) b->own_kernels = atoi(o) != 0;
+    if (b->own_kernels) b->screen_max_rows = 4;
+    if (const char *r = getenv("STBL_MAC_SCREEN_ROWS")) b->screen_max_rows = atoi(r);
+    if (const char *l = getenv("STBL_MAC_SCREEN_LOG")) b->screen_log = atoi(l) != 0;
+    // linear's kernels for this module's shapes, built now so that no forward compiles (the FP8 head copy's shape is not
+    // in linear's prepare(); the shared expert's and the BF16 head's are)
+    {
+        std::string le;
+        if (!b->lin.prepare(&le)) {
+            err = "block: linear prepare: " + le;
+            unload(b);
+            return nullptr;
+        }
+        for (int nc : {1, 2, 3, 4, 6, 8, 12, 16}) {
+            const linear::Cfg q = linear::Linear::pick(linear::Fmt::FP8, (int)V, (int)D, nc);
+            if (q.mma ? !b->lin.pipeline("mma", linear::Fmt::FP8, 0, q.rs, nc > 8 ? 2 : 1, &le)
+                      : !b->lin.pipeline("gemv", linear::Fmt::FP8, q.g, q.rs, nc, &le)) {
+                err = "block: linear: " + le;
+                unload(b);
+                return nullptr;
+            }
+        }
+    }
     const int P = kMaxPos;
+    b->mid = scratch(b, (size_t)P * I * 4), b->gu = scratch(b, (size_t)P * 2 * I * 4), b->z = scratch(b, (size_t)P * V * 4);
     b->pre_mix = scratch(b, P * 16), b->attn_pre = scratch(b, P * 16), b->apost = scratch(b, P * 16), b->fpost = scratch(b, P * 16);
     b->acomb = scratch(b, P * 64), b->fcomb = scratch(b, P * 64), b->xq = scratch(b, (size_t)P * D * 4);
     b->front_scr = scratch(b, blk_hc_front_scratch_bytes(b->k, P)), b->shared_scr = scratch(b, blk_shared_scratch_bytes(b->k, P));
@@ -218,9 +259,24 @@ void guess(Block *b, Step &s, int il_next, const Acts &a, int n, const Route &r,
     blk_guess(b->k, enc(s), B(a.xn), B(l.gate), B(l.bias), B(b->gscores), B(r.guess), n, std::min(top, 16), kMaxGuess);
 }
 
+static linear::Matrix M8(const BlkFp8 &w) {
+    linear::Matrix m;
+    m.fmt = linear::Fmt::FP8, m.w = {w.w.b, w.w.off}, m.s = {w.s.b, w.s.off}, m.rows = w.rows, m.k = w.k;
+    return m;
+}
+
 void shared(Block *b, Step &s, int il, const Acts &a, int n) {
     const Layer &l = b->L[il];
-    blk_shared_expert(b->k, enc(s), B(a.xn), l.w1, l.w3, l.w2, B(a.shared), B(b->shared_scr), n, B(b->xq));
+    id<MTLComputeCommandEncoder> e = enc(s);
+    if (b->own_kernels) {
+        blk_shared_expert(b->k, e, B(a.xn), l.w1, l.w3, l.w2, B(a.shared), B(b->shared_scr), n, B(b->xq));
+        return;
+    }
+    // linear's: gate + up + SwiGLU + FP8 quant on the FP8 copy of xn (attn_out's), then w2 with BF16 output
+    const int D = b->cfg.dim, I = b->cfg.inter;
+    b->lin.shared_gate_up(e, M8(l.w1), M8(l.w3), {b->xq, 0}, D, {b->mid, 0}, I, n, b->cfg.swiglu_limit, {}, {}, {b->gu, 0});
+    if (e.dispatchType == MTLDispatchTypeConcurrent) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    b->lin.gemv(e, M8(l.w2), {b->mid, 0}, I, {a.shared, 0}, D, n, true);
 }
 
 void combine(Block *b, Step &s, int il, const Acts &a, int n, const Route &r) {
@@ -235,17 +291,45 @@ void final_norm(Block *b, Step &s, const Acts &a, int n) {
 void head(Block *b, Step &s, const Acts &a, int n, bool full) {
     id<MTLComputeCommandEncoder> e = enc(s);
     const BlkBuf ids = B(a.top), vals = B(a.top, (size_t)kMaxPos * 4);
-    if (full || !b->screen || n > kScreenMaxRows) {
-        blk_head_logits(b->k, e, B(a.xn), B(b->head), B(a.logits), n);
-        if (e.dispatchType == MTLDispatchTypeConcurrent) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        blk_argmax(b->k, e, B(a.logits), b->cfg.vocab, ids, vals, B(b->argmax_scr), n);
-    } else {
-        blk_head_screen(b->k, e, b->hs, B(b->head), B(a.xn), ids, vals, B(b->counts), B(b->screen_scr), n, b->cfg.vocab);
+    const bool conc = e.dispatchType == MTLDispatchTypeConcurrent;
+    const int V = b->cfg.vocab, D = b->cfg.dim;
+    b->last_n = n;
+    b->last_screened = !(full || !b->screen || n > b->screen_max_rows);
+    if (!b->last_screened) {
+        if (b->own_kernels) {
+            blk_head_logits(b->k, e, B(a.xn), B(b->head), B(a.logits), n);
+        } else {
+            linear::Matrix h;
+            h.fmt = linear::Fmt::BF16, h.w = {b->head, 0}, h.rows = V, h.k = D;
+            b->lin.gemv(e, h, {a.xn, 0}, D, {a.logits, 0}, V, n, false);
+        }
+        if (conc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        blk_argmax(b->k, e, B(a.logits), V, ids, vals, B(b->argmax_scr), n);
+        return;
     }
+    if (b->own_kernels) {
+        blk_head_screen(b->k, e, b->hs, B(b->head), B(a.xn), ids, vals, B(b->counts), B(b->screen_scr), n, V);
+        return;
+    }
+    // the FP8 pass by linear's GEMV on the screening copy (the checkpoint's FP8 layout), then this module's bound,
+    // candidates and exact re-score
+    linear::Matrix q;
+    q.fmt = linear::Fmt::FP8, q.w = {b->hs.q, 0}, q.s = {b->hs.s, 0}, q.rows = V, q.k = D;
+    b->lin.gemv(e, q, {a.xn, 0}, D, {b->z, 0}, V, n, false);
+    if (conc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    blk_head_screen_z(b->k, e, b->hs, B(b->head), B(a.xn), B(b->z), ids, vals, B(b->counts), B(b->screen_scr), n, V);
 }
 
 bool has_screen(const Block *b) { return b->screen; }
-bool screened_ok(const Block *b, int n) { return true; }
+bool screened_ok(const Block *b, int n) {
+    if (b->screen_log && b->last_screened) {
+        fprintf(stderr, "block: head screen candidates:");
+        for (int j = 0; j < b->last_n; j++) fprintf(stderr, " %d", ((const int *)b->counts.contents)[j]);
+        fprintf(stderr, "\n");
+    }
+    return true;
+}
+id<MTLBuffer> embed_buffer(const Block *b) { return b->embed; }
 id<MTLBuffer> fp8_input(const Block *b) { return b->xq; }
 id<MTLBuffer> screen_counts(const Block *b) { return b->counts; }
 

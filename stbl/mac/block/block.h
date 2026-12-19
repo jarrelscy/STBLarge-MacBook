@@ -41,7 +41,7 @@ void router(Block *b, Step &s, int il, const Acts &a, int n, const Route &r);
 // interleaved by rank without repeats (interleave_topk) -> r.guess (count first, at most kMaxGuess). For prefetching only:
 // nothing computed from it enters the output. il_next past the last layer: count 0.
 void guess(Block *b, Step &s, int il_next, const Acts &a, int n, const Route &r, int top);
-// The shared expert on acts.xn (its FP8 copy from attn_out) -> acts.shared.
+// The shared expert on acts.xn (its FP8 copy from attn_out) -> acts.shared, by linear's kernels (shared_gate_up, gemv).
 void shared(Block *b, Step &s, int il, const Acts &a, int n);
 // The MoE's sum: acts.shared + the routed rows acts.routed[j][0 .. topk) (weights applied, BF16 values), added in ascending
 // expert id as the official MoE.forward does (STBL_MAC_MOE_SUM=rank: in rank order, as the CUDA engine), rounded to BF16,
@@ -49,10 +49,12 @@ void shared(Block *b, Step &s, int il, const Acts &a, int n);
 void combine(Block *b, Step &s, int il, const Acts &a, int n, const Route &r);
 // After the last layer: hc_pre with the final pre_mix and the output norm -> acts.xn.
 void final_norm(Block *b, Step &s, const Acts &a, int n);
-// The output head on acts.xn. full: acts.logits [n][vocab] from the BF16 head, and acts.top its argmax. Otherwise screened
-// (has_screen): the FP8 copy's scores, the candidates within its error bound re-scored on the BF16 rows -> acts.top (the
-// greedy token and its exact logit, bit for bit the full head's argmax and value) for any candidate count, in the same
-// pass (no second forward). n > 4: the full head and its argmax (acts.logits written too), faster there.
+// The output head on acts.xn. full: acts.logits [n][vocab] from the BF16 head (linear's GEMV), and acts.top its argmax.
+// Otherwise screened (has_screen): the FP8 copy's scores (linear's FP8 GEMV), the candidates within the certified error
+// bound re-scored on their BF16 rows -> acts.top: the greedy token and its logit, the argmax of the BF16 head evaluated in
+// this module's row arithmetic (dot_bf16_row), for any candidate count, in the same pass. The full head's logits (linear's
+// summation order) equal those to FP32 rounding: the tokens agree unless two logits are within about 1e-6 relative.
+// Screened at every n by default (STBL_MAC_SCREEN_ROWS=k: only up to k rows).
 void head(Block *b, Step &s, const Acts &a, int n, bool full);
 bool has_screen(const Block *b);
 // After the command buffer completed: always true (every candidate count is handled on the GPU); the candidate counts of
@@ -63,6 +65,9 @@ bool screened_ok(const Block *b, int n);
 // act_quant(acts.xn) per 32 as FP8 values (floats [kMaxPos][dim]) after attn_in / attn_out: the official linear()'s input
 // to an FP8 or FP4 weight, so the attention's and the routed experts' linears need not quantize xn again.
 id<MTLBuffer> fp8_input(const Block *b);
+// embed.weight as loaded (BF16 [vocab][dim], row t at byte t * dim * 2, offset 0): the drafter's embedding is the same
+// tensor, so dspark can bind this buffer instead of a copy of its own. Lives until unload.
+id<MTLBuffer> embed_buffer(const Block *b);
 // int32 [kMaxPos]: the candidate count of each row of the last screened head.
 id<MTLBuffer> screen_counts(const Block *b);
 
