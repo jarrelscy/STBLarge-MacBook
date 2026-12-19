@@ -6,6 +6,8 @@ CXXFLAGS := -O2 -std=c++20 -Wall -Wextra -Wno-unused-parameter -fobjc-arc -I$(RO
 REF_FLAGS := -ffp-contract=off
 LIBS := -framework Metal -framework Foundation
 T := $(ROOT)/tests/mac/linear
+# core's safetensors reader: the branch's stbl/mac/core once merged, else the shared copy core publishes
+CORE ?= $(if $(wildcard ../core/safetensors.cpp),../core,$(HOME)/src/external/mac-dsv41-shared/core)
 
 all: lib $(B)/test_linear $(B)/bench_linear $(B)/test_real
 
@@ -26,8 +28,11 @@ $(B)/test_linear: $(T)/test_linear.mm $(T)/ref.h $(T)/harness.h $(B)/liblinear.a
 $(B)/bench_linear: $(T)/bench_linear.mm $(T)/harness.h $(B)/liblinear.a
 	$(CXX) $(CXXFLAGS) $< $(B)/liblinear.a $(LIBS) -o $@
 
-$(B)/test_real: $(T)/test_real.mm $(T)/ref.h $(T)/harness.h $(B)/liblinear.a
-	$(CXX) $(CXXFLAGS) $(REF_FLAGS) $< $(B)/liblinear.a $(LIBS) -o $@
+$(B)/safetensors.o: $(CORE)/safetensors.cpp $(CORE)/safetensors.h | $(B)
+	$(CXX) -O2 -std=c++17 -I$(CORE) -c $< -o $@
+
+$(B)/test_real: $(T)/test_real.mm $(T)/ref.h $(T)/harness.h $(B)/liblinear.a $(B)/safetensors.o
+	$(CXX) -I$(CORE) $(CXXFLAGS) $(REF_FLAGS) $< $(B)/liblinear.a $(B)/safetensors.o $(LIBS) -o $@
 
 $(B):
 	mkdir -p $@

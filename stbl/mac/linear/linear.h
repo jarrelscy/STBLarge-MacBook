@@ -27,25 +27,33 @@ constexpr int kMaxCols = 16;  // input rows per job (verify of up to 16 position
 // A job with ncol 0 is skipped, so a table can be sized for the most experts and filled on the GPU.
 struct Job {
     uint64_t woff = 0, soff = 0;
-    uint32_t ncol = 0, yoff = 0, xoff = 0, pad1 = 0;
+    uint32_t ncol = 0, yoff = 0, xoff = 0, rows = 0;  // rows: 0 = the call's
     uint32_t xrow[kMaxCols] = {};
     uint32_t yrow[kMaxCols] = {};
     float weight[kMaxCols] = {};
 };
 static_assert(sizeof(Job) == 224, "Job layout is shared with linear.metal");
 
-// Where the three matrices of a routed expert sit in its cache slot (byte offsets from the slot's start). Default: the
-// CUDA engine's (experts.cu expert_srcs): w1 codes, w1 scales, w3 codes, w3 scales, w2 codes, w2 scales, 18,800,640 B.
+// Where the three matrices of a routed expert sit in its cache slot (byte offsets from the slot's start; codes 16-byte
+// aligned). Default: the checkpoint's own order, so that a slot is the expert's two preads (docs/mac/core.md): the codes
+// of w1, w2, w3 (17,694,720 B), then the scales of w1, w2, w3 (1,105,920 B); 18,800,640 B. cuda(): the CUDA engine's
+// slot (experts.cu expert_srcs): w1 codes, w1 scales, w3 codes, w3 scales, w2 codes, w2 scales.
 struct ExpertLayout {
-    uint64_t w1 = 0, s1 = 5898240, w3 = 6266880, s3 = 12165120, w2 = 12533760, s2 = 18432000;
+    uint64_t w1 = 0, w2 = 5898240, w3 = 11796480, s1 = 17694720, s2 = 18063360, s3 = 18432000;
     uint64_t slot = 18800640;
     int dim = 5120, inter = 2304;
+    static ExpertLayout cuda() {
+        ExpertLayout l;
+        l.w1 = 0, l.s1 = 5898240, l.w3 = 6266880, l.s3 = 12165120, l.w2 = 12533760, l.s2 = 18432000;
+        return l;
+    }
 };
 
-// A kernel configuration: G lane groups per simdgroup (each 32 / G lanes over the blocks of a row), RS rows per group,
-// NSG simdgroups per threadgroup. 0 = the built-in choice for the shape.
+// A kernel configuration. Row-dot kernel (mma 0): G lane groups per simdgroup (each 32 / G lanes over the blocks of a
+// row), RS rows per group, NSG simdgroups per threadgroup. Simdgroup-matrix kernel (mma 1, 2+ columns): RS row tiles of 8
+// per threadgroup, NSG simdgroups splitting k. 0 (mma -1) = the built-in choice for the shape.
 struct Cfg {
-    int g = 0, rs = 0, nsg = 0;
+    int g = 0, rs = 0, nsg = 0, mma = -1;
 };
 
 #ifdef __OBJC__
@@ -85,6 +93,11 @@ public:
                    uint64_t s_base, Buf jobs, int njobs, int max_ncol, Buf x, int x_stride, Buf y, int y_stride,
                    bool round_bf16, Cfg cfg = {}, bool x_by_yrow = false);
 
+    // Several matrices of one format and k that read the same input rows (wq_a + wkv; compressor wkv + wgate; shared w1
+    // + w3 ...), in one dispatch: y[i] = m[i] x as gemv would give each (at most 18 matrices).
+    void gemv_multi(id<MTLComputeCommandEncoder> enc, const Matrix *m, const Buf *y, const int *y_stride, int nm, Buf x,
+                    int x_stride, int ncol, bool round_bf16, Cfg cfg = {});
+
     // Routed experts, gate + up + SwiGLU + weight + FP8 quant: for each job (an expert slot at slots + job.woff) and
     // column c: mid[yrow[c]][0 .. inter) = act_quant_fp8(bf16(silu(min(bf16(w1 x), limit)) *
     // clamp(bf16(w3 x), -limit, limit) * weight[c])), x row xrow[c] of x (stride dim). debug_gu (optional): the
@@ -104,23 +117,28 @@ public:
     // s = 2^ceil(log2(max(amax, 1e-4) / 448)), v -> bf16(e4m3(v / s) * s). n % 32 == 0.
     void act_quant_fp8(id<MTLComputeCommandEncoder> enc, Buf src, Buf dst, int n);
 
-    // Peak read bandwidth probe (bytes % 64 == 0).
-    void bw_read(id<MTLComputeCommandEncoder> enc, Buf src, uint64_t bytes, Buf sink, int threads);
+    // Peak read bandwidth probe (bytes % 64 == 0); variant 0: 16 B per thread and step, 1: 64 B, 2: 128 B.
+    void bw_read(id<MTLComputeCommandEncoder> enc, Buf src, uint64_t bytes, Buf sink, int threads, int variant = 0);
 
     // Builds the kernels the model's shapes use (so that decode never compiles); returns false on a compile error.
     bool prepare(std::string *err = nullptr);
 
     // The configuration gemv picks for a shape.
-    static Cfg pick(Fmt fmt, int rows, int k, int ncol);
+    static Cfg pick(Fmt fmt, int rows, int k, int ncol, int njobs = 1);
     static Cfg pick_gate_up(Fmt fmt, int ncol);
-    static int cols_instance(int ncol);  // the kernel's compiled column count for ncol (1, 2, 3, 4, 6, 8, 12, 16)
+    static int cols_instance(int ncol);
+    static bool mma_ok(Fmt fmt, int k);  // whether the simdgroup-matrix kernel takes the shape  // the kernel's compiled column count for ncol (1, 2, 3, 4, 6, 8, 12, 16)
 
-    // A pipeline by kernel kind ("gemv" / "gate_up"), format, G, RS, NC (compiled on first use; nil on error).
+    // A pipeline by kernel kind ("gemv" / "gate_up": G, RS, NC; "mma": RS, NC = column tiles), format (compiled on
+    // first use; nil on error).
     id<MTLComputePipelineState> pipeline(const char *kind, Fmt fmt, int g, int rs, int nc, std::string *err = nullptr);
 
 private:
+    void encode_gemv(id<MTLComputeCommandEncoder> enc, Fmt fmt, int rows, int k, Buf wbuf, uint64_t w_base, Buf sbuf,
+                     uint64_t s_base, Buf jobs, const void *inline_jobs, int njobs, int max_ncol, Buf x, int x_stride,
+                     Buf y, int y_stride, bool round_bf16, bool x_by_yrow, Cfg cfg);
     id<MTLDevice> dev_ = nil;
-    id<MTLComputePipelineState> act_quant_ = nil, bw_ = nil;
+    id<MTLComputePipelineState> act_quant_ = nil, bw_ = nil, bw4_ = nil, bw8_ = nil;
     struct Impl;
     Impl *impl_ = nullptr;
 };

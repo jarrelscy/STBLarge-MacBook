@@ -23,12 +23,24 @@ static void report(const char *name, bool ok, const std::string &detail) {
     fflush(stdout);
 }
 
-// the longest addition chain of one output: 8 FMAs per block per chain over ceil(nblk / L) blocks, the pairwise add of
-// the 4 chains (2), the butterfly (log2 L)
+// the longest addition chain of one output. Row-dot kernel: 8 FMAs per block per chain over ceil(nblk / L) blocks, the
+// pairwise add of the 4 chains (2), the butterfly (log2 L). Simdgroup-matrix kernel: k / NSG products added into the
+// accumulator in some order (8 per step), then the NSG partial sums.
+static double gamma_n(int n) { return n * ldexp(1.0, -24) / (1 - n * ldexp(1.0, -24)); }
 static double gamma_for(int k, int g) {
     const int L = 32 / g, nblk = k / 32, per = (nblk + L - 1) / L;
-    const int n = 8 * per + 2 + (int)log2((double)L) + 1;
-    return n * ldexp(1.0, -24) / (1 - n * ldexp(1.0, -24));
+    return gamma_n(8 * per + 2 + (int)log2((double)L) + 1);
+}
+static double gamma_cfg(int k, const Cfg &c) {
+    if (c.mma) return gamma_n(k / c.nsg + c.nsg + 8);
+    return gamma_for(k, c.g);
+}
+static double gamma_gu(int k, const Cfg &c) {  // gate/up: the simdgroup-matrix kernel splits k over nsg / (8 / rs)
+    if (c.mma) {
+        const int ks = c.nsg / (8 / c.rs);
+        return gamma_n(k / ks + ks + 8);
+    }
+    return gamma_for(k, c.g);
 }
 
 // random activations: normal * amp, act-quantized to FP8 when q
@@ -182,11 +194,86 @@ static void test_gemv(Dev &d, Rng &r, int fmt, int rows, int k, std::vector<int>
         });
         const Cfg cfg = Linear::pick((Fmt)fmt, rows, k, ncol);
         std::string det;
-        const bool ok = check_gemv(o.m, xs, d.ptr<float>(y), d.ptr<float>(yr), rows, row_step, gamma_for(k, cfg.g), det);
+        const bool ok = check_gemv(o.m, xs, d.ptr<float>(y), d.ptr<float>(yr), rows, row_step, gamma_cfg(k, cfg), det);
         char t[120];
-        snprintf(t, sizeof t, "gemv %s %s [%d x %d] x %d col%s", fmt == FP8 ? "fp8" : fmt == FP4 ? "fp4" : fmt == BF16 ? "bf16" : "f32",
+        snprintf(t, sizeof t, "gemv%s %s %s [%d x %d] x %d col%s", cfg.mma ? "(mma)" : "", fmt == FP8 ? "fp8" : fmt == FP4 ? "fp4" : fmt == BF16 ? "bf16" : "f32",
                  what, rows, k, ncol, row_step > 1 ? " (rows sampled)" : "");
         report(t, ok, det);
+    }
+}
+
+// several matrices in one dispatch (gemv_multi) give what separate gemv calls give, bit for bit
+static void test_multi(Dev &d, Rng &r) {
+    for (int fmt : {FP8, BF16}) {
+        const int k = 5120, rows[3] = {1280, 512, 96};
+        const size_t esz = fmt == FP8 ? 1 : 2;
+        size_t wtot = 0, stot = 0;
+        for (int rr : rows) wtot += (size_t)rr * k * esz, stot += (size_t)(rr / 32) * (k / 32);
+        Buf W = d.buf(wtot + 64), S = d.buf(stot + 64);
+        Matrix m[3];
+        size_t wo = 0, so = 0;
+        for (int i = 0; i < 3; i++) {
+            RandMat o = rand_mat(d, r, fmt, rows[i], k);
+            m[i] = as_matrix(o);
+            memcpy(d.ptr<uint8_t>(W) + wo, d.ptr<uint8_t>(o.w), (size_t)rows[i] * k * esz);
+            m[i].w = Buf{W.buf, wo};
+            if (fmt == FP8) {
+                memcpy(d.ptr<uint8_t>(S) + so, d.ptr<uint8_t>(o.s), (size_t)(rows[i] / 32) * (k / 32));
+                m[i].s = Buf{S.buf, so};
+            } else {
+                m[i].s = Buf{};
+            }
+            wo += (size_t)rows[i] * k * esz + 16, so += (size_t)(rows[i] / 32) * (k / 32) + 8;
+        }
+        for (int ncol : {1, 6}) {
+            Buf x = d.buf((size_t)ncol * k * 4), Y = d.buf((size_t)ncol * 2000 * 4 + 64), Z = d.buf((size_t)ncol * 2000 * 4 + 64);
+            for (int c = 0; c < ncol; c++) {
+                auto xv = rand_x(r, k, 1.0, fmt == FP8);
+                memcpy(d.ptr<float>(x) + (size_t)c * k, xv.data(), (size_t)k * 4);
+            }
+            Buf ys[3], zs[3];
+            int st[3] = {2000, 2000, 2000};
+            uint64_t off = 4;
+            for (int i = 0; i < 3; i++) ys[i] = Buf{Y.buf, off * 4}, zs[i] = Buf{Z.buf, off * 4}, off += rows[i];
+            const Cfg cfg = Linear::pick((Fmt)fmt, 1280, k, ncol, 3);  // the same kernel configuration for both
+            d.run([&](id<MTLComputeCommandEncoder> e) {
+                d.lin.gemv_multi(e, m, ys, st, 3, x, k, ncol, fmt == FP8, cfg);
+                for (int i = 0; i < 3; i++) d.lin.gemv(e, m[i], x, k, zs[i], 2000, ncol, fmt == FP8, cfg);
+            });
+            const bool same = memcmp(d.ptr<float>(Y), d.ptr<float>(Z), (size_t)ncol * 2000 * 4) == 0;
+            char t[96];
+            snprintf(t, sizeof t, "gemv_multi %s [1280, 512, 96 x 5120] x %d col", fmt == FP8 ? "fp8" : "bf16", ncol);
+            report(t, same, same ? "bit-identical to three gemv calls" : "differs");
+        }
+    }
+}
+
+// weights read in place from a shard mmap are only 8-byte aligned: the same matrix at buffer offset 8
+static void test_offset8(Dev &d, Rng &r) {
+    for (int fmt : {FP8, FP4, BF16}) {
+        const int rows = 512, k = 5120;
+        RandMat o = rand_mat(d, r, fmt, rows, k);
+        const size_t wb = fmt == FP8 ? (size_t)rows * k : fmt == FP4 ? (size_t)rows * k / 2 : (size_t)rows * k * 2;
+        Buf w8 = d.buf(wb + 16);
+        w8.off = 8;
+        memcpy(d.ptr<uint8_t>(w8), o.m.w, wb);
+        Matrix m = as_matrix(o), m8 = m;
+        m8.w = w8;
+        for (int ncol : {1, 6}) {
+            Buf x = d.buf((size_t)ncol * k * 4), y = d.buf((size_t)ncol * rows * 4), y8 = d.buf((size_t)ncol * rows * 4);
+            for (int c = 0; c < ncol; c++) {
+                auto xv = rand_x(r, k, 1.0, true);
+                memcpy(d.ptr<float>(x) + (size_t)c * k, xv.data(), (size_t)k * 4);
+            }
+            d.run([&](id<MTLComputeCommandEncoder> e) {
+                d.lin.gemv(e, m, x, k, y, rows, ncol, false);
+                d.lin.gemv(e, m8, x, k, y8, rows, ncol, false);
+            });
+            const bool same = memcmp(d.ptr<float>(y), d.ptr<float>(y8), (size_t)ncol * rows * 4) == 0;
+            char t[96];
+            snprintf(t, sizeof t, "gemv %s weights at an 8-byte aligned offset, %d col", fmt == FP8 ? "fp8" : fmt == FP4 ? "fp4" : "bf16", ncol);
+            report(t, same, same ? "bit-identical to the 16-byte aligned run" : "differs: 16-byte alignment required");
+        }
     }
 }
 
@@ -207,7 +294,7 @@ static void test_grouped(Dev &d, Rng &r) {
         });
         std::atomic<int> bad{0};
         std::vector<double> worst(rows, 0);
-        const double gam = gamma_for(k, Linear::pick(Fmt::FP8, rpg, k, ncol).g);
+        const double gam = gamma_cfg(k, Linear::pick(Fmt::FP8, rpg, k, ncol, 8));
         pfor(rows, [&](int row) {
             const int g = row / rpg;
             for (int c = 0; c < ncol; c++) {
@@ -283,8 +370,9 @@ struct ExpertSet {
     std::vector<Mat> w1, w3, w2;
 };
 
-static ExpertSet make_experts(Dev &d, Rng &r, int nslot) {
+static ExpertSet make_experts(Dev &d, Rng &r, int nslot, ExpertLayout lay = {}) {
     ExpertSet s;
+    s.lay = lay;
     s.nslot = nslot;
     s.slots = d.buf(s.lay.slot * nslot);
     uint8_t *base = d.ptr<uint8_t>(s.slots);
@@ -359,7 +447,7 @@ static void test_experts(Dev &d, Rng &r, ExpertSet &es, int ntok, int topk, cons
         d.lin.expert_down(e, es.lay, es.slots, jb, (int)jobs.size(), maxc, mid, y);
     });
     // gate / up sums vs FP64
-    const double gam = gamma_for(D, Linear::pick_gate_up(Fmt::FP4, maxc).g);
+    const double gam = gamma_gu(D, Linear::pick_gate_up(Fmt::FP4, maxc));
     std::atomic<int> bad{0}, badm{0}, close{0}, clamped{0};
     std::vector<double> worst(npairs, 0);
     for (int e = 0; e < es.nslot; e++)
@@ -391,7 +479,7 @@ static void test_experts(Dev &d, Rng &r, ExpertSet &es, int ntok, int topk, cons
     // down vs FP64 from the kernel's mid
     std::atomic<int> badd{0};
     std::vector<double> wd(npairs, 0);
-    const double gd = gamma_for(I, Linear::pick(Fmt::FP4, D, I, maxc).g);
+    const double gd = gamma_cfg(I, Linear::pick(Fmt::FP4, D, I, maxc, (int)jobs.size()));
     for (int e = 0; e < es.nslot; e++)
         for (auto [tk, p] : per_slot[e]) {
             const float *m = d.ptr<float>(mid) + (size_t)p * I;
@@ -427,7 +515,7 @@ static void test_shared(Dev &d, Rng &r) {
         d.run([&](id<MTLComputeCommandEncoder> e) {
             d.lin.shared_gate_up(e, as_matrix(w1), as_matrix(w3), x, D, mid, I, ncol, 10.f, gu);
         });
-        const double gam = gamma_for(D, Linear::pick_gate_up(Fmt::FP8, ncol).g);
+        const double gam = gamma_gu(D, Linear::pick_gate_up(Fmt::FP8, ncol));
         std::atomic<int> bad{0}, badm{0}, close{0};
         for (int c = 0; c < ncol; c++) {
             pfor(I, [&](int i) {
@@ -469,6 +557,8 @@ int main(int argc, char **argv) {
         test_gemv(d, r, FP8, 5120, 2304, cols, 1, "shared w2");
         test_gemv(d, r, FP8, 100, 160, {1, 3, 16}, 1, "ragged (rows % 32 != 0)");
         test_grouped(d, r);
+        test_offset8(d, r);
+        test_multi(d, r);
         test_gemv(d, r, BF16, 384, 5120, cols, 1, "router gate");
         test_gemv(d, r, BF16, 129280, 5120, {1, 2, 16}, 101, "head");
         test_gemv(d, r, F32, 512, 5120, {1, 4}, 1, "f32");
@@ -479,6 +569,11 @@ int main(int argc, char **argv) {
             test_experts(d, r, es, 1, 6, "decode");
             test_experts(d, r, es, 6, 6, "verify");
             if (!quick) test_experts(d, r, es, 16, 6, "verify");
+        }
+        {
+            ExpertSet es = make_experts(d, r, 7, ExpertLayout::cuda());
+            test_experts(d, r, es, 1, 6, "decode, CUDA slot layout");
+            test_experts(d, r, es, 4, 6, "verify, CUDA slot layout");
         }
         test_shared(d, r);
         printf("\n%s: %d failed\n", g_fail ? "FAIL" : "OK", g_fail);

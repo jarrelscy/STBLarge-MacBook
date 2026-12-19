@@ -1,0 +1,233 @@
+// tests/mac/linear/bench_linear.mm: GPU time per call and weight bytes per second of the linear kernels at the model's
+// shapes, against this Mac's peak read bandwidth (measured first). Weights rotate over copies totalling >= 512 MiB so that
+// every call reads DRAM (the system level cache holds tens of MB). Each figure: the best of 5 command buffers of `reps`
+// serial dispatches (GPU start to end over the reps).
+//   bench_linear            the table (docs/mac/linear.md)
+//   bench_linear tune       sweep G / RS / NSG per shape and column count, print the best
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+#include <algorithm>
+#include <string>
+
+#include "harness.h"
+
+using namespace lintest;
+
+static double g_peak = 0;
+
+static double best_of(Dev &d, int tries, const std::function<void(id<MTLComputeCommandEncoder>)> &f) {
+    double best = 1e30;
+    for (int t = 0; t < tries; t++) best = std::min(best, d.run(f));
+    return best;
+}
+
+static void peak_bw(Dev &d) {
+    const uint64_t bytes = 2ull << 30;
+    Buf src = d.buf(bytes), sink = d.buf(64);
+    memset(d.ptr<uint8_t>(src), 1, bytes);
+    printf("peak read bandwidth (2 GiB; A: 4 x 16 B per thread in flight, strided; B: 2 x 64 B contiguous; C: 128 B contiguous):\n");
+    for (int v : {0, 1, 2})
+        for (int th : {40 * 256, 40 * 1024, 40 * 2048, 40 * 4096, 40 * 8192}) {
+            const double t = best_of(d, 5, [&](id<MTLComputeCommandEncoder> e) { d.lin.bw_read(e, src, bytes, sink, th, v); });
+            const double gbs = bytes / t / 1e9;
+            g_peak = std::max(g_peak, gbs);
+            printf("  %c %7d threads: %7.1f GB/s\n", "ABC"[v], th, gbs);
+        }
+    printf("  peak: %.1f GB/s\n\n", g_peak);
+}
+
+// one case: `bytes` of weights per call; enc(e, copy) encodes one call on weight copy `copy`
+struct Case {
+    std::string name;
+    uint64_t bytes;
+    int copies;
+    std::function<void(id<MTLComputeCommandEncoder>, int, int ncol, Cfg)> enc;
+};
+
+static double time_case(Dev &d, Case &c, int ncol, Cfg cfg, int reps) {
+    const double t = best_of(d, 5, [&](id<MTLComputeCommandEncoder> e) {
+        for (int i = 0; i < reps; i++) c.enc(e, i % c.copies, ncol, cfg);
+    });
+    return t / reps;
+}
+
+// copies of a random FP8 / BF16 / FP4 matrix so that copies * bytes >= 512 MiB
+struct Mats {
+    std::vector<Matrix> m;
+    uint64_t bytes = 0;
+};
+static Mats make_mats(Dev &d, Fmt f, int rows, int k) {
+    Mats o;
+    const uint64_t wb = f == Fmt::FP8 ? (uint64_t)rows * k : f == Fmt::FP4 ? (uint64_t)rows * k / 2 : f == Fmt::BF16 ? (uint64_t)rows * k * 2 : (uint64_t)rows * k * 4;
+    const uint64_t sb = f == Fmt::FP8 ? (uint64_t)((rows + 31) / 32) * (k / 32) : f == Fmt::FP4 ? (uint64_t)rows * (k / 32) : 0;
+    o.bytes = wb + sb;
+    const int copies = std::max<int>(2, (int)((1ull << 29) / o.bytes + 1));
+    for (int i = 0; i < copies; i++) {
+        Matrix m;
+        m.fmt = f, m.rows = rows, m.k = k;
+        m.w = d.buf(wb);
+        m.s = d.buf(std::max<uint64_t>(sb, 16));
+        uint32_t *p = d.ptr<uint32_t>(m.w);
+        for (uint64_t j = 0; j < wb / 4; j++) p[j] = (uint32_t)(j * 2654435761u) & 0x3e3e3e3eu;  // finite codes
+        memset(d.ptr<uint8_t>(m.s), 120, std::max<uint64_t>(sb, 16));
+        o.m.push_back(m);
+    }
+    return o;
+}
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        const bool tune = argc > 1 && strcmp(argv[1], "tune") == 0;
+        const char *only = argc > 2 ? argv[2] : nullptr;
+        Dev d;
+        if (!d.open()) return 1;
+        printf("device: %s\n", d.dev.name.UTF8String);
+        peak_bw(d);
+        Buf x = d.buf(16 * 32768 * 4), y = d.buf(16 * 129280 * 4), sink = d.buf(64);
+        {
+            float *xp = d.ptr<float>(x);
+            for (int i = 0; i < 16 * 32768; i++) xp[i] = (float)((i % 13) - 6) * 0.125f;
+        }
+        std::vector<Case> cases;
+        auto dense = [&](const char *name, Fmt f, int rows, int k, bool round) {
+            auto *ms = new Mats(make_mats(d, f, rows, k));
+            cases.push_back({name, ms->bytes, (int)ms->m.size(), [&d, ms, x, y, k, rows, round](id<MTLComputeCommandEncoder> e, int i, int nc, Cfg cfg) {
+                                 d.lin.gemv(e, ms->m[i], x, k, y, rows, nc, round, cfg);
+                             }});
+        };
+        dense("wq_a fp8 [1280 x 5120]", Fmt::FP8, 1280, 5120, true);
+        dense("wq_b fp8 [32768 x 1280]", Fmt::FP8, 32768, 1280, true);
+        dense("wkv fp8 [512 x 5120]", Fmt::FP8, 512, 5120, true);
+        {
+            auto *ms = new Mats(make_mats(d, Fmt::FP8, 8192, 4096));
+            cases.push_back({"wo_a fp8 grouped [8 x 1024 x 4096]", ms->bytes, (int)ms->m.size(),
+                             [&d, ms, x, y](id<MTLComputeCommandEncoder> e, int i, int nc, Cfg cfg) {
+                                 d.lin.gemv_grouped(e, ms->m[i], 1024, 4096, x, 8 * 4096, y, 8192, nc, true, cfg);
+                             }});
+        }
+        dense("wo_b fp8 [5120 x 8192]", Fmt::FP8, 5120, 8192, true);
+        dense("shared w2 fp8 [5120 x 2304]", Fmt::FP8, 5120, 2304, true);
+        {
+            auto *m1 = new Mats(make_mats(d, Fmt::FP8, 2304, 5120));
+            cases.push_back({"shared gate+up fp8 [2 x 2304 x 5120]", 2 * m1->bytes, (int)m1->m.size() / 2,
+                             [&d, m1, x, y](id<MTLComputeCommandEncoder> e, int i, int nc, Cfg cfg) {
+                                 d.lin.shared_gate_up(e, m1->m[2 * i], m1->m[2 * i + 1], x, 5120, y, 2304, nc, 10.f, {}, cfg);
+                             }});
+        }
+        dense("router bf16 [384 x 5120]", Fmt::BF16, 384, 5120, false);
+        dense("head bf16 [129280 x 5120]", Fmt::BF16, 129280, 5120, false);
+        {
+            // routed experts: 6 experts (jobs) per call, in slots of one buffer of >= 512 MiB
+            ExpertLayout lay;
+            const int nslot = (int)((1ull << 29) / lay.slot + 11) / 6 * 6;
+            Buf slots = d.buf(lay.slot * nslot);
+            uint32_t *p = d.ptr<uint32_t>(slots);
+            for (uint64_t j = 0; j < lay.slot * nslot / 4; j++) p[j] = (uint32_t)(j * 2654435761u) & 0x77777777u;
+            const int sets = nslot / 6;
+            auto *jobs = new std::vector<Buf>();
+            for (int s = 0; s < sets; s++)
+                for (int nc : {1, 2, 3, 4, 6, 8, 12, 16}) {
+                    Buf jb = d.buf(6 * sizeof(Job));
+                    for (int e = 0; e < 6; e++) {
+                        Job &j = d.ptr<Job>(jb)[e];
+                        j = Job{};
+                        j.woff = j.soff = lay.slot * (s * 6 + e);
+                        j.ncol = nc;
+                        for (int c = 0; c < nc; c++) j.xrow[c] = c, j.yrow[c] = e * 16 + c, j.weight[c] = 0.3f;
+                    }
+                    jobs->push_back(jb);
+                }
+            auto jix = [](int s, int nc) {
+                int k = 0;
+                for (int c : {1, 2, 3, 4, 6, 8, 12, 16}) {
+                    if (c == nc) break;
+                    k++;
+                }
+                return s * 8 + k;
+            };
+            const uint64_t gu_bytes = 6 * 2 * ((uint64_t)lay.inter * lay.dim / 2 + (uint64_t)lay.inter * lay.dim / 32);
+            const uint64_t dn_bytes = 6 * ((uint64_t)lay.inter * lay.dim / 2 + (uint64_t)lay.inter * lay.dim / 32);
+            cases.push_back({"experts gate+up fp4 6 x [2 x 2304 x 5120]", gu_bytes, sets,
+                             [&d, lay, slots, jobs, jix, x, y](id<MTLComputeCommandEncoder> e, int i, int nc, Cfg cfg) {
+                                 d.lin.expert_gate_up(e, lay, slots, (*jobs)[jix(i, Linear::cols_instance(nc) == nc ? nc : Linear::cols_instance(nc))], 6, nc, x, y, 10.f, {}, cfg);
+                             }});
+            cases.push_back({"experts down fp4 6 x [5120 x 2304]", dn_bytes, sets,
+                             [&d, lay, slots, jobs, jix, x, y](id<MTLComputeCommandEncoder> e, int i, int nc, Cfg cfg) {
+                                 d.lin.expert_down(e, lay, slots, (*jobs)[jix(i, Linear::cols_instance(nc))], 6, nc, x, y, cfg);
+                             }});
+        }
+        const std::vector<int> ncols = {1, 2, 4, 6, 8, 12, 16};
+        if (!tune) {
+            printf("%-42s %10s", "kernel (weights + scales per call)", "MB");
+            for (int nc : ncols) printf("  %6s n=%-2d", "us", nc);
+            printf("\n");
+            for (auto &c : cases) {
+                if (only && !strstr(c.name.c_str(), only)) continue;
+                printf("%-42s %10.2f", c.name.c_str(), c.bytes / 1e6);
+                std::string gbs;
+                for (int nc : ncols) {
+                    const int reps = std::max(4, std::min(60, (int)(4e9 / c.bytes)));
+                    const double t = time_case(d, c, nc, {}, reps);
+                    printf("  %9.1f", t * 1e6);
+                    char b[32];
+                    snprintf(b, sizeof b, "  %8.0f%%", 100 * c.bytes / t / 1e9 / g_peak);
+                    gbs += b;
+                    fflush(stdout);
+                }
+                printf("\n%-42s %10s%s\n", "  (% of peak read bandwidth)", "", gbs.c_str());
+            }
+            return 0;
+        }
+        // tune: sweep configurations (row-dot G / RS / NSG; simdgroup-matrix RS / NSG)
+        for (auto &c : cases) {
+            if (only && !strstr(c.name.c_str(), only)) continue;
+            const bool gu = c.name.find("gate+up") != std::string::npos;
+            const Fmt fmt = c.name.find("fp4") != std::string::npos ? Fmt::FP4 : c.name.find("bf16") != std::string::npos ? Fmt::BF16 : Fmt::FP8;
+            for (int nc : ncols) {
+                const int reps = std::max(4, std::min(40, (int)(3e9 / c.bytes)));
+                std::vector<Cfg> cand;
+                for (int g : {1, 2, 4, 8})
+                    for (int rs : {1, 2, 4, 8})
+                        for (int nsg : gu ? std::vector<int>{0} : std::vector<int>{1, 2, 4, 8}) {
+                            if (gu && 64 / (g * rs) > 32) continue;
+                            if (rs * Linear::cols_instance(nc) > 32) continue;
+                            cand.push_back({g, rs, nsg, 0});
+                        }
+                if (nc >= 2)
+                    for (int rs : {1, 2, 4})
+                        for (int n : {1, 2, 4, 8}) {
+                            if (gu && n > 4) continue;
+                            cand.push_back({0, rs, gu ? (8 / rs) * n : n, 1});
+                        }
+                std::vector<std::pair<double, Cfg>> res;
+                for (const Cfg &cfg : cand) {
+                    std::string err;
+                    const char *kind = cfg.mma ? (gu ? "gumma" : "mma") : (gu ? "gate_up" : "gemv");
+                    if (!d.lin.pipeline(kind, fmt, cfg.g, cfg.rs, cfg.mma ? (nc > 8 ? 2 : 1) : Linear::cols_instance(nc), &err)) {
+                        fprintf(stderr, "%s\n", err.c_str());
+                        continue;
+                    }
+                    try {
+                        res.push_back({time_case(d, c, nc, cfg, reps), cfg});
+                    } catch (std::exception &) {
+                    }
+                }
+                std::sort(res.begin(), res.end(), [](auto &a, auto &b) { return a.first < b.first; });
+                const double tdef = time_case(d, c, nc, {}, reps);
+                printf("%-42s n=%-2d default %7.1f us (%3.0f%%)  best:", c.name.c_str(), nc, tdef * 1e6,
+                       100 * c.bytes / tdef / 1e9 / g_peak);
+                for (size_t i = 0; i < std::min<size_t>(4, res.size()); i++) {
+                    const Cfg &q = res[i].second;
+                    if (q.mma) printf("  mma r%d s%d %.1f (%3.0f%%)", q.rs, q.nsg, res[i].first * 1e6, 100 * c.bytes / res[i].first / 1e9 / g_peak);
+                    else printf("  g%d r%d s%d %.1f (%3.0f%%)", q.g, q.rs, q.nsg, res[i].first * 1e6, 100 * c.bytes / res[i].first / 1e9 / g_peak);
+                }
+                printf("\n");
+                fflush(stdout);
+            }
+        }
+        (void)sink;
+        return 0;
+    }
+}
