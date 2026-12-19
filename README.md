@@ -24,37 +24,42 @@ requantized. The Python front end (`stblarge run`, `stblarge serve`, `scripts/be
 unchanged. The engine behind it is new and lives in `stbl/mac/`. It builds `stbl/libstbl.dylib` and
 implements the same C interface as the CUDA engine (`stbl/stbl.h`).
 
-It is a work in progress. It produces correct text, but it is not yet as fast as one DGX Spark.
+It is a work in progress. It produces correct text. Its average decode speed is 97% of one DGX Spark's.
 
 ### Speed
 
 Decode speed in tokens per second, from `scripts/bench_suite.py` at its defaults: one sample per process,
-cold start, greedy, DSpark drafting on. Measured on an Apple M5 Max (40-core GPU, 128 GB) on 2026-12-19, at
-commit `64dfb98`. Spark figures are upstream's chart.
+cold start, greedy, DSpark drafting on. Measured on an Apple M5 Max (40-core GPU, 128 GB) on 2026-12-20, at
+commit `01c9d55`, under the default 90 GiB memory cap. Spark figures are upstream's chart.
 
-| Sample | Mac, 90 GiB cap | Mac, 100 GiB cap | DGX Spark |
-|---|---:|---:|---:|
-| Code, C | 26.2 | 29.7 | 31.0 |
-| Code, Python | 21.6 | 24.2 | 26.7 |
-| Tool call, simple | 16.9 | 15.2 | 26.4 |
-| Tool call, parallel | 17.0 | 16.6 | 26.2 |
-| Tool call, multiple | 18.8 | 18.2 | 26.2 |
-| Airline support | 18.2 | 21.3 | 22.2 |
-| Chat | 21.2 | 22.1 | 19.3 |
-| Long document 1 | 15.6 | 16.4 | 21.3 |
-| Long writing, English | 19.9 | 20.9 | 18.4 |
-| Long writing, Chinese | 20.1 | 21.1 | 19.0 |
-| Essay, Chinese | 18.5 | 19.2 | 17.4 |
-| Story, English | 19.1 | 19.7 | 15.5 |
-| **Average of these 12** | **19.4** | **20.4** | **22.5** |
+| Sample | Mac, 90 GiB cap | DGX Spark |
+|---|---:|---:|
+| Code, C | 29.4 | 31.0 |
+| Code, Python | 23.8 | 26.7 |
+| Tool call, simple | 25.0 | 26.4 |
+| Tool call, parallel | 21.0 | 26.2 |
+| Tool call, multiple | 25.0 | 26.2 |
+| Airline support | 19.5 | 22.2 |
+| Chat | 21.4 | 19.3 |
+| Long document 1 (15,834-token prompt) | 18.3 | 21.3 |
+| Long writing, English | 20.8 | 18.4 |
+| Long writing, Chinese | 20.1 | 19.0 |
+| Essay, Chinese | 19.4 | 17.4 |
+| Story, English | 19.5 | 15.5 |
+| **Average of these 12** | **21.9** | **22.5** |
 
-- Long document 2 (a 22,435-token prompt) does not run yet. Prompts longer than 16,384 tokens need a
-  prefill change that is not done.
-- Prefill is 103 to 123 tokens per second on the 16K-token prompt, against the Spark's 277.
-- The 100 GiB cap is faster on longer outputs. On the short tool-call samples it was slower, because macOS
-  started to swap with other apps open.
-- What limits decode is reading routed experts from the SSD. The expert cache is 68 GiB under the 90 GiB cap
-  (78 GiB under 100), against about 104 GiB on the Spark. Short answers are mostly first-time loads.
+- Long document 2 (a 22,435-token prompt) decodes at 18.6 tokens per second.
+- Prefill of the two long prompts is 118 tokens per second, against the Spark's 277.
+- What limits decode is reading routed experts from the SSD. The expert cache is 75.6 GiB under the 90 GiB cap,
+  against about 104 GiB on the Spark. A higher cap (`STBL_MEM_CAP_GIB=100`) gives a bigger cache, but macOS
+  can start to swap when other apps are open.
+- The speed went from 19.4 to 21.9 in these changes:
+  - The expert store guesses only one layer ahead (`STBL_MAC_LOOKAHEAD`, default 1, was 3).
+  - The drafter's routed experts go through the expert store, as the model's own do. This took 6.7 GiB of
+    fixed memory off and gave it to the cache.
+  - The prompt pass leaves each layer's most used experts in the cache. Before, the cache held mostly the last
+    layers' experts after a prompt, and decode started by missing the first layers'.
+  - The embedding table is read from the checkpoint a row at a time, 1.2 GiB more cache.
 
 ### Quality
 
@@ -63,7 +68,9 @@ commit `64dfb98`. Spark figures are upstream's chart.
 - Against the official implementation, run on this Mac's CPU (`ref/mac/`), the logit differences are, at the
   median, the same size as the official implementation's own differences when only its chunking changes. The
   largest differences are somewhat bigger (6.8 against 4.5).
-- With drafting off, the output is identical across cache sizes, and with the stall-time guess on or off.
+- With drafting off, the output is identical across cache sizes, and with the stall-time guess on or off. Each
+  speed change above was checked to give identical tokens, with drafting off and with drafting on
+  (`SUITE_FORCE_ND` replays the number of drafts of each round of an earlier run).
 - Known gap: some kernels add in a different order depending on how many rows they process. With drafting on,
   a near-tie between two tokens can then depend on timing. Making the kernels independent of the row count is
   the next correctness fix.
@@ -146,10 +153,10 @@ python scripts/bench_suite.py summary OUT
 
 ### Next
 
-1. Compute each missing expert as soon as its read lands, so a layer does not wait for all of its misses.
-2. Free resident memory for the expert cache, starting with the drafter's 7 GB of experts.
-3. Kernels that give the same bits whatever the row count, so drafting never changes the text.
-4. Prompts over 16,384 tokens, and faster prefill.
+1. Kernels that give the same bits whatever the row count, so drafting never changes the text.
+2. A lone expert miss takes about 1.9 ms to read, more than one layer's compute. Answers with few accepted drafts
+   (chat, stories) read only 7 to 8 GB/s of the SSD's 13.7, waiting on misses one layer at a time.
+3. Faster prefill.
 
 The Metal work builds on [Yide-Milo-Li/STBLarge-MacBook](https://github.com/Yide-Milo-Li/STBLarge-MacBook)'s
 earlier Metal port (its dispatcher and SSD expert cache design). Licence: AGPL-3.0, as upstream.
