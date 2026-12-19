@@ -47,6 +47,14 @@ def main():
 
         token_map, vocab = eng.build_compressed_token_map(Tok())
         source = "tokenizer.json"
+        with open(meta) as f:  # META's map (what the engine uses) must be the official one
+            for line in f:
+                if line.startswith("engram.token_map "):
+                    meta_map = [int(x) for x in line.split()[1:]]
+        same = meta_map == list(token_map)
+        print(f"META token map {'equals' if same else 'DIFFERS from'} the official map from tokenizer.json", file=sys.stderr)
+        if not same:
+            sys.exit(1)
     else:
         token_map = None
         with open(meta) as f:
