@@ -46,11 +46,14 @@ void release(Store *x, int group);
 // is cancelled). The engine's stall-time guess of the next layer uses it.
 void prefetch(Store* x, int group, const int32_t* ids, int n);
 
-// Lookahead (STBL_MAC_LOOKAHEAD = D, default 3): besides r.guess (layer il + 1, from block::guess on layer il's FFN
+// Lookahead (STBL_MAC_LOOKAHEAD = D, default 1 = off; 0 also means off): besides r.guess (layer il + 1, from block::guess on layer il's FFN
 // input), the engine also runs block::guess for layers il + 2 .. il + D on the same input, each into
 // ahead_guess(x, il, d); resolve(il) starts their reads too, so a layer's likely experts are first requested D layers
 // before its router (upstream's guess of il + 2 from the same input, generalized). A later, closer guess for the same
 // layer replaces an earlier one: what landed stays (cold), what has not started is cancelled.
+// Off by default since the engine's stall-time guess (step.mm, STBL_MAC_SPEC): with it, D = 3 was slower on 7 of 7
+// samples (256 tokens, 90 GiB, 2026-12-19: e.g. c-hashtable 22.8 -> 23.7, bfcl-multiple_0 18.4 -> 19.6, chat 20.8 ->
+// 21.5 tok/s with D = 1): its guesses from a stale input are mostly wrong and their reads take SSD bandwidth.
 int lookahead(const Store *x);
 int ahead_top(const Store *x);                          // guesses per position for d >= 2 (STBL_MAC_AHEAD_TOP, default 3)
 id<MTLBuffer> ahead_guess(Store *x, int group, int d);  // d in 2 .. lookahead(x): int32 [1 + kMaxGuess], like Route::guess

@@ -145,7 +145,7 @@ Store* open(Ctx* c, st::Model* k, const ModelCfg& cfg, int64_t cache_bytes, std:
   x->leases.resize(x->groups);
   {
     const char* la = getenv("STBL_MAC_LOOKAHEAD");
-    x->depth = std::max(1, std::min(8, la && *la ? atoi(la) : 3));
+    x->depth = std::max(1, std::min(8, la && *la ? atoi(la) : 1));  // 1: no guesses beyond il + 1 (see experts.h)
     const char* at = getenv("STBL_MAC_AHEAD_TOP");
     x->ahead_top = std::max(1, std::min(16, at && *at ? atoi(at) : 3));
     x->ahead.resize(x->groups);
