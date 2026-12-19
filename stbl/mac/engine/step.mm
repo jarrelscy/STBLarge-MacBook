@@ -62,6 +62,13 @@ struct Forward {
         block::attn_out(md.block, k, il, a, n);
         block::router(md.block, k, il, a, n, r);
         if (m->guess_top > 0 && il + 1 < layers) block::guess(md.block, k, il + 1, a, n, r, m->guess_top);
+        // experts' lookahead (docs/mac/experts.md): layers il + 2 .. il + D guessed from this layer's FFN input, so their
+        // reads start D layers before their routers (resolve(il) issues them).
+        for (int d = 2, D = experts::lookahead(md.experts); d <= D && il + d < layers; d++) {
+            Route ra = r;
+            ra.guess = experts::ahead_guess(md.experts, il, d);
+            if (ra.guess) block::guess(md.block, k, il + d, a, n, ra, experts::ahead_top(md.experts));
+        }
         experts::lookup(md.experts, k, n, r);
         ev::signal(k, m->ev, R(il));
         signaled = il;

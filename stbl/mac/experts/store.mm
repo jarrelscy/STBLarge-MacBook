@@ -63,6 +63,10 @@ struct Store {
   id<MTLComputePipelineState> lookup = nil;
   std::vector<Lease> leases;  // per group
   int64_t position = 0;       // the eviction count's clock: positions served by the main model's first layer
+  int depth = 1, ahead_top = 3;
+  std::vector<std::vector<id<MTLBuffer>>> ahead;  // [group][d], d >= 2
+  FILE* route_log = nullptr;  // STBL_MAC_ROUTE_LOG=path: every resolve's route (sim.h, load_route_log)
+  int64_t forwards = 0;
   int topk(int group) const { return group < cfg.layers ? cfg.topk : cfg.ds_topk; }
   int n_experts(int group) const { return group < cfg.layers ? cfg.experts : cfg.ds_experts; }
 };
@@ -139,10 +143,30 @@ Store* open(Ctx* c, st::Model* k, const ModelCfg& cfg, int64_t cache_bytes, std:
     return nullptr;
   }
   x->leases.resize(x->groups);
+  {
+    const char* la = getenv("STBL_MAC_LOOKAHEAD");
+    x->depth = std::max(1, std::min(8, la && *la ? atoi(la) : 3));
+    const char* at = getenv("STBL_MAC_AHEAD_TOP");
+    x->ahead_top = std::max(1, std::min(16, at && *at ? atoi(at) : 3));
+    x->ahead.resize(x->groups);
+    for (int g = 0; g < cfg.layers; ++g)
+      for (int d = 0; d <= x->depth; ++d) {
+        id<MTLBuffer> b = d >= 2 ? ctx_alloc(c, 4 * (1 + kMaxGuess), "experts ahead guess") : nil;
+        if (b) buf_as<int32_t>(b)[0] = 0;
+        x->ahead[g].push_back(b);
+      }
+  }
+  if (const char* rl = getenv("STBL_MAC_ROUTE_LOG"); rl && *rl) {
+    x->route_log = fopen(rl, "w");
+    if (x->route_log) fprintf(x->route_log, "routelog 1 %d %d %d %d\n", cfg.layers, cfg.experts, cfg.topk, x->groups);
+  }
   return x.release();
 }
 
-void close(Store* x) { delete x; }
+void close(Store* x) {
+  if (x && x->route_log) fclose(x->route_log);
+  delete x;
+}
 int slots(const Store* x) { return (int)x->cache->config().slots; }
 int free_slots(const Store* x) { return x->cache->free_slots(); }
 size_t expert_bytes(const Store*, int) { return kSlotBytes; }
@@ -171,6 +195,13 @@ int resolve(Store* x, int n, const Route& r) {
   if (g == 0) {
     x->position += n;
     x->cache->begin_step(x->position);
+    ++x->forwards;
+  }
+  if (x->route_log) {  // "<forward> <group> <n> <ids, n x topk>"; hits as the GPU saw them follow after '|'
+    fprintf(x->route_log, "%lld %d %d", (long long)x->forwards, g, n);
+    for (int j = 0; j < n; ++j)
+      for (int k = 0; k < tk; ++k) fprintf(x->route_log, " %d", ids[j * kMaxTopk + k]);
+    fputc('\n', x->route_log);
   }
   Lease& l = x->leases[g];
   if (l.valid()) x->cache->release(l);  // a group served twice without release: the earlier pins go
@@ -191,6 +222,13 @@ int resolve(Store* x, int n, const Route& r) {
   int next = g + 1;
   bool same_family = (g < x->cfg.layers) == (next < x->cfg.layers) && next < x->groups;
   if (ng > 0 && same_family) x->cache->prefetch(next, guess + 1, ng);
+  // Deeper guesses (lookahead): layers g + 2 .. g + depth, from the same input.
+  if (g < x->cfg.layers)
+    for (int d = 2; d <= x->depth && g + d < x->cfg.layers; ++d) {
+      const int32_t* a = buf_as<int32_t>(x->ahead[g][d]);
+      int na = std::min<int>(a[0], kMaxGuess);
+      if (na > 0) x->cache->prefetch(g + d, a + 1, na);
+    }
   return pending;
 }
 
@@ -228,6 +266,13 @@ void prefetch_stats(const Store* x, uint64_t out[4]) {
   out[1] = s.guess_hits;
   out[2] = s.guess_late;
   out[3] = s.guess_demoted + s.guess_abandoned + s.guess_cancelled;
+}
+
+int lookahead(const Store* x) { return x->depth; }
+int ahead_top(const Store* x) { return x->ahead_top; }
+id<MTLBuffer> ahead_guess(Store* x, int group, int d) {
+  if (group < 0 || group >= (int)x->ahead.size() || d < 2 || d >= (int)x->ahead[group].size()) return nil;
+  return x->ahead[group][d];
 }
 
 const std::string& source(const Store* x) { return x->source; }

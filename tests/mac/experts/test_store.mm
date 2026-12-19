@@ -118,6 +118,16 @@ int main() {
     CHECK(ok == 12);
     release(x, 3);
 
+    // Lookahead (default depth 3): the guesses for layers 5 and 6 written into ahead_guess(3, 2) and (3, 3) are read when
+    // layer 3 resolves (checked below, after the guesses have landed).
+    CHECK(lookahead(x) == 3 && ahead_guess(x, 3, 2) && ahead_guess(x, 3, 3) && !ahead_guess(x, 3, 4) && !ahead_guess(x, 3, 1));
+    {
+      int32_t* a2 = buf_as<int32_t>(ahead_guess(x, 3, 2));
+      int32_t* a3 = buf_as<int32_t>(ahead_guess(x, 3, 3));
+      a2[0] = 2, a2[1] = 250, a2[2] = 251;  // layer 5
+      a3[0] = 1, a3[1] = 252;               // layer 6
+    }
+
     // The same route again: all hits on the GPU, same slots, nothing to wait for.
     std::vector<int32_t> before(sl, sl + 2 * kMaxTopk);
     gpu_lookup(c, x, 2, r3);
@@ -125,6 +135,25 @@ int main() {
     for (int j = 0; j < 2; ++j)
       for (int k = 0; k < 6; ++k) CHECK(hit[j * kMaxTopk + k] == 1 && sl[j * kMaxTopk + k] == before[j * kMaxTopk + k]);
     CHECK(resolve(x, 2, r3) == 0);
+
+    // The lookahead's guesses for layers 5 and 6 landed.
+    for (int i = 0; i < 400; ++i) {
+      Route r56 = make_route(c, 5);
+      set_ids(r56, {{250, 251, 0, 0, 0, 0}});
+      gpu_lookup(c, x, 1, r56);
+      if (buf_as<int32_t>(r56.hit)[0] && buf_as<int32_t>(r56.hit)[1]) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    {
+      Route r5 = make_route(c, 5), r6 = make_route(c, 6);
+      set_ids(r5, {{250, 251, 0, 0, 0, 0}});
+      set_ids(r6, {{252, 0, 0, 0, 0, 0}});
+      gpu_lookup(c, x, 1, r5);
+      gpu_lookup(c, x, 1, r6);
+      CHECK(buf_as<int32_t>(r5.hit)[0] == 1 && buf_as<int32_t>(r5.hit)[1] == 1 && buf_as<int32_t>(r6.hit)[0] == 1);
+      buf_as<int32_t>(ahead_guess(x, 3, 2))[0] = 0;
+      buf_as<int32_t>(ahead_guess(x, 3, 3))[0] = 0;
+    }
 
     // The guesses for layer 4 land; layer 4 routing to 10 and 11 hits on the GPU.
     for (int i = 0; i < 400; ++i) {
@@ -139,7 +168,7 @@ int main() {
     for (int k = 0; k < 6; ++k) CHECK(slot_matches(m, x, buf_as<int32_t>(r4.slot)[k], 4, (int[]){10, 11, 12, 1, 2, 3}[k], 40));
     uint64_t pf[4];
     prefetch_stats(x, pf);
-    CHECK(pf[0] == 3 && pf[1] == 3);
+    CHECK(pf[0] == 6 && pf[1] == 3);  // 3 for layer 4 (all routed and landed) + 3 lookahead guesses for layers 5, 6
     release(x, 3);
 
     // Fill the cache past its size with other layers while layer 4 stays pinned: its slots keep their experts.
