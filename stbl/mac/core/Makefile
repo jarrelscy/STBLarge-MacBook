@@ -14,7 +14,7 @@ STBL_MODEL_DIR ?= $(HOME)/models/DeepSeek-V4.1-Flash-1214
 
 LIB := $(BUILD)/libstblmaccore.a
 OBJS := $(BUILD)/mac_ctx.o $(BUILD)/safetensors.o
-TEST_BINS := $(BUILD)/test_formats $(BUILD)/test_ctx $(BUILD)/test_safetensors
+TEST_BINS := $(BUILD)/test_formats $(BUILD)/test_ctx $(BUILD)/test_safetensors $(BUILD)/test_real
 
 all: $(LIB) $(BUILD)/inspect $(TEST_BINS)
 
@@ -34,6 +34,8 @@ $(BUILD)/test_formats: $(TESTS)/test_formats.mm $(CORE)/formats.metal.h $(LIB)
 	$(CXX) $(OBJCFLAGS) $< $(LIB) $(LDLIBS) -o $@
 $(BUILD)/test_ctx: $(TESTS)/test_ctx.mm $(LIB)
 	$(CXX) $(OBJCFLAGS) $< $(LIB) $(LDLIBS) -o $@
+$(BUILD)/test_real: $(TESTS)/test_real.mm $(LIB)
+	$(CXX) $(OBJCFLAGS) $< $(LIB) $(LDLIBS) -o $@
 $(BUILD)/test_safetensors: $(TESTS)/test_safetensors.cpp $(LIB)
 	$(CXX) $(CXXFLAGS) $< $(LIB) -o $@
 
@@ -41,6 +43,7 @@ test: all
 	$(BUILD)/test_formats
 	$(BUILD)/test_ctx
 	STBL_MODEL_DIR=$(STBL_MODEL_DIR) $(BUILD)/test_safetensors
+	STBL_MODEL_DIR=$(STBL_MODEL_DIR) $(BUILD)/test_real
 
 inspect-model: $(BUILD)/inspect
 	$(BUILD)/inspect $(STBL_MODEL_DIR)

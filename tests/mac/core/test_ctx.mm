@@ -28,8 +28,11 @@ static int fails = 0;
 static void write(const std::string &p, const std::string &s) { std::ofstream(p) << s; }
 
 int main() {
-    char tmpl[] = "/tmp/stbl_mac_core_XXXXXX";
-    const std::string dir = mkdtemp(tmpl);
+    const char *td = getenv("TMPDIR");
+    std::string tmpl = std::string(td && td[0] ? td : "/tmp") + "/stbl_mac_core_XXXXXX";
+    std::vector<char> tb(tmpl.begin(), tmpl.end());
+    tb.push_back(0);
+    const std::string dir = mkdtemp(tb.data());
     mkdir((dir + "/inc").c_str(), 0755);
     write(dir + "/inc/twice.h", "#pragma once\n#include \"leaf.h\"\ninline float twice(float x) { return LEAF_K * x; }\n");
     write(dir + "/inc/leaf.h", "#pragma once\n#define LEAF_K 2.0f\n");
@@ -160,5 +163,6 @@ int main() {
            [[c.dev name] UTF8String], med(empty_wall), med(d100_gpu), med(d100_wall), med(bw));
     printf("ctx: %s\n", fails ? "FAIL" : "ok");
     free(host);
+    system(("rm -rf '" + dir + "'").c_str());
     return fails ? 1 : 0;
 }
