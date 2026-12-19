@@ -287,6 +287,8 @@ int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits) {
                 std::string e;
                 r = prefill::run(md.prefill, m->pos, tokens, n, logits, e);
                 if (r < 0) throw std::runtime_error(e);
+                m->batch_pos0 = m->pos;  // the prompt's positions are in the caches (prefill.h)
+                m->pos += n;
                 return;
             }
             // forwards of 8 positions; the last one's logits (stbl.h: bit for bit as stbl_step_n in chunks of 8)

@@ -249,7 +249,7 @@ kernel void pf_swiglu_quant(device const bfloat *gu [[buffer(0)]], device const 
     const float L = as_type<float>(p.w);
     float gv = gu[(size_t)q * 2 * I + c], uv = gu[(size_t)q * 2 * I + I + c];
     if (L > 0) uv = clamp(uv, -L, L), gv = min(gv, L);
-    const float v = bf16r(gv / (1.f + exp(-gv)) * uv * wt[q]);
+    const float v = bf16r(gv / (1.f + precise::exp(-gv)) * uv * wt[q]);
     if (p.z) midf[i] = v;
     const float amax = max(simd_max(fabs(v)), 1e-4f);
     const float s = pow2_ceil(amax * (1.0f / 448.0f));
@@ -275,4 +275,43 @@ kernel void pf_moe_sum(device const bfloat *eo [[buffer(0)]], device const float
     float v = 0.f;
     for (uint r = 0; r < p.y; r++) v += float(eo[((size_t)j * p.y + r) * p.z + d]);
     out[i] = bf16r(v + shared[i]);
+}
+
+// ---- the layer-wise pass's glue (prefill.mm) ----------------------------------------------------------------------
+
+// The shared expert's SwiGLU + act_quant on FP32 gate / up rows (gu [Q][ld]: gate at column c, up at I + c), weight 1:
+// midq[q][c] = act_quant(bf16(silu(min(g, L)) * clamp(u, -L, L))) as BF16.
+kernel void pf_swiglu_quant_f32(device const float *gu [[buffer(0)]], device bfloat *midq [[buffer(1)]],
+                                constant uint4 &p [[buffer(2)]],  // Q, I, ld, limit bits
+                                uint i [[thread_position_in_grid]]) {
+    const uint I = p.y, q = i / I, c = i % I;
+    if (q >= p.x) return;
+    const float L = as_type<float>(p.w);
+    float gv = gu[(size_t)q * p.z + c], uv = gu[(size_t)q * p.z + I + c];
+    if (L > 0) uv = clamp(uv, -L, L), gv = min(gv, L);
+    const float v = bf16r(gv / (1.f + precise::exp(-gv)) * uv);
+    const float amax = max(simd_max(fabs(v)), 1e-4f);
+    const float s = pow2_ceil(amax * (1.0f / 448.0f));
+    midq[i] = bfloat(bf16r(e4m3_round(clamp(v / s, -448.f, 448.f)) * s));
+}
+
+kernel void pf_f32_to_bf16(device const float *x [[buffer(0)]], device bfloat *y [[buffer(1)]], constant uint &n [[buffer(2)]],
+                           uint i [[thread_position_in_grid]]) {
+    if (i < n) y[i] = bfloat(x[i]);  // exact for the BF16 / FP8 values it is used on
+}
+kernel void pf_bf16_to_f32(device const bfloat *x [[buffer(0)]], device float *y [[buffer(1)]], constant uint &n [[buffer(2)]],
+                           uint i [[thread_position_in_grid]]) {
+    if (i < n) y[i] = float(x[i]);
+}
+kernel void pf_copy_u32(device const uint *x [[buffer(0)]], device uint *y [[buffer(1)]], constant uint &n [[buffer(2)]],
+                        uint i [[thread_position_in_grid]]) {
+    if (i < n) y[i] = x[i];
+}
+// The embedding rows (BF16 [n][dim]) into every one of the hc copies of the streams h [n][hc][dim] (blk_embed's values).
+kernel void pf_embed_rows(device const bfloat *e [[buffer(0)]], device float *h [[buffer(1)]], constant uint3 &p [[buffer(2)]],  // n, hc, dim
+                          uint i [[thread_position_in_grid]]) {
+    const uint dim = p.z, hc = p.y;
+    if (i >= p.x * hc * dim) return;
+    const uint j = i / (hc * dim), d = i % dim;
+    h[i] = float(e[(size_t)j * dim + d]);
 }

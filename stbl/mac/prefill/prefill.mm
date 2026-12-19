@@ -1,37 +1,544 @@
-// The engine's entry points of the prompt path (prefill.h). The layer-wise pass (docs/mac/prefill.md, "Orchestration of
-// a chunk") needs the multi-row entry points of attn, block, engram and experts listed under "Requests to other modules";
-// until they exist, open() declines and the engine feeds prompts as forwards of 8 (the same results, slower).
-// STBL_MAC_PREFILL=1 makes open() fail with the reason instead of declining, so that a run that wants the pass sees why.
+// The layer-wise prefill (prefill.h; docs/mac/prefill.md "The pass"). A prompt of n positions runs layer by layer in
+// passes of at most P positions (STBL_MAC_PREFILL_PASS, default 4096): every layer's dense part for all the pass's
+// positions, then its routed experts grouped by expert, each expert read from the SSD at most once per pass and computed
+// for all the positions that route to it. Each position gets what the forwards of 8 give it, up to the order of FP32
+// additions inside matrix products (docs/mac/prefill.md "Arithmetic"):
+//
+//   per layer il:
+//     A (one command buffer): [Engram il] for 16-row chunks in position order: mHC front (attn half) -> attention
+//       (attn_encode: its caches written for those positions) ; then for 16-row chunks: hc_post, mHC front (ffn half),
+//       router ; the shared expert over the whole pass (pf_gemm). Committed and waited for: the host needs the routes.
+//     host: the routes grouped by expert; the store pins every expert of the layer (hits) and reads the misses;
+//       waits for the reads.
+//     B (one command buffer): the experts in batches (gather, gate/up, SwiGLU + quant, down to BF16 rows per (position,
+//       rank)); the MoE sum + hc_post per 16 rows (block's kernel, ascending expert id as block::combine). Committed; the
+//       next layer's A follows on the same queue.
+//   after the last layer: hc_pre + norm of the last position and block::head -> logits, greedy token.
+//
+// The attention runs attn_encode 16 rows at a time (its caches, picks and window ring are written as a verify of those
+// rows would). Layers that read the last index source's picks get them per position from this pass's copy (the module
+// keeps only the last call's 16 rows). The candidate-block mask of layers 24 .. 36 is the module's last call's: correct
+// while every block is kept, i.e. for positions < cand_blocks * cand_block (16,384); run() refuses longer prompts
+// (min_tokens / docs/mac/prefill.md "Not done").
 #include "prefill.h"
 
-#include <cstdlib>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <stdexcept>
+
+#include "attn/attn.h"
+#include "attn/attn_core.h"
+#include "block/block.h"
+#include "block/kernels.h"
+#include "dspark/dspark.h"
+#include "engram/engram.h"
+#include "experts/experts.h"
+#include "experts/layout.h"
 #include "pf_kernels.h"
 
 namespace stbl::mac::prefill {
 
-struct Prefill {
-    PfCtx k;   // the kernels, on core's device and queue
-    int ctx = 0;
+namespace {
+
+using clk = std::chrono::steady_clock;
+double since(clk::time_point t) { return std::chrono::duration<double>(clk::now() - t).count(); }
+
+long env_long(const char *k, long d) {
+    const char *v = getenv(k);
+    return v && *v ? atol(v) : d;
+}
+
+constexpr int kRows = 16;  // rows of one attn_encode / blk_* call
+
+// A tensor mapped read-only from its shard (no copy: the page cache holds it), wrapped as a Metal buffer.
+struct Mapped {
+    void *base = nullptr;
+    size_t len = 0;
+    id<MTLBuffer> buf = nil;
+    size_t off = 0;  // the tensor's first byte in buf
 };
+
+struct LayerW {
+    // block's small weights, copied (16-byte aligned for blk_*)
+    id<MTLBuffer> afn, asc, abase, ffn, fsc, fbase, anorm, fnorm, gate, bias;
+    // the shared expert, mapped (FP8 codes and scales; pf_gemm takes 8-byte aligned weights)
+    PfBuf w1, s1, w3, s3, w2, s2;
+};
+
+struct Pass;  // one run's buffers
+
+}  // namespace
+
+struct Prefill {
+    Modules md;
+    ModelCfg cfg;
+    Ctx *c = nullptr;
+    PfCtx k;
+    BlkKernels *bk = nullptr;
+    std::vector<LayerW> L;
+    std::vector<Mapped> maps;
+    id<MTLBuffer> onorm = nil;
+    // Engram (layers 1, 14): its weights' qk (the module's), wkv mapped, and its layout
+    std::vector<int> eng_layer;  // model layer -> Engram layer index (-1)
+    std::vector<id<MTLBuffer>> eng_qk;
+    std::vector<PfBuf> eng_wkv, eng_wkv_s;
+    int ctx = 0, pass_max = 4096, min_tokens = 64, rows_cap = 16384;
+    bool rank_sum = false, verbose = false;
+    // the store's protocol on synthetic routes (rows of distinct experts)
+    Route rr;
+    // timing of the last run (seconds)
+    double t_a = 0, t_read = 0, t_b = 0, t_total = 0;
+    ~Prefill() {
+        for (Mapped &m : maps) {
+            m.buf = nil;
+            if (m.base) munmap(m.base, m.len);
+        }
+        if (bk) blk_destroy(bk);
+    }
+};
+
+namespace {
+
+id<MTLBuffer> read_copy(Prefill *p, const std::string &name) {
+    const st::Tensor &t = p->md.ckpt->need(name);
+    id<MTLBuffer> b = ctx_alloc(p->c, t.nbytes, name.c_str());
+    std::string e;
+    if (!p->md.ckpt->read(t, buf_ptr(b), 0, t.nbytes, &e)) throw std::runtime_error("prefill: " + name + ": " + e);
+    return b;
+}
+
+PfBuf map_tensor(Prefill *p, const std::string &name) {
+    const st::Tensor &t = p->md.ckpt->need(name);
+    const size_t pg = page_size(), a0 = t.offset / pg * pg, a1 = (t.offset + t.nbytes + pg - 1) / pg * pg;
+    Mapped m;
+    m.len = a1 - a0;
+    m.base = mmap(nullptr, m.len, PROT_READ, MAP_SHARED, p->md.ckpt->fd(t.shard), (off_t)a0);
+    if (m.base == MAP_FAILED) throw std::runtime_error("prefill: mmap " + name);
+    m.buf = ctx_wrap(p->c, m.base, m.len, name.c_str());
+    if (!m.buf) {
+        munmap(m.base, m.len);
+        throw std::runtime_error("prefill: wrapping " + name + " as a Metal buffer failed");
+    }
+    m.off = t.offset - a0;
+    p->maps.push_back(m);
+    return PfBuf{m.buf, m.off};
+}
+
+BlkBuf BB(id<MTLBuffer> b, size_t off = 0) { return BlkBuf{b, off}; }
+PfBuf PB(id<MTLBuffer> b, size_t off = 0) { return PfBuf{b, off}; }
+
+void copy_u32(Prefill *p, id<MTLComputeCommandEncoder> e, id<MTLBuffer> src, size_t so, id<MTLBuffer> dst, size_t dof, uint32_t n) {
+    [e setComputePipelineState:pf_pipe(p->k, "pf_copy_u32")];
+    [e setBuffer:src offset:so atIndex:0];
+    [e setBuffer:dst offset:dof atIndex:1];
+    [e setBytes:&n length:4 atIndex:2];
+    [e dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+void convert(Prefill *p, id<MTLComputeCommandEncoder> e, const char *kname, id<MTLBuffer> src, size_t so, id<MTLBuffer> dst, size_t dof,
+             uint32_t n) {
+    [e setComputePipelineState:pf_pipe(p->k, kname)];
+    [e setBuffer:src offset:so atIndex:0];
+    [e setBuffer:dst offset:dof atIndex:1];
+    [e setBytes:&n length:4 atIndex:2];
+    [e dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+void barrier(id<MTLComputeCommandEncoder> e) { [e memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
+
+bool has(const std::vector<int> &v, int x) { return std::find(v.begin(), v.end(), x) != v.end(); }
+
+}  // namespace
 
 Prefill *open(const Modules &m, int ctx, std::string &err) {
     err.clear();
     const char *want = getenv("STBL_MAC_PREFILL");
-    if (!(want && want[0] == '1')) return nullptr;
-    err = "prefill: the layer-wise pass is not implemented yet (its kernels are; docs/mac/prefill.md)";
-    (void)m, (void)ctx;
-    return nullptr;
+    if (want && want[0] == '0') return nullptr;  // forwards of 8
+    if (!m.ctx || !m.ckpt || !m.cfg || !m.block || !m.attn || !m.experts || !m.acts) return nullptr;
+    auto p = std::make_unique<Prefill>();
+    try {
+        p->md = m;
+        p->cfg = *m.cfg;
+        p->c = m.ctx;
+        p->ctx = ctx;
+        p->pass_max = (int)std::max(16L, env_long("STBL_MAC_PREFILL_PASS", 4096)) / kRows * kRows;
+        p->min_tokens = (int)std::max(1L, env_long("STBL_MAC_PREFILL_MIN", 64));
+        p->rows_cap = (int)std::max(1024L, env_long("STBL_MAC_PREFILL_ROWS", 16384));
+        p->verbose = env_long("STBL_MAC_PREFILL_VERBOSE", 0) != 0;
+        const char *sm = getenv("STBL_MAC_MOE_SUM");
+        p->rank_sum = sm && !strcmp(sm, "rank");
+        const ModelCfg &c = p->cfg;
+        if (c.dim != 5120 || c.inter != 2304 || c.topk > kMaxTopk || c.hc != 4) {
+            err = "prefill: the pass is written for DeepSeek-V4.1-Flash's shapes";
+            return nullptr;
+        }
+        if (!pf_ctx_init_with(p->k, m.ctx->dev, m.ctx->queue, &err)) return nullptr;
+        BlkCfg bc;
+        bc.dim = c.dim, bc.hc = c.hc, bc.sinkhorn_iters = c.sinkhorn, bc.norm_eps = c.eps, bc.hc_eps = c.hc_eps;
+        bc.experts = c.experts, bc.topk = c.topk, bc.route_scale = c.route_scale, bc.inter = c.inter, bc.swiglu_limit = c.swiglu_limit;
+        bc.vocab = c.vocab;
+        char eb[512] = {0};
+        if (!(p->bk = blk_create(m.ctx->dev, bc, eb, sizeof eb))) {
+            err = std::string("prefill: block kernels: ") + eb;
+            return nullptr;
+        }
+        p->L.resize(c.layers);
+        for (int il = 0; il < c.layers; il++) {
+            LayerW &l = p->L[il];
+            const std::string b = "layers." + std::to_string(il) + ".";
+            l.afn = read_copy(p.get(), b + "hc_attn_fn"), l.asc = read_copy(p.get(), b + "hc_attn_scale"), l.abase = read_copy(p.get(), b + "hc_attn_base");
+            l.ffn = read_copy(p.get(), b + "hc_ffn_fn"), l.fsc = read_copy(p.get(), b + "hc_ffn_scale"), l.fbase = read_copy(p.get(), b + "hc_ffn_base");
+            l.anorm = read_copy(p.get(), b + "attn_norm.weight"), l.fnorm = read_copy(p.get(), b + "ffn_norm.weight");
+            l.gate = read_copy(p.get(), b + "ffn.gate.weight"), l.bias = read_copy(p.get(), b + "ffn.gate.bias");
+            l.w1 = map_tensor(p.get(), b + "ffn.shared_experts.w1.weight"), l.s1 = map_tensor(p.get(), b + "ffn.shared_experts.w1.scale");
+            l.w3 = map_tensor(p.get(), b + "ffn.shared_experts.w3.weight"), l.s3 = map_tensor(p.get(), b + "ffn.shared_experts.w3.scale");
+            l.w2 = map_tensor(p.get(), b + "ffn.shared_experts.w2.weight"), l.s2 = map_tensor(p.get(), b + "ffn.shared_experts.w2.scale");
+        }
+        p->onorm = read_copy(p.get(), "norm.weight");
+        p->eng_layer.assign(c.layers, -1);
+        if (m.engram) {
+            for (size_t li = 0; li < c.engram_layers.size(); li++) {
+                const int id = c.engram_layers[li];
+                if (id < 0 || id >= c.layers) continue;
+                p->eng_layer[id] = (int)li;
+                engram::LayerWeights w = engram::load_layer_weights(m.ctx, *m.ckpt, id);  // its qk; wkv mapped below
+                p->eng_qk.push_back(w.qk);
+                const std::string b = "layers." + std::to_string(id) + ".engram.";
+                p->eng_wkv.push_back(map_tensor(p.get(), b + "wkv.weight"));
+                p->eng_wkv_s.push_back(map_tensor(p.get(), b + "wkv.scale"));
+            }
+        }
+        // the synthetic route the store resolves: rows of up to topk distinct experts
+        const int rows = (c.experts + c.topk - 1) / c.topk + 1;
+        p->rr.ids = ctx_alloc(m.ctx, (size_t)rows * kMaxTopk * 4), p->rr.w = ctx_alloc(m.ctx, (size_t)rows * kMaxTopk * 4);
+        p->rr.hit = ctx_alloc(m.ctx, (size_t)rows * kMaxTopk * 4), p->rr.slot = ctx_alloc(m.ctx, (size_t)rows * kMaxTopk * 4);
+        p->rr.miss = ctx_alloc(m.ctx, (size_t)(1 + rows * kMaxTopk) * 4), p->rr.guess = ctx_alloc(m.ctx, (size_t)(1 + kMaxGuess) * 4);
+        buf_as<int>(p->rr.guess)[0] = 0;
+    } catch (const std::exception &e) {
+        err = e.what();
+        return nullptr;
+    }
+    return p.release();
 }
 
 void close(Prefill *p) { delete p; }
 
-int min_tokens(const Prefill *p) { return p ? 64 : 0x7fffffff; }
+int min_tokens(const Prefill *p) { return p ? p->min_tokens : 0x7fffffff; }
+
+namespace {
+
+// One pass's buffers: positions pos0 .. pos0 + P - 1 of the run.
+struct Bufs {
+    int P = 0;
+    id<MTLBuffer> H, RES, XN, XQ, XQB, SUB, SHARED, GU, MIDQ, EO, RT, IDS, W, PRE, APRE, APOST, ACOMB, FPOST, FCOMB, PICKS, front_scr,
+        scores, dead, ekv, ex, exb;
+    // experts' batch scratch
+    int qcap = 0;
+    id<MTLBuffer> xg, gu, midq, q0, cnt, off, yi, wt, items;
+};
+
+Bufs make_bufs(Prefill *p, int P, int qcap, bool engram) {
+    const ModelCfg &c = p->cfg;
+    Ctx *x = p->c;
+    const size_t D = c.dim, H = (size_t)c.hc * D, I = c.inter, K = c.topk;
+    Bufs b;
+    b.P = P;
+    auto A = [&](size_t bytes) { return ctx_alloc(x, std::max<size_t>(bytes, 16)); };
+    b.H = A(P * H * 4), b.RES = A(P * H * 4), b.XN = A(P * D * 4), b.XQ = A(P * D * 4), b.XQB = A(P * D * 2), b.SUB = A(P * D * 4);
+    b.SHARED = A(P * D * 4), b.GU = A(P * 2 * I * 4), b.MIDQ = A((P + 256) * I * 2), b.EO = A(P * K * D * 2), b.RT = A(kRows * K * D * 4);
+    b.IDS = A(P * K * 4), b.W = A(P * K * 4);
+    b.PRE = A(P * c.hc * 4), b.APRE = A(P * c.hc * 4), b.APOST = A(P * c.hc * 4), b.ACOMB = A(P * c.hc * c.hc * 4);
+    b.FPOST = A(P * c.hc * 4), b.FCOMB = A(P * c.hc * c.hc * 4);
+    b.PICKS = A((size_t)P * c.index_topk * 4);
+    b.front_scr = A(blk_hc_front_scratch_bytes(p->bk, kRows));
+    b.scores = A((size_t)kRows * c.experts * 4);
+    b.qcap = qcap;
+    b.xg = A(((size_t)qcap + 256) * D * 2), b.gu = A((size_t)qcap * 2 * I * 2), b.midq = A(((size_t)qcap + 256) * I * 2);
+    b.q0 = A(c.experts * 4), b.cnt = A(c.experts * 4), b.off = A(c.experts * 8), b.yi = A((size_t)qcap * 4), b.wt = A((size_t)qcap * 4);
+    b.items = A((size_t)(qcap / 32 + 2 * c.experts + 8) * 8);
+    if (engram) {
+        b.dead = A(P);  // zero: no image positions
+        const int EC = std::min(P, 512);
+        b.ex = A((size_t)EC * 24 * 256 * 4), b.exb = A((size_t)EC * 24 * 256 * 2), b.ekv = A((size_t)EC * (c.hc + 1) * D * 4);
+    }
+    return b;
+}
+
+}  // namespace
 
 int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::string &err) {
-    (void)p, (void)pos0, (void)tokens, (void)n, (void)logits;
-    err = "prefill: the layer-wise pass is not implemented yet";
-    return -1;
+    const auto t_run = clk::now();
+    try {
+        const ModelCfg &c = p->cfg;
+        Modules &md = p->md;
+        Ctx *cx = p->c;
+        const AttnConfig &ac = attn_config(attn::core(md.attn));
+        AttnModule *am = attn::core(md.attn);
+        const int cand_lim = ac.cand_layer >= 0 ? ac.cand_blocks * ac.cand_block : 1 << 30;
+        if (pos0 + n > cand_lim)
+            throw std::runtime_error("prefill: positions past " + std::to_string(cand_lim) +
+                                     " need the candidate-block mask per position (not done; docs/mac/prefill.md)");
+        if (pos0 + n > p->ctx) throw std::runtime_error("prefill: context full");
+        const size_t D = c.dim, HS = (size_t)c.hc * D, I = c.inter;
+        const int K = c.topk, E = c.experts;
+        const PfSlotLayout lay{{experts::SlotOffsets::w1, experts::SlotOffsets::s1, experts::SlotOffsets::w3, experts::SlotOffsets::s3,
+                                experts::SlotOffsets::w2, experts::SlotOffsets::s2},
+                               experts::kSlotBytes};
+        p->t_a = p->t_read = p->t_b = 0;
+        // Engram: a reader of our own for the whole run (its history the engine's up to pos0), every row read now
+        std::unique_ptr<engram::RowReader> er;
+        engram::Runner *eng = md.engram ? engram::runner(md.engram) : nullptr;
+        id<MTLBuffer> estage = nil;
+        const int EC = 512;  // positions per Engram slot
+        std::vector<int> eslot;
+        if (eng) {
+            const engram::Layout &EL = eng->reader().layout();
+            engram::IoOptions io;
+            io.max_pos = EC, io.slots = (n + EC - 1) / EC;
+            io.threads = (int)env_long("STBL_ENGRAM_THREADS", 64);
+            std::vector<engram::TableSrc> T;
+            for (int id : EL.layer_ids) T.push_back(engram::find_table(*md.ckpt, id));
+            estage = ctx_alloc(cx, engram::RowReader::stage_bytes(EL, io));
+            er = std::make_unique<engram::RowReader>(EL, T, io, (uint8_t *)buf_ptr(estage));
+            std::vector<int64_t> hist = eng->reader().history();
+            if ((int)hist.size() < pos0) throw std::runtime_error("prefill: Engram history shorter than the position");
+            hist.resize(pos0);
+            er->set_history(hist);
+            for (int j = 0; j < n; j += EC) eslot.push_back(er->prepare(tokens + j, pos0 + j, std::min(EC, n - j)));
+        }
+        Bufs b;
+        const int Pmax = std::min(p->pass_max, ((n + kRows - 1) / kRows) * kRows);
+        b = make_bufs(p, Pmax, std::min(p->rows_cap, Pmax * K), eng != nullptr);
+        const st::Tensor &emb = md.ckpt->need("embed.weight");
+        id<MTLBuffer> erow = ctx_alloc(cx, (size_t)Pmax * D * 2);
+        int greedy = -1;
+        for (int q0p = 0; q0p < n; q0p += Pmax) {  // passes
+            const int P = std::min(Pmax, n - q0p), ppos = pos0 + q0p;
+            // embedding rows (host reads), then every hc copy; pre_mix one-hot
+            for (int j = 0; j < P; j++) {
+                std::string e;
+                if (!md.ckpt->read(emb, (uint8_t *)buf_ptr(erow) + (size_t)j * D * 2, (uint64_t)tokens[q0p + j] * D * 2, D * 2, &e))
+                    throw std::runtime_error("prefill: embedding: " + e);
+            }
+            float *pm = buf_as<float>(b.PRE);
+            for (int j = 0; j < P; j++)
+                for (int h = 0; h < c.hc; h++) pm[j * c.hc + h] = h == 0 ? 1.f : 0.f;
+            {
+                Step s = step_begin(cx);
+                id<MTLComputeCommandEncoder> e = step_encoder(s);
+                [e setComputePipelineState:pf_pipe(p->k, "pf_embed_rows")];
+                [e setBuffer:erow offset:0 atIndex:0];
+                [e setBuffer:b.H offset:0 atIndex:1];
+                const uint32_t a3[4] = {(uint32_t)P, (uint32_t)c.hc, (uint32_t)D, 0};
+                [e setBytes:a3 length:16 atIndex:2];
+                [e dispatchThreads:MTLSizeMake((size_t)P * HS, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                step_commit(s);  // ordered before the layers' buffers on the one queue
+            }
+            for (int il = 0; il < c.layers; il++) {
+                const LayerW &l = p->L[il];
+                const int ratio = ac.ratio[il];
+                const bool idx_src = ratio && has(ac.index_source, il);
+                const auto ta = clk::now();
+                Step s = step_begin(cx);
+                id<MTLComputeCommandEncoder> e = step_encoder(s);
+                // Engram on the layer's input streams
+                if (eng && p->eng_layer[il] >= 0) {
+                    const int li = p->eng_layer[il];
+                    engram::Kernels &EK = eng->kernels();
+                    for (int j0 = 0; j0 < P; j0 += EC) {  // the pass's positions in the reader's slots of EC
+                        const int gj = q0p + j0, slot = eslot[gj / EC], jn = std::min(EC, P - j0);
+                        std::string we;
+                        if (!er->wait_for(slot, li, 60000000000ull, we)) throw std::runtime_error("prefill: Engram rows: " + we);
+                        const int js = gj % EC;
+                        const uint8_t *st0 = (const uint8_t *)buf_ptr(estage);
+                        for (int j = 0; j < jn; j++)
+                            EK.rows_quant(e, estage, (size_t)(er->staged(slot, li, js + j) - st0), b.ex, (size_t)j * 24 * 256 * 4, 24);
+                        barrier(e);
+                        convert(p, e, "pf_f32_to_bf16", b.ex, 0, b.exb, 0, (uint32_t)(jn * 24 * 256));
+                        barrier(e);
+                        PfGemm g;
+                        g.x = PB(b.exb), g.w = p->eng_wkv[li], g.scale = p->eng_wkv_s[li], g.y = PB(b.ekv);
+                        g.M = jn, g.N = (c.hc + 1) * (int)D, g.K = 24 * 256, g.round_out = true;
+                        pf_gemm(p->k, e, g);
+                        barrier(e);
+                        EK.gate(e, b.H, (size_t)j0 * HS * 4, b.ekv, 0, p->eng_qk[li], b.dead, 0, jn, c.eps);
+                        barrier(e);
+                    }
+                }
+                // dspark: the target layers' input streams of the run's last 128 positions
+                if (md.dspark && dspark::is_target(md.dspark, il)) {
+                    const int first = std::max(q0p, n - 128);
+                    if (first < q0p + P) dspark::capture_rows(md.dspark, s, il, b.H, (size_t)(first - q0p) * HS * 4, pos0 + first, q0p + P - first);
+                    e = step_encoder(s);
+                }
+                // attention half, 16 rows at a time in position order
+                for (int j0 = 0; j0 < P; j0 += kRows) {
+                    const int r = std::min(kRows, P - j0);
+                    blk_hc_front(p->bk, e, BB(b.H, (size_t)j0 * HS * 4), BB(b.PRE, (size_t)j0 * c.hc * 4), BB(l.afn), BB(l.asc), BB(l.abase),
+                                 BB(l.anorm), BB(b.APRE, (size_t)j0 * c.hc * 4), BB(b.APOST, (size_t)j0 * c.hc * 4),
+                                 BB(b.ACOMB, (size_t)j0 * c.hc * c.hc * 4), BB(b.XN, (size_t)j0 * D * 4), BlkBuf{}, BlkBuf{}, BB(b.front_scr), r);
+                    if (ratio && !idx_src)  // this layer reads the last index source's picks of these positions
+                        copy_u32(p, e, b.PICKS, (size_t)j0 * ac.index_topk * 4, attn_picks(am), 0, (uint32_t)(r * ac.index_topk));
+                    attn_encode(am, e, il, ppos + j0, r, b.XN, (size_t)j0 * D * 4, b.SUB, (size_t)j0 * D * 4);
+                    if (idx_src) copy_u32(p, e, attn_picks(am), 0, b.PICKS, (size_t)j0 * ac.index_topk * 4, (uint32_t)(r * ac.index_topk));
+                }
+                // FFN half's front and the router, 16 rows at a time
+                for (int j0 = 0; j0 < P; j0 += kRows) {
+                    const int r = std::min(kRows, P - j0);
+                    blk_hc_post(p->bk, e, BB(b.SUB, (size_t)j0 * D * 4), BB(b.H, (size_t)j0 * HS * 4), BB(b.APOST, (size_t)j0 * c.hc * 4),
+                                BB(b.ACOMB, (size_t)j0 * c.hc * c.hc * 4), BB(b.RES, (size_t)j0 * HS * 4), r);
+                    blk_hc_front(p->bk, e, BB(b.RES, (size_t)j0 * HS * 4), BB(b.APRE, (size_t)j0 * c.hc * 4), BB(l.ffn), BB(l.fsc), BB(l.fbase),
+                                 BB(l.fnorm), BB(b.PRE, (size_t)j0 * c.hc * 4), BB(b.FPOST, (size_t)j0 * c.hc * 4),
+                                 BB(b.FCOMB, (size_t)j0 * c.hc * c.hc * 4), BB(b.XN, (size_t)j0 * D * 4), BlkBuf{}, BB(b.XQ, (size_t)j0 * D * 4),
+                                 BB(b.front_scr), r);
+                    blk_router(p->bk, e, BB(b.XN, (size_t)j0 * D * 4), BB(l.gate), BB(l.bias), BB(b.scores), BB(b.IDS, (size_t)j0 * K * 4),
+                               BB(b.W, (size_t)j0 * K * 4), r, K);
+                }
+                // the shared expert over the pass
+                convert(p, e, "pf_f32_to_bf16", b.XQ, 0, b.XQB, 0, (uint32_t)((size_t)P * D));
+                barrier(e);
+                {
+                    PfGemm g;
+                    g.x = PB(b.XQB), g.M = P, g.K = (int)D, g.N = (int)I, g.ldy = 2 * (int)I, g.round_out = true;
+                    g.w = l.w1, g.scale = l.s1, g.y = PB(b.GU);
+                    pf_gemm(p->k, e, g);
+                    g.w = l.w3, g.scale = l.s3, g.y = PB(b.GU, I * 4);
+                    pf_gemm(p->k, e, g);
+                    barrier(e);
+                    [e setComputePipelineState:pf_pipe(p->k, "pf_swiglu_quant_f32")];
+                    [e setBuffer:b.GU offset:0 atIndex:0];
+                    [e setBuffer:b.MIDQ offset:0 atIndex:1];
+                    uint32_t lim;
+                    memcpy(&lim, &c.swiglu_limit, 4);
+                    const uint32_t sp[4] = {(uint32_t)P, (uint32_t)I, (uint32_t)(2 * I), lim};
+                    [e setBytes:sp length:16 atIndex:2];
+                    [e dispatchThreads:MTLSizeMake((size_t)P * I, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    barrier(e);
+                    PfGemm g2;
+                    g2.x = PB(b.MIDQ), g2.M = P, g2.K = (int)I, g2.N = (int)D, g2.round_out = true;
+                    g2.w = l.w2, g2.scale = l.s2, g2.y = PB(b.SHARED);
+                    pf_gemm(p->k, e, g2);
+                }
+                step_wait(s);
+                p->t_a += since(ta);
+                // the layer's experts: grouped, pinned / read once, computed in batches of rows
+                const auto tr = clk::now();
+                PfExpertBatch eb = pf_group_routes(buf_as<int>(b.IDS), buf_as<float>(b.W), P, K, E);
+                const int ne = (int)eb.expert.size();
+                std::vector<int> slot_of(E, -1);
+                // pin them in groups the cache can hold at once (normally all; a small cache: several rounds)
+                const int cap_e = std::max(K, std::min(ne, experts::slots(md.experts) - 16));
+                std::vector<id<MTLBuffer>> hold;  // the batches' small arrays, alive until their command buffer is done
+                auto encode_experts = [&](int e0, int e1, Step &sb) {  // entries e0 .. e1 - 1 of eb, slots known
+                    id<MTLComputeCommandEncoder> ee = step_encoder(sb);
+                    int a = e0;
+                    while (a < e1) {  // sub-batches of at most qcap pair rows
+                        int z = a, rows = 0;
+                        while (z < e1 && (z == a || rows + eb.cnt[z] <= b.qcap)) rows += eb.cnt[z], z++;
+                        if (rows > b.qcap) throw std::runtime_error("prefill: an expert has more pair rows than the scratch");
+                        const int qa = eb.q0[a], nb = z - a;
+                        std::vector<int> q0(nb), cnt(nb);
+                        std::vector<uint64_t> offs(nb);
+                        for (int i = 0; i < nb; i++)
+                            q0[i] = eb.q0[a + i] - qa, cnt[i] = eb.cnt[a + i],
+                            offs[i] = (uint64_t)slot_of[eb.expert[a + i]] * experts::expert_bytes(md.experts, il);
+                        std::vector<int> items;
+                        PfExperts ex;
+                        pf_expert_tiles(cnt, items, ex.cls);
+                        // the batch's small arrays at fresh offsets: earlier batches of this buffer may still be running
+                        id<MTLBuffer> ab = ctx_alloc(cx, (size_t)nb * 16 + (size_t)rows * 8 + items.size() * 4 + 64);
+                        uint8_t *ap = (uint8_t *)buf_ptr(ab);
+                        size_t o_q0 = 0, o_cnt = o_q0 + nb * 4, o_off = (o_cnt + nb * 4 + 7) / 8 * 8, o_yi = o_off + nb * 8, o_wt = o_yi + rows * 4,
+                               o_it = (o_wt + rows * 4 + 7) / 8 * 8;
+                        memcpy(ap + o_q0, q0.data(), nb * 4), memcpy(ap + o_cnt, cnt.data(), nb * 4), memcpy(ap + o_off, offs.data(), nb * 8);
+                        memcpy(ap + o_yi, eb.yi.data() + qa, rows * 4), memcpy(ap + o_wt, eb.wt.data() + qa, rows * 4);
+                        memcpy(ap + o_it, items.data(), items.size() * 4);
+                        id<MTLBuffer> xib = ctx_alloc(cx, (size_t)rows * 4);
+                        memcpy(buf_ptr(xib), eb.xi.data() + qa, rows * 4);
+                        hold.push_back(ab), hold.push_back(xib);
+                        pf_gather_rows(p->k, ee, PB(b.XQB), PB(xib), PB(b.xg), rows, (int)D);
+                        barrier(ee);
+                        ex.xg = PB(b.xg), ex.slots = PB(experts::pool(md.experts)), ex.off = PB(ab, o_off), ex.q0 = PB(ab, o_q0),
+                        ex.cnt = PB(ab, o_cnt), ex.yi = PB(ab, o_yi), ex.wt = PB(ab, o_wt), ex.items = PB(ab, o_it);
+                        ex.gu = PB(b.gu), ex.midq = PB(b.midq), ex.eo = PB(b.EO);
+                        ex.ne = nb, ex.Q = rows, ex.widest = 0, ex.D = (int)D, ex.I = (int)I, ex.limit = c.swiglu_limit, ex.lay = lay;
+                        pf_experts(p->k, ee, ex);
+                        barrier(ee);
+                        a = z;
+                    }
+                };
+                Step sb = step_begin(cx);
+                for (int g0 = 0; g0 < ne; g0 += cap_e) {
+                    const int g1 = std::min(ne, g0 + cap_e);
+                    if (g0 > 0) {  // the previous round's slots are still pinned and read by the GPU: finish it first
+                        step_wait(sb);
+                        sb = step_begin(cx);
+                    }
+                    int *ri = buf_as<int>(p->rr.ids);
+                    const int rows = (g1 - g0 + K - 1) / K;
+                    for (int i = 0; i < rows * K; i++) {
+                        const int q = std::min(g0 + i, g1 - 1);
+                        ri[(i / K) * kMaxTopk + i % K] = eb.expert[q];
+                    }
+                    p->rr.group = il;
+                    const int pend = experts::resolve(md.experts, rows, p->rr);
+                    if (pend < 0) throw std::runtime_error("prefill: the expert cache could not pin the layer's experts");
+                    const int *rs = buf_as<int>(p->rr.slot);
+                    for (int i = 0; i < rows * K; i++) slot_of[ri[(i / K) * kMaxTopk + i % K]] = rs[(i / K) * kMaxTopk + i % K];
+                    std::string we;
+                    if (pend > 0 && !experts::wait(md.experts, il, 60000000000ull, we)) throw std::runtime_error("prefill: experts: " + we);
+                    encode_experts(g0, g1, sb);
+                }
+                p->t_read += since(tr);
+                // the MoE sum and hc_post, 16 rows at a time
+                {
+                    id<MTLComputeCommandEncoder> ee = step_encoder(sb);
+                    for (int j0 = 0; j0 < P; j0 += kRows) {
+                        const int r = std::min(kRows, P - j0);
+                        convert(p, ee, "pf_bf16_to_f32", b.EO, (size_t)j0 * K * D * 2, b.RT, 0, (uint32_t)((size_t)r * K * D));
+                        barrier(ee);
+                        blk_moe_combine_post(p->bk, ee, BB(b.RT), BB(b.IDS, (size_t)j0 * K * 4), K, BB(b.SHARED, (size_t)j0 * D * 4),
+                                             BB(b.RES, (size_t)j0 * HS * 4), BB(b.FPOST, (size_t)j0 * c.hc * 4),
+                                             BB(b.FCOMB, (size_t)j0 * c.hc * c.hc * 4), BB(b.H, (size_t)j0 * HS * 4), BlkBuf{}, r, p->rank_sum, K);
+                        barrier(ee);
+                    }
+                }
+                const auto tb = clk::now();
+                step_wait(sb);  // the store's pins of this layer go only once the GPU is past its experts
+                experts::release(md.experts, il);
+                hold.clear();
+                p->t_b += since(tb);
+            }
+            if (q0p + P == n) {  // the head on the last position
+                Step s = step_begin(cx);
+                id<MTLComputeCommandEncoder> e = step_encoder(s);
+                blk_hc_pre_norm(p->bk, e, BB(b.H, (size_t)(P - 1) * HS * 4), BB(b.PRE, (size_t)(P - 1) * c.hc * 4), BB(p->onorm), BB(md.acts->xn),
+                                BlkBuf{}, 1);
+                block::head(md.block, s, *md.acts, 1, true);
+                step_wait(s);
+                if (logits) memcpy(logits, buf_ptr(md.acts->logits), sizeof(float) * c.vocab);
+                greedy = buf_as<int>(md.acts->top)[0];
+            }
+        }
+        if (er) {  // the engine's Engram history continues from the prompt
+            eng->reader().set_history(er->history());
+        }
+        if (md.dspark) dspark::forwarded(md.dspark, pos0, n);
+        p->t_total = since(t_run);
+        if (p->verbose)
+            fprintf(stderr, "stbl: prefill %d positions in %.3f s (%.1f tok/s): dense %.3f s, experts' reads %.3f s, experts' compute %.3f s\n", n,
+                    p->t_total, n / p->t_total, p->t_a, p->t_read, p->t_b);
+        return greedy;
+    } catch (const std::exception &e) {
+        err = e.what();
+        return -1;
+    }
 }
 
 }  // namespace stbl::mac::prefill
