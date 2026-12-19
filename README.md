@@ -63,6 +63,7 @@ commit `12383f0`, under the default 90 GiB memory cap. Spark figures are upstrea
     layers' experts after a prompt, and decode started by missing the first layers'.
   - The embedding table is read from the checkpoint a row at a time, 1.2 GiB more cache.
   - The stall-time guess takes 7 experts per position (was 8).
+  - Guessed reads use at most 3 of the 4 SSD reader threads, so a stalled layer's own reads start at once.
 
 ### Quality
 
