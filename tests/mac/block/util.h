@@ -12,7 +12,7 @@
 #include <random>
 #include <vector>
 
-#include "block.h"
+#include "kernels.h"
 
 struct Env {
     id<MTLDevice> dev;

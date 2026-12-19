@@ -3,6 +3,7 @@
 // Each check states its tolerance and why. Exit code: the number of failed checks.
 #include "ref.h"
 
+#include <algorithm>
 #include <set>
 #include <thread>
 
@@ -311,6 +312,79 @@ static void test_shared() {
     }
 }
 
+// The engine's layouts (Route rows of kMaxTopk = 8 slots, routed outputs likewise) and the guesses
+static void test_layouts() {
+    printf("engine layouts: router / combine with 8-slot rows, as_given order; next-layer guesses\n");
+    Rng r(9);
+    const int D = C.dim, Ex = C.experts, K = C.topk, n = 8, LD = 8;
+    auto gw = bf16_weights(r, (size_t)Ex * D, 0.01f);
+    std::vector<float> bias(Ex);
+    for (auto &b : bias) b = (float)(r.normal() * 0.02);
+    auto x = hidden(r, (size_t)n * D, 1.0f);
+    id<MTLBuffer> bw = upload(E, gw), bb = upload(E, bias), bx = upload(E, x), sc = newbuf(E, (size_t)n * Ex * 4);
+    id<MTLBuffer> i6 = newbuf(E, n * K * 4), w6 = newbuf(E, n * K * 4), i8 = newbuf(E, n * LD * 4), w8 = newbuf(E, n * LD * 4);
+    memset(i8.contents, 0xff, i8.length);
+    run(E, [&](id<MTLComputeCommandEncoder> enc) {
+        blk_router(E.k, enc, B(bx), B(bw), B(bb), B(sc), B(i6), B(w6), n);
+        blk_router(E.k, enc, B(bx), B(bw), B(bb), B(sc), B(i8), B(w8), n, LD);
+    });
+    int bad = 0;
+    for (int p = 0; p < n; p++) {
+        for (int t = 0; t < K; t++)
+            bad += P<int>(i8)[p * LD + t] != P<int>(i6)[p * K + t] || fbits(P<float>(w8)[p * LD + t]) != fbits(P<float>(w6)[p * K + t]);
+        for (int t = K; t < LD; t++) bad += P<int>(i8)[p * LD + t] != -1;  // the slots past topk untouched
+    }
+    T.check(bad == 0, "router with ld 8 == ld 6, slots 6..7 untouched", "%g differing", bad);
+    // guesses: the host's interleave of each row's top 4 (top_k on the GPU scores) == the kernel's
+    for (int top : {1, 4, 16}) {
+        id<MTLBuffer> g = newbuf(E, (1 + 32) * 4);
+        run(E, [&](id<MTLComputeCommandEncoder> enc) { blk_guess(E.k, enc, B(bx), B(bw), B(bb), B(sc), B(g), n, top, 32); });
+        std::vector<std::vector<int>> rows(n);
+        for (int p = 0; p < n; p++) {
+            std::vector<int> ids(top);
+            std::vector<float> w(top);
+            blk_route_host(P<float>(sc) + (size_t)p * Ex, bias.data(), Ex, top, 1.f, ids.data(), w.data());
+            rows[p] = ids;
+        }
+        std::vector<int> want;
+        for (int q = 0; q < top; q++)
+            for (int p = 0; p < n; p++)
+                if (std::find(want.begin(), want.end(), rows[p][q]) == want.end() && want.size() < 32) want.push_back(rows[p][q]);
+        bool ok = P<int>(g)[0] == (int)want.size();
+        for (size_t i = 0; ok && i < want.size(); i++) ok = P<int>(g)[1 + i] == want[i];
+        char what[96];
+        snprintf(what, sizeof what, "guess top %d x %d rows == host interleave_topk (count %d)", top, n, (int)want.size());
+        T.check(ok, what);
+    }
+    // combine with 8-slot rows == with 6-slot rows; as_given adds in slot order
+    std::vector<float> res = hidden(r, (size_t)n * 4 * D, 0.5f), sh = hidden(r, (size_t)n * D, 0.1f);
+    std::vector<float> post(n * 4, 0.7f), comb(n * 16, 0.25f);
+    std::vector<float> rt6 = hidden(r, (size_t)n * K * D, 0.05f), rt8((size_t)n * LD * D, 1e30f);
+    std::vector<int> id6(n * K), id8(n * LD, -1);
+    for (int p = 0; p < n; p++)
+        for (int t = 0; t < K; t++) {
+            id6[p * K + t] = id8[p * LD + t] = (p * 50 + 383 - t * 61) % Ex;
+            memcpy(&rt8[((size_t)p * LD + t) * D], &rt6[((size_t)p * K + t) * D], D * 4);
+        }
+    id<MTLBuffer> bres = upload(E, res), bsh = upload(E, sh), bpo = upload(E, post), bco = upload(E, comb), br6 = upload(E, rt6),
+                  br8 = upload(E, rt8), bi6 = upload(E, id6), bi8 = upload(E, id8), o6 = newbuf(E, (size_t)n * 4 * D * 4),
+                  o8 = newbuf(E, (size_t)n * 4 * D * 4), og = newbuf(E, (size_t)n * 4 * D * 4), yg = newbuf(E, (size_t)n * D * 4);
+    run(E, [&](id<MTLComputeCommandEncoder> enc) {
+        blk_moe_combine_post(E.k, enc, B(br6), B(bi6), K, B(bsh), B(bres), B(bpo), B(bco), B(o6), BlkBuf{}, n);
+        blk_moe_combine_post(E.k, enc, B(br8), B(bi8), K, B(bsh), B(bres), B(bpo), B(bco), B(o8), BlkBuf{}, n, false, LD);
+        blk_moe_combine_post(E.k, enc, B(br8), B(bi8), K, B(bsh), B(bres), B(bpo), B(bco), B(og), B(yg), n, true, LD);
+    });
+    T.check(!memcmp(o6.contents, o8.contents, (size_t)n * 4 * D * 4), "combine with ld 8 == ld 6 (bits)");
+    int gbad = 0;
+    for (int p = 0; p < n; p++)
+        for (int d = 0; d < D; d++) {
+            float v = 0.f;
+            for (int t = 0; t < K; t++) v += rt6[((size_t)p * K + t) * D + d];
+            gbad += fbits(bf16r_h(v + sh[(size_t)p * D + d])) != fbits(P<float>(yg)[(size_t)p * D + d]);
+        }
+    T.check(gbad == 0, "combine as_given: routed outputs added in slot (rank) order", "%g differing", gbad);
+}
+
 // ---- output head ----
 // a fast generator for 662 M BF16 values (normal-ish: sum of 4 uniforms), threaded
 static void fill_head(std::vector<uint16_t> &h, size_t n, float sd, uint64_t seed) {
@@ -382,10 +456,10 @@ static void test_head() {
     }
     for (int n : kNs) {
         char what[160];
-        id<MTLBuffer> lg = newbuf(E, (size_t)n * V * 4), am = newbuf(E, n * 8), ams = newbuf(E, blk_argmax_scratch_bytes(n));
+        id<MTLBuffer> lg = newbuf(E, (size_t)n * V * 4), am = newbuf(E, 128), ams = newbuf(E, blk_argmax_scratch_bytes(n));
         run(E, [&](id<MTLComputeCommandEncoder> enc) {
             blk_head_logits(E.k, enc, B(bx), B(bh), B(lg), n);
-            blk_argmax(E.k, enc, B(lg), V, B(am), B(ams), n);
+            blk_argmax(E.k, enc, B(lg), V, B(am), B(am, 64), B(ams), n);
         });
         // logits within the FP32 dot bound of FP64 (all rows of 2 positions: FP64 over 662 M products each)
         double worst = 0;
@@ -414,7 +488,7 @@ static void test_head() {
             for (int i = 1; i < V; i++)
                 if (l[i] > l[b]) b = i;
             amax[p] = b;
-            abad += P<int>(am)[p * 2] != b || P<int>(am)[p * 2 + 1] != (int)fbits(l[b]);
+            abad += P<int>(am)[p] != b || P<int>(am)[16 + p] != (int)fbits(l[b]);
         }
         snprintf(what, sizeof what, "n=%d argmax exact (index and value)", n);
         T.check(abad == 0, what, "%g rows differ", abad);
@@ -437,14 +511,14 @@ static void test_head() {
         // the screen: the same row and value bits as the full head's argmax, whatever the candidate count; and with a cap
         // too small (16) the every-row fallback still exact
         for (int cap : {4096, 16}) {
-            id<MTLBuffer> so = newbuf(E, n * 16), ss = newbuf(E, blk_head_screen_scratch_bytes(hs, n, cap));
-            run(E, [&](id<MTLComputeCommandEncoder> enc) { blk_head_screen(E.k, enc, hs, B(bh), B(bx), B(so), B(ss), n, cap); });
+            id<MTLBuffer> so = newbuf(E, 192), ss = newbuf(E, blk_head_screen_scratch_bytes(hs, n, cap));
+            run(E, [&](id<MTLComputeCommandEncoder> enc) { blk_head_screen(E.k, enc, hs, B(bh), B(bx), B(so), B(so, 64), B(so, 128), B(ss), n, cap); });
             int sbad = 0, cmax = 0, cmin = 1 << 30, over = 0;
             for (int p = 0; p < n; p++) {
-                const int *o = P<int>(so) + p * 4;
-                sbad += o[0] != amax[p] || o[1] != (int)fbits(P<float>(lg)[(size_t)p * V + amax[p]]);
-                if (p < 8) cmax = std::max(cmax, o[2]), cmin = std::min(cmin, o[2]);
-                over += o[2] > cap;
+                const int id = P<int>(so)[p], vb = P<int>(so)[16 + p], cnt = P<int>(so)[32 + p];
+                sbad += id != amax[p] || vb != (int)fbits(P<float>(lg)[(size_t)p * V + amax[p]]);
+                if (p < 8) cmax = std::max(cmax, cnt), cmin = std::min(cmin, cnt);
+                over += cnt > cap;
             }
             snprintf(what, sizeof what, "n=%d screen cap %d == full argmax (bits)", n, cap);
             T.check(sbad == 0, what, "peaked rows' candidates %g..%g; rows past the cap %g", cmin, cmax, over);
@@ -461,6 +535,7 @@ int main() {
         test_hc();
         test_router();
         test_shared();
+        test_layouts();
         test_head();
         printf("%s: %d failed\n", T.fails ? "FAIL" : "PASS", T.fails);
         return T.fails;

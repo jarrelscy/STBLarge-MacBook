@@ -272,10 +272,10 @@ int main(int argc, char **argv) {
             const std::vector<float> ho(P<float>(hout), P<float>(hout) + (size_t)N * 4 * D);
             check_pre_norm("final hc_pre + norm (real norm.weight)", ho.data(), fpre, P<uint16_t>(onw), t0, xn, N);
         }
-        id<MTLBuffer> lg = newbuf(E, (size_t)N * V * 4), am = newbuf(E, N * 8), ams = newbuf(E, blk_argmax_scratch_bytes(N));
+        id<MTLBuffer> lg = newbuf(E, (size_t)N * V * 4), am = newbuf(E, 128), ams = newbuf(E, blk_argmax_scratch_bytes(N));
         run(E, [&](id<MTLComputeCommandEncoder> enc) {
             blk_head_logits(E.k, enc, B(xn), B(head), B(lg), N);
-            blk_argmax(E.k, enc, B(lg), V, B(am), B(ams), N);
+            blk_argmax(E.k, enc, B(lg), V, B(am), B(am, 64), B(ams), N);
         });
         const std::vector<float> hxn(P<float>(xn), P<float>(xn) + (size_t)N * D);
         double worst = 0;
@@ -302,7 +302,7 @@ int main(int argc, char **argv) {
             for (int i = 1; i < V; i++)
                 if (l[i] > l[b]) b = i;
             amax[p] = b;
-            abad += P<int>(am)[p * 2] != b;
+            abad += P<int>(am)[p] != b;
         }
         T.check(abad == 0, "argmax exact (real head)", "%g differ", abad);
         BlkHeadScreen hs;
@@ -312,13 +312,13 @@ int main(int argc, char **argv) {
             T.check(false, e2);
         } else {
             printf("  screen copy of the real head built in %.0f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb).count());
-            id<MTLBuffer> so = newbuf(E, N * 16), ss = newbuf(E, blk_head_screen_scratch_bytes(hs, N, 4096));
-            run(E, [&](id<MTLComputeCommandEncoder> enc) { blk_head_screen(E.k, enc, hs, B(head), B(xn), B(so), B(ss), N, 4096); });
+            id<MTLBuffer> so = newbuf(E, 192), ss = newbuf(E, blk_head_screen_scratch_bytes(hs, N, 4096));
+            run(E, [&](id<MTLComputeCommandEncoder> enc) { blk_head_screen(E.k, enc, hs, B(head), B(xn), B(so), B(so, 64), B(so, 128), B(ss), N, 4096); });
             int sbad = 0;
             std::vector<int> cnt;
             for (int p = 0; p < N; p++) {
-                sbad += P<int>(so)[p * 4] != amax[p] || P<int>(so)[p * 4 + 1] != (int)fbits(P<float>(lg)[(size_t)p * V + amax[p]]);
-                cnt.push_back(P<int>(so)[p * 4 + 2]);
+                sbad += P<int>(so)[p] != amax[p] || P<int>(so)[16 + p] != (int)fbits(P<float>(lg)[(size_t)p * V + amax[p]]);
+                cnt.push_back(P<int>(so)[32 + p]);
             }
             std::sort(cnt.begin(), cnt.end());
             T.check(sbad == 0, "head screen (real head) == full argmax, bits", "candidates: min %g median %g max %g", cnt[0], cnt[N / 2], cnt[N - 1]);

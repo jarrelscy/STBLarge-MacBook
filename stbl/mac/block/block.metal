@@ -1,4 +1,4 @@
-// The block module's kernels (stbl/mac/block/block.h has the API and the math each follows).
+// The block module's kernels (stbl/mac/block/kernels.h has the API and the math each follows).
 // Compiled at load from source with MTLMathModeSafe; FP contraction is off so that a * b + c is two roundings, as in
 // torch and the CUDA engine (stbl/ops/hc_mhc.cu, norm.cu, swiglu.cu, moe_sum.cu). Where a kernel wants an FMA it writes fma().
 #include <metal_stdlib>
@@ -300,6 +300,7 @@ kernel void blk_hc_post(device const float *sub [[buffer(0)]], device const floa
                         device const float *routed [[buffer(6)]], device const int *ids [[buffer(7)]],
                         device const float *shared [[buffer(8)]], constant int &K [[buffer(9)]],  // K routed (0: no combine)
                         device float *ycomb [[buffer(10)]], constant int &flags [[buffer(11)]],     // bit 0: write y; bit 1: as given order
+                        constant int &ld [[buffer(12)]],  // slots per row of routed and ids (>= K)
                         uint2 gid [[thread_position_in_grid]]) {
     const int d = (int)gid.x, p = (int)gid.y;
     if (d >= dim) return;
@@ -309,17 +310,17 @@ kernel void blk_hc_post(device const float *sub [[buffer(0)]], device const floa
         for (int s = 0; s < K; s++) ord[s] = s;
         if (!(flags & 2)) {  // ascending expert id (the official MoE.forward loop over experts)
             for (int s = 0; s < K; s++) {
-                const int e = ids[p * K + s];
+                const int e = ids[p * ld + s];
                 int rk = 0;
                 for (int q = 0; q < K; q++) {
-                    const int f = ids[p * K + q];
+                    const int f = ids[p * ld + q];
                     rk += (f < e || (f == e && q < s)) ? 1 : 0;
                 }
                 ord[rk] = s;
             }
         }
         float v = 0.0f;
-        for (int s = 0; s < K; s++) v += routed[((size_t)p * K + ord[s]) * dim + d];
+        for (int s = 0; s < K; s++) v += routed[((size_t)p * ld + ord[s]) * dim + d];
         y = bf16r(v + shared[(size_t)p * dim + d]);
         if (flags & 1) ycomb[(size_t)p * dim + d] = y;
     } else {
@@ -462,13 +463,9 @@ kernel void blk_router_scores(device const ushort *W [[buffer(0)]], device const
 
 // ---- router top-k --------------------------------------------------------------------------------------------------------
 
-// Top K of s + bias over E experts (ties to the lower expert), one simdgroup per position; ids in rank order (best first),
-// w = s / (sum of the K scores added in rank order from 0, + 1e-20) * scale. E <= 32 * 16.
-kernel void blk_router_topk(device const float *s [[buffer(0)]], device const float *bias [[buffer(1)]],
-                            device int *ids [[buffer(2)]], device float *wout [[buffer(3)]], constant int &E [[buffer(4)]],
-                            constant int &K [[buffer(5)]], constant float &scale [[buffer(6)]],
-                            uint p [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    device const float *sp = s + (size_t)p * E;
+// Top K (<= 16) of s + bias over E (<= 512) experts by one simdgroup, ties to the lower expert (the CUDA engine's top_k):
+// sel[0 .. K) best first (every lane gets them).
+static inline void topk_simd(device const float *sp, device const float *bias, int E, int K, uint lane, thread int *sel) {
     float key[16];
     const int per = (E + 31) / 32;
     for (int i = 0; i < per; i++) {
@@ -476,29 +473,65 @@ kernel void blk_router_topk(device const float *s [[buffer(0)]], device const fl
         key[i] = e < E ? sp[e] + bias[e] : -INFINITY;
     }
     uint taken = 0;
-    float sum = 0.0f;
-    int sel[16];
     for (int t = 0; t < K; t++) {
         float bv = -INFINITY;
         int be = 0x7fffffff;
-        for (int i = 0; i < per; i++) {
+        for (int i = 0; i < per; i++) {  // e ascending: the first of equal keys stays
             const int e = (int)lane + 32 * i;
-            if (e < E && !(taken & (1u << i)) && (key[i] > bv || (key[i] == bv && e < be) || be == 0x7fffffff)) bv = key[i], be = e;
+            if (e < E && !(taken & (1u << i)) && (key[i] > bv || be == 0x7fffffff)) bv = key[i], be = e;
         }
         const float m = simd_max(bv);
         const int win = simd_min(bv == m ? be : 0x7fffffff);
         if ((win & 31) == (int)lane) taken |= 1u << (win / 32);
         sel[t] = win;
-        sum += sp[win];
     }
+}
+
+// Gate.forward's selection and weights, one simdgroup per position: ids[p * ld + t] best first, w = s / (sum of the K
+// scores added in rank order from 0, + 1e-20) * scale (the CUDA engine's route_sum kRank and route_weight).
+kernel void blk_router_topk(device const float *s [[buffer(0)]], device const float *bias [[buffer(1)]],
+                            device int *ids [[buffer(2)]], device float *wout [[buffer(3)]], constant int &E [[buffer(4)]],
+                            constant int &K [[buffer(5)]], constant float &scale [[buffer(6)]], constant int &ld [[buffer(7)]],
+                            uint p [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    device const float *sp = s + (size_t)p * E;
+    int sel[16];
+    topk_simd(sp, bias, E, K, lane, sel);
+    float sum = 0.0f;
+    for (int t = 0; t < K; t++) sum += sp[sel[t]];
     if (lane == 0)
         for (int t = 0; t < K; t++) {
             float w = sp[sel[t]];
             w = precise::divide(w, sum + 1e-20f);
             w = w * scale;
-            ids[p * K + t] = sel[t];
-            wout[p * K + t] = w;
+            ids[p * ld + t] = sel[t];
+            wout[p * ld + t] = w;
         }
+}
+
+// The next layer's guesses (the CUDA engine's interleave_topk): each position's top `top` of s + bias (simdgroup p), then
+// every position's best, every second best, ... without repeats: guess[0] = count (<= maxg), guess[1 ..] the experts.
+// One threadgroup of 32 np threads.
+kernel void blk_guess(device const float *s [[buffer(0)]], device const float *bias [[buffer(1)]], device int *guess [[buffer(2)]],
+                      constant int &E [[buffer(3)]], constant int &top [[buffer(4)]], constant int &np [[buffer(5)]],
+                      constant int &maxg [[buffer(6)]],
+                      uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup int all[MAXP][16];
+    int sel[16];
+    topk_simd(s + (size_t)sg * E, bias, E, top, lane, sel);
+    if (lane == 0)
+        for (int q = 0; q < top; q++) all[sg][q] = sel[q];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t != 0) return;
+    int cnt = 0;
+    for (int q = 0; q < top; q++)
+        for (int p = 0; p < np; p++) {
+            const int e = all[p][q];
+            bool seen = false;
+            for (int i = 0; i < cnt; i++) seen = seen || guess[1 + i] == e;
+            if (!seen && cnt < maxg) guess[1 + cnt++] = e;
+        }
+    guess[0] = cnt;
 }
 
 // ---- FP8 (E4M3, UE8M0 32x32 scales) --------------------------------------------------------------------------------------
@@ -602,8 +635,9 @@ kernel void blk_argmax_part(device const float *y [[buffer(0)]], device float2 *
         part[(size_t)p * nch + c] = float2(v, as_type<float>(id));
     }
 }
-// out[p] = {row, value bits} of the best of the parts
-kernel void blk_argmax_fin(device const float2 *part [[buffer(0)]], device int2 *out [[buffer(1)]], constant int &nch [[buffer(2)]],
+// oid[p], oval[p]: the row and value of the best of the parts
+kernel void blk_argmax_fin(device const float2 *part [[buffer(0)]], device int *oid [[buffer(1)]], constant int &nch [[buffer(2)]],
+                           device float *oval [[buffer(3)]],
                            uint p [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     float bv = -INFINITY;
     int bi = 0x7fffffff;
@@ -614,7 +648,7 @@ kernel void blk_argmax_fin(device const float2 *part [[buffer(0)]], device int2 
     }
     const float m = simd_max(bv);
     const int mi = simd_min(bv == m ? bi : 0x7fffffff);
-    if (lane == 0) out[p] = int2(mi, as_type<int>(m));
+    if (lane == 0) oid[p] = mi, oval[p] = m;
 }
 
 // Top kk (<= 64) of position p's values in chunk c: threadgroup of 256, kk rounds of a threadgroup argmax over the values
@@ -821,9 +855,9 @@ kernel void blk_screen_rows(device const ushort *W [[buffer(0)]], device const f
         part[(size_t)p * nch + c] = float2(bv, as_type<float>(bi));
     }
 }
-// out[p] = {row, value bits, candidate count, 0} from blk_screen_rows' parts
-kernel void blk_screen_fin(device const float2 *part [[buffer(0)]], device const int *count [[buffer(1)]],
-                           device int4 *out [[buffer(2)]], constant int &nch [[buffer(3)]],
+// oid[p], oval[p]: the row and value from blk_screen_rows' parts (blk_argmax_fin's reduction)
+kernel void blk_screen_fin(device const float2 *part [[buffer(0)]], device int *oid [[buffer(1)]],
+                           device float *oval [[buffer(2)]], constant int &nch [[buffer(3)]],
                            uint p [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     float bv = -INFINITY;
     int bi = 0x7fffffff;
@@ -834,5 +868,5 @@ kernel void blk_screen_fin(device const float2 *part [[buffer(0)]], device const
     }
     const float m = simd_max(bv);
     const int mi = simd_min(bv == m ? bi : 0x7fffffff);
-    if (lane == 0) out[p] = int4(mi, as_type<int>(m), count[p], 0);
+    if (lane == 0) oid[p] = mi, oval[p] = m;
 }

@@ -92,7 +92,7 @@ int main() {
             int *q = P<int>(ids);
             for (int i = 0; i < N * K; i++) q[i] = (i * 37) % Ex;
         }
-        id<MTLBuffer> tok = newbuf(E, N * 4), lg = newbuf(E, (size_t)N * V * 4), am = newbuf(E, N * 8), ams = newbuf(E, blk_argmax_scratch_bytes(N));
+        id<MTLBuffer> tok = newbuf(E, N * 4), lg = newbuf(E, (size_t)N * V * 4), am = newbuf(E, 128), ams = newbuf(E, blk_argmax_scratch_bytes(N));
         id<MTLBuffer> tv = newbuf(E, N * 64 * 4), ti = newbuf(E, N * 64 * 4), ts = newbuf(E, blk_topk_scratch_bytes(N, 64));
         {
             float *p = P<float>(pre);
@@ -105,7 +105,7 @@ int main() {
         BlkHeadScreen hs;
         char err[256];
         if (!blk_head_screen_build(E.k, E.q, B(head), &hs, err, sizeof err)) return 2;
-        id<MTLBuffer> so = newbuf(E, N * 16), ss = newbuf(E, blk_head_screen_scratch_bytes(hs, N, 4096));
+        id<MTLBuffer> so = newbuf(E, 192), ss = newbuf(E, blk_head_screen_scratch_bytes(hs, N, 4096));
         // a "peaked" input for the screen: x along head row 1234 (+ noise), like a confident prediction
         id<MTLBuffer> xpk = newbuf(E, (size_t)N * D * 4);
         for (int p = 0; p < N; p++)
@@ -156,16 +156,16 @@ int main() {
         row("  of which w2", 50, [&](auto enc, int n) { blk_linear_fp8(E.k, enc, W2s[ci % NS], B(sho), nullptr, BlkBuf{}, B(shs), n, true); }, 1.0 * I * D);
         row("final hc_pre + norm", 200, [&](auto enc, int n) { blk_hc_pre_norm(E.k, enc, B(h), B(pre), B(nw), B(xn2), BlkBuf{}, n); });
         row("head logits (BF16 129280 x 5120)", 5, [&](auto enc, int n) { blk_head_logits(E.k, enc, B(xn), B(head), B(lg), n); }, (double)V * D * 2);
-        row("argmax over 129280", 100, [&](auto enc, int n) { blk_argmax(E.k, enc, B(lg), V, B(am), B(ams), n); });
+        row("argmax over 129280", 100, [&](auto enc, int n) { blk_argmax(E.k, enc, B(lg), V, B(am), B(am, 64), B(ams), n); });
         row("top-64 over 129280", 20, [&](auto enc, int n) { blk_topk(E.k, enc, B(lg), V, 64, B(tv), B(ti), B(ts), n); });
-        row("head screen, peaked x (few candidates)", 5, [&](auto enc, int n) { blk_head_screen(E.k, enc, hs, B(head), B(xpk), B(so), B(ss), n); },
+        row("head screen, peaked x (few candidates)", 5, [&](auto enc, int n) { blk_head_screen(E.k, enc, hs, B(head), B(xpk), B(so), B(so, 64), B(so, 128), B(ss), n); },
             (double)V * D * 1.03);
         {
             int c = 0;
-            for (int p = 0; p < N; p++) c = std::max(c, P<int>(so)[p * 4 + 2]);
+            for (int p = 0; p < N; p++) c = std::max(c, P<int>(so)[32 + p]);
             printf("    (peaked: at most %d candidates per row)\n", c);
         }
-        row("head screen, flat x (past the cap: all rows)", 3, [&](auto enc, int n) { blk_head_screen(E.k, enc, hs, B(head), B(xn), B(so), B(ss), n); });
+        row("head screen, flat x (past the cap: all rows)", 3, [&](auto enc, int n) { blk_head_screen(E.k, enc, hs, B(head), B(xn), B(so), B(so, 64), B(so, 128), B(ss), n); });
         // one layer's block work as the engine would run it (fused front on both sides, the FFN side's FP8 copy feeding the
         // shared expert), n = 1 and 16: 11 dispatches; and the unfused sequence (14) for comparison
         for (int n : {1, 16}) {
