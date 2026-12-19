@@ -31,11 +31,11 @@ $(B)/mac_ctx.o: $(INC_ROOT)/core/mac_ctx.mm | $(B)
 $(B)/liblinear.a: $(B)/linear.o $(B)/routed.o
 	ar rcs $@ $^
 
-$(B)/test_linear: $(T)/test_linear.mm $(T)/ref.h $(T)/harness.h $(B)/liblinear.a
-	$(CXX) $(CXXFLAGS) $(REF_FLAGS) $< $(B)/liblinear.a $(LIBS) -o $@
+$(B)/test_linear: $(T)/test_linear.mm $(T)/ref.h $(T)/harness.h $(B)/liblinear.a $(B)/mac_ctx.o $(B)/safetensors.o
+	$(CXX) $(CXXFLAGS) $(REF_FLAGS) $< $(B)/liblinear.a $(B)/mac_ctx.o $(B)/safetensors.o $(LIBS) -o $@
 
-$(B)/bench_linear: $(T)/bench_linear.mm $(T)/harness.h $(B)/liblinear.a
-	$(CXX) $(CXXFLAGS) $< $(B)/liblinear.a $(LIBS) -o $@
+$(B)/bench_linear: $(T)/bench_linear.mm $(T)/harness.h $(B)/liblinear.a $(B)/mac_ctx.o $(B)/safetensors.o
+	$(CXX) $(CXXFLAGS) $< $(B)/liblinear.a $(B)/mac_ctx.o $(B)/safetensors.o $(LIBS) -o $@
 
 $(B)/test_routed: $(T)/test_routed.mm $(T)/ref.h $(T)/harness.h $(B)/liblinear.a $(B)/mac_ctx.o $(B)/safetensors.o
 	$(CXX) $(CXXFLAGS) $(REF_FLAGS) $< $(B)/liblinear.a $(B)/mac_ctx.o $(B)/safetensors.o $(LIBS) -o $@
@@ -43,8 +43,8 @@ $(B)/test_routed: $(T)/test_routed.mm $(T)/ref.h $(T)/harness.h $(B)/liblinear.a
 $(B)/safetensors.o: $(CORE)/safetensors.cpp $(CORE)/safetensors.h | $(B)
 	$(CXX) -O2 -std=c++17 -I$(CORE) -c $< -o $@
 
-$(B)/test_real: $(T)/test_real.mm $(T)/ref.h $(T)/harness.h $(B)/liblinear.a $(B)/safetensors.o
-	$(CXX) -I$(CORE) $(CXXFLAGS) $(REF_FLAGS) $< $(B)/liblinear.a $(B)/safetensors.o $(LIBS) -o $@
+$(B)/test_real: $(T)/test_real.mm $(T)/ref.h $(T)/harness.h $(B)/liblinear.a $(B)/safetensors.o $(B)/mac_ctx.o
+	$(CXX) -I$(CORE) $(CXXFLAGS) $(REF_FLAGS) $< $(B)/liblinear.a $(B)/safetensors.o $(B)/mac_ctx.o $(LIBS) -o $@
 
 $(B):
 	mkdir -p $@

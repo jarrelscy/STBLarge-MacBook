@@ -8,7 +8,11 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <unistd.h>
+
 #include <algorithm>
+#include <random>
+#include <set>
 #include <string>
 
 #include "harness.h"
@@ -16,6 +20,27 @@
 using namespace lintest;
 
 static double g_peak = 0;
+
+// the GPU's "Device Utilization %" (ioreg), -1 if unknown: other processes' GPU work skews timings
+static int gpu_util() {
+    FILE *f = popen("ioreg -r -d 1 -c IOAccelerator 2>/dev/null | grep -o '\"Device Utilization %\"=[0-9]*' | head -1", "r");
+    if (!f) return -1;
+    char b[128] = {};
+    const bool got = fgets(b, sizeof b, f) != nullptr;
+    pclose(f);
+    const char *e = strchr(b, '=');
+    return got && e ? atoi(e + 1) : -1;
+}
+// waits (up to max_s) until the GPU has been idle (< 5%) for 3 consecutive seconds; returns the last reading
+static int wait_idle(int max_s) {
+    int quiet = 0, u = -1;
+    for (int t = 0; t < max_s && quiet < 3; t++) {
+        u = gpu_util();
+        quiet = u >= 0 && u < 5 ? quiet + 1 : 0;
+        if (quiet < 3) sleep(1);
+    }
+    return u;
+}
 
 static double best_of(Dev &d, int tries, const std::function<void(id<MTLComputeCommandEncoder>)> &f) {
     double best = 1e30;
@@ -83,7 +108,8 @@ int main(int argc, char **argv) {
         const char *only = argc > 2 ? argv[2] : nullptr;
         Dev d;
         if (!d.open()) return 1;
-        printf("device: %s\n", d.dev.name.UTF8String);
+        printf("device: %s; GPU utilization before: %d%% (waited for idle: %d%%)\n", d.dev.name.UTF8String, gpu_util(),
+               wait_idle(300));
         peak_bw(d);
         Buf x = d.buf(16 * 32768 * 4), y = d.buf(16 * 129280 * 4), sink = d.buf(64);
         {
@@ -114,6 +140,18 @@ int main(int argc, char **argv) {
             cases.push_back({"shared gate+up fp8 [2 x 2304 x 5120]", 2 * m1->bytes, (int)m1->m.size() / 2,
                              [&d, m1, x, y](id<MTLComputeCommandEncoder> e, int i, int nc, Cfg cfg) {
                                  d.lin.shared_gate_up(e, m1->m[2 * i], m1->m[2 * i + 1], x, 5120, y, 2304, nc, 10.f, {}, cfg);
+                             }});
+        }
+        {
+            // the shared expert's scratch path (gemv_multi + swiglu_quant): w1 and w3 in one buffer
+            auto *m13 = new Mats(make_mats(d, Fmt::FP8, 4608, 5120));
+            Buf *scr = new Buf(d.buf((size_t)16 * 2 * 2304 * 4));
+            cases.push_back({"shared gate+up fp8, scratch path", m13->bytes, (int)m13->m.size(),
+                             [&d, m13, x, y, scr](id<MTLComputeCommandEncoder> e, int i, int nc, Cfg cfg) {
+                                 Matrix a = m13->m[i], b = a;
+                                 a.rows = b.rows = 2304;
+                                 b.w.off += (uint64_t)2304 * 5120, b.s.off += (uint64_t)72 * 160;
+                                 d.lin.shared_gate_up(e, a, b, x, 5120, y, 2304, nc, 10.f, {}, cfg, *scr);
                              }});
         }
         dense("router bf16 [384 x 5120]", Fmt::BF16, 384, 5120, false);
@@ -158,7 +196,67 @@ int main(int argc, char **argv) {
                                  d.lin.expert_down(e, lay, slots, (*jobs)[jix(i, Linear::cols_instance(nc))], 6, nc, x, y, cfg);
                              }});
         }
+        // routed (the engine's call): n positions x top 6 over a pool of >= 512 MiB of slots, both passes (70% hits)
+        struct RoutedCase {
+            int n;
+            double bytes;
+            Buf w, hit, slot[8];  // slot: 8 rotations of the slot ids (41 apart) so that the reads come from DRAM
+            int distinct;
+        };
+        std::vector<RoutedCase> rcases;
+        const size_t reb = 18808832;
+        const int rslots = (int)((1ull << 30) / reb + 48);  // 8 rotations of up to ~40 experts: ~1.9 GB
+        Buf rpool = d.buf(reb * rslots), rxn = d.buf((size_t)8 * 5120 * 4), rout = d.buf((size_t)8 * 8 * 5120 * 4);
+        {
+            uint32_t *p = d.ptr<uint32_t>(rpool);
+            for (uint64_t j = 0; j < reb * rslots / 4; j++) p[j] = (uint32_t)(j * 2654435761u) & 0x77777777u;
+            for (int i = 0; i < 8 * 5120; i++) d.ptr<float>(rxn)[i] = (float)((i % 13) - 6) * 0.125f;
+            std::mt19937 g(7);
+            for (int n : {1, 3, 6, 8}) {
+                RoutedCase c;
+                c.n = n;
+                c.w = d.buf(64 * 4), c.hit = d.buf(64 * 4);
+                for (auto &b : c.slot) b = d.buf(64 * 4);
+                std::set<int> uniq;
+                // drafts share experts: position j draws from a window of 16 experts around the first's choice
+                for (int j = 0; j < n; j++) {
+                    std::vector<int> pick;
+                    while ((int)pick.size() < 6) {
+                        const int e = j == 0 || g() % 3 == 0 ? (int)(g() % 40) : (int)(g() % 16);
+                        if (std::find(pick.begin(), pick.end(), e) == pick.end()) pick.push_back(e);
+                    }
+                    for (int k = 0; k < 6; k++) {
+                        d.ptr<float>(c.w)[j * 8 + k] = 0.2f, d.ptr<int>(c.hit)[j * 8 + k] = g() % 10 < 7;
+                        for (int v = 0; v < 8; v++) d.ptr<int>(c.slot[v])[j * 8 + k] = (pick[k] + 41 * v) % rslots;
+                        uniq.insert(pick[k] * 2 + (d.ptr<int>(c.hit)[j * 8 + k] ? 0 : 1));
+                    }
+                }
+                c.distinct = (int)uniq.size();  // experts read (per pass)
+                c.bytes = (double)c.distinct * 18800640.0;
+                rcases.push_back(c);
+            }
+        }
+        auto run_routed = [&](const RoutedCase &c, int reps) {
+            return best_of(d, 5, [&](id<MTLComputeCommandEncoder> e) {
+                       for (int i = 0; i < reps; i++) {
+                           id<MTLBuffer> sl = c.slot[i % 8].buf;
+                           stbl::mac::linear::routed_encode(e, 5120, 2304, 10.f, 8, rpool.buf, reb, 6, rxn.buf, rout.buf, c.n,
+                                                            c.w.buf, c.hit.buf, sl, 0);
+                           stbl::mac::linear::routed_encode(e, 5120, 2304, 10.f, 8, rpool.buf, reb, 6, rxn.buf, rout.buf, c.n,
+                                                            c.w.buf, c.hit.buf, sl, 1);
+                       }
+                   }) / reps;
+        };
         const std::vector<int> ncols = {1, 2, 4, 6, 8, 12, 16};
+        if (!tune && (!only || strstr("routed", only))) {
+            printf("routed (both passes, 70%% hits; bytes = distinct experts read x 18.8 MB):\n");
+            for (auto &c : rcases) {
+                const double t = run_routed(c, 20);
+                printf("  %d pos x top6: %2d expert reads  %8.1f us  %6.0f GB/s (%3.0f%% of peak)\n", c.n, c.distinct, t * 1e6,
+                       c.bytes / t / 1e9, 100 * c.bytes / t / 1e9 / g_peak);
+            }
+            printf("\n");
+        }
         if (!tune) {
             printf("%-42s %10s", "kernel (weights + scales per call)", "MB");
             for (int nc : ncols) printf("  %6s n=%-2d", "us", nc);

@@ -332,6 +332,11 @@ static void test_act_quant(Dev &d, Rng &r) {
     int bad = 0;
     for (int i = 0; i < n; i++) bad += bits(want[i]) != bits(d.ptr<float>(b)[i]);
     report("act_quant_fp8 [4 x 5120], magnitudes 0 .. 1e3", bad == 0, bad ? std::to_string(bad) + " differ" : "bit exact");
+    // idempotent: an already quantized row (block's fp8_input) comes back unchanged
+    Buf c = d.buf(n * 4);
+    d.run([&](id<MTLComputeCommandEncoder> e) { d.lin.act_quant_fp8(e, b, c, n); });
+    const bool same = memcmp(d.ptr<float>(b), d.ptr<float>(c), (size_t)n * 4) == 0;
+    report("act_quant_fp8 of its own output", same, same ? "unchanged (re-quantizing is harmless)" : "changed");
 }
 
 // ---- experts ------------------------------------------------------------------------------------------------------------

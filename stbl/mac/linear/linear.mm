@@ -172,15 +172,16 @@ Cfg Linear::pick(Fmt fmt, int rows, int k, int ncol, int njobs) {
     const bool mma = mma_ok(fmt, k) && (ncol >= 3 || (ncol == 2 && fmt == Fmt::BF16));
     if (mma) {
         c.mma = 1;
-        c.rs = ncol > 8 && (long)rows * njobs >= 2048 ? 4 : 1;
+        c.rs = ncol > 8 && (long)rows * njobs >= 2048 ? (fmt == Fmt::FP4 ? 2 : 4) : 1;
         const int nch = k / (fmt == Fmt::FP4 ? 128 : 64);
         const long tiles = (long)(rows + 8 * c.rs - 1) / (8 * c.rs) * njobs;
-        c.nsg = tiles < 400 ? 8 : 4;
+        c.nsg = tiles < 400 ? 8 : fmt == Fmt::FP4 ? 2 : 4;
         while (c.nsg > 1 && c.nsg > nch) c.nsg /= 2;
         return c;
     }
     c.mma = 0;
     c.g = nblk >= 16 ? 1 : nblk >= 8 ? 4 : 8;  // 32 lanes per row (k 512+), 8 lanes (k 256), 4 lanes
+    if (fmt == Fmt::FP4 && nblk == 72) c.g = ncol == 1 ? 4 : 2;  // routed down: 8 lanes (9 blocks each), 16 at two
     c.rs = fmt == Fmt::BF16 && ncol == 1 ? 2 : 1;
     c.nsg = ncol == 1 ? 4 : 2;
     // small grids: fewer rows per threadgroup so that the grid fills the GPU
@@ -189,17 +190,20 @@ Cfg Linear::pick(Fmt fmt, int rows, int k, int ncol, int njobs) {
 }
 
 Cfg Linear::pick_gate_up(Fmt fmt, int ncol) {
-    (void)fmt;
-    const int nc = cols_instance(ncol);
     Cfg c;
     if (ncol >= 3) {  // simdgroup-matrix: R tiles per simdgroup, NSG = (8 / R) x the k split (4)
-        c.mma = 1, c.rs = ncol > 8 ? 4 : 1;
-        c.nsg = 8 / c.rs * 4;
+        c.mma = 1, c.rs = ncol > 8 ? (fmt == Fmt::FP4 ? 2 : 4) : 1;
+        c.nsg = 8 / c.rs * (fmt == Fmt::FP4 ? 2 : 4);  // the k split: 2 (FP4) or 4 ways
         return c;
     }
     c.mma = 0;
-    c.g = 4;  // 8 lanes per row
-    c.rs = nc == 1 ? 1 : 4;
+    if (fmt == Fmt::FP4) {  // routed: 32 lanes x 4 rows at one column, 16 lanes x 1 row at two
+        c.g = ncol == 1 ? 1 : 2;
+        c.rs = ncol == 1 ? 4 : 1;
+    } else {  // shared (FP8): 8 lanes, 1 row at one column, 4 at two
+        c.g = 4;
+        c.rs = ncol == 1 ? 1 : 4;
+    }
     c.nsg = 64 / (c.g * c.rs);
     return c;
 }
