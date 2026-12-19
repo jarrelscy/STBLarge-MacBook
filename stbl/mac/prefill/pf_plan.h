@@ -4,7 +4,7 @@
 #pragma once
 #include <vector>
 
-namespace stbl_mac {
+namespace stbl::mac::prefill {
 
 // Expected number of distinct experts among n positions x topk routes, each position choosing topk distinct experts
 // uniformly from E: E * (1 - (1 - topk / E)^n). Real routers are skewed (fewer distinct experts); pf_distinct_counts
@@ -32,4 +32,4 @@ struct PfChunkCost {
 // max(read, compute) plus the first layer's reads, which nothing hides.
 PfChunkCost pf_chunk_cost(const PfCostModel &m, double n);
 
-}  // namespace stbl_mac
+}  // namespace stbl::mac::prefill

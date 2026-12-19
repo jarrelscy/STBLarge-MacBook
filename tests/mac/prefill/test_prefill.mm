@@ -12,7 +12,7 @@
 //  - experts: (a) the SwiGLU output mid against the reference from FP64 gate/up: one BF16 step of the clamped g and u can
 //    move by their own rounding, so |mid - ref| <= 2^-7 |ref| + 2^-7 * (scale of the row's terms); (b) midq is act_quant of
 //    mid, bit for bit; (c) the down output from the GPU's midq: as the dense GEMM with BF16 output.
-#include "prefill.h"
+#include "pf_kernels.h"
 #include "pf_plan.h"
 #include "pf_ref.h"
 
@@ -21,7 +21,7 @@
 #include <string>
 #include <vector>
 
-using namespace stbl_mac;
+using namespace stbl::mac::prefill;
 using namespace pfref;
 
 static int g_fail = 0;
@@ -200,7 +200,7 @@ static void test_experts(PfCtx &c, int force_rows, int n, int E, uint64_t seed) 
     memcpy(wt.contents, b.wt.data(), Q * 4);
     id<MTLBuffer> off = pf_buf(c, ne * 8);
     for (int e = 0; e < ne; e++) ((uint64_t *)off.contents)[e] = (uint64_t)b.expert[e] * slot;
-    id<MTLBuffer> xg = pf_buf(c, (size_t)(Q + 256) * D * 2), mid = pf_buf(c, (size_t)Q * I * 4), gub = pf_buf(c, (size_t)Q * I * 8), midq = pf_buf(c, (size_t)(Q + 256) * I * 2),
+    id<MTLBuffer> xg = pf_buf(c, (size_t)(Q + 256) * D * 2), mid = pf_buf(c, (size_t)Q * I * 4), gub = pf_buf(c, (size_t)Q * I * 4), midq = pf_buf(c, (size_t)(Q + 256) * I * 2),
                   eo = pf_buf(c, (size_t)n * topk * D * 2);
     PfExperts ex;
     ex.xg = {xg, 0}, ex.slots = {slots, 0}, ex.off = {off, 0}, ex.q0 = {q0, 0}, ex.cnt = {cnt, 0}, ex.yi = {yi, 0}, ex.wt = {wt, 0};

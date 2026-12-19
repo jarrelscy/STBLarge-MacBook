@@ -216,7 +216,7 @@ inline void exp_body(device const bfloat *xin, device const uchar *slots, device
         const auto idx = cT.get_multidimensional_index(i);  // [0] column, [1] row
         const int m = m0 + idx[1], n = n0 + idx[0];
         if (m >= rows) continue;
-        if (MODE == 0) ((device float *)out)[(size_t)(qa + m) * Nout + n] = bf16r(cT[i]);
+        if (MODE == 0) ((device bfloat *)out)[(size_t)(qa + m) * Nout + n] = bfloat(cT[i]);
         else ((device bfloat *)out)[(size_t)yi[qa + m] * Nout + n] = bfloat(cT[i]);
     }
 }
@@ -241,7 +241,7 @@ PF_EXP(pf_exp_dn_256x64, 1, 256, 64, 8)
 // SwiGLU with the clamps and the pair's routing weight, then act_quant of the result (the CUDA engine's k_pf_swiglu and
 // stbl_act_quant_fp8): mid = bf16(silu(min(g, L)) * clamp(u, -L, L) * wt[q]), g = gu[q][i], u = gu[q][I + i];
 // midq[q][i] = act_quant(mid) (BF16), mid itself into midf when p.z. One thread a value, a SIMD group 32 values of a row.
-kernel void pf_swiglu_quant(device const float *gu [[buffer(0)]], device const float *wt [[buffer(1)]], device bfloat *midq [[buffer(2)]],
+kernel void pf_swiglu_quant(device const bfloat *gu [[buffer(0)]], device const float *wt [[buffer(1)]], device bfloat *midq [[buffer(2)]],
                             device float *midf [[buffer(3)]], constant uint4 &p [[buffer(4)]],  // Q, I, write midf, limit (float bits)
                             uint i [[thread_position_in_grid]]) {
     const uint I = p.y, q = i / I, c = i % I;

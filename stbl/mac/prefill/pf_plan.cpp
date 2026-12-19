@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
-namespace stbl_mac {
+namespace stbl::mac::prefill {
 
 double pf_expected_distinct(double n, int E, int topk) { return E * (1.0 - std::pow(1.0 - (double)topk / E, n)); }
 
@@ -30,4 +30,4 @@ PfChunkCost pf_chunk_cost(const PfCostModel &m, double n) {
     return c;
 }
 
-}  // namespace stbl_mac
+}  // namespace stbl::mac::prefill

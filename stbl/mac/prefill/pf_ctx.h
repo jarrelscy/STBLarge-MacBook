@@ -11,7 +11,7 @@
 #include <string>
 #include <unordered_map>
 
-namespace stbl_mac {
+namespace stbl::mac::prefill {
 
 struct PfCtx {
     id<MTLDevice> dev = nil;
@@ -30,4 +30,4 @@ id<MTLComputePipelineState> pf_pipe(PfCtx &c, const std::string &name);
 // A shared-storage buffer of n bytes (n > 0).
 id<MTLBuffer> pf_buf(PfCtx &c, size_t n);
 
-}  // namespace stbl_mac
+}  // namespace stbl::mac::prefill

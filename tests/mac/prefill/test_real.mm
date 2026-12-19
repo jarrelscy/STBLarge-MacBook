@@ -4,7 +4,7 @@
 // act_quant'd where the engine quantizes them). Tolerances as tests/mac/prefill/test_prefill.mm. Skips (exit 0) when the
 // shard is not complete or core's safetensors reader is not there.
 //   test_real [layer (default 2)] [model dir]
-#include "prefill.h"
+#include "pf_kernels.h"
 #include "pf_ref.h"
 #include "safetensors.h"
 
@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-using namespace stbl_mac;
+using namespace stbl::mac::prefill;
 using namespace pfref;
 namespace st = stbl::mac::st;
 
@@ -124,7 +124,7 @@ static void experts(PfCtx &c, st::Model &m, int layer, int E, int n) {
     id<MTLBuffer> xi = ibuf(b.xi), yi = ibuf(b.yi), q0 = ibuf(b.q0), cnt = ibuf(b.cnt), itb = ibuf(items), wt = pf_buf(c, Q * 4), off = pf_buf(c, ne * 8);
     memcpy(wt.contents, b.wt.data(), Q * 4);
     for (int e = 0; e < ne; e++) ((uint64_t *)off.contents)[e] = (uint64_t)b.expert[e] * slot;
-    id<MTLBuffer> xg = pf_buf(c, (size_t)(Q + 256) * D * 2), gub = pf_buf(c, (size_t)Q * I * 8), mid = pf_buf(c, (size_t)Q * I * 4),
+    id<MTLBuffer> xg = pf_buf(c, (size_t)(Q + 256) * D * 2), gub = pf_buf(c, (size_t)Q * I * 4), mid = pf_buf(c, (size_t)Q * I * 4),
                   midq = pf_buf(c, (size_t)(Q + 256) * I * 2), eo = pf_buf(c, (size_t)n * topk * D * 2);
     ex.xg = {xg, 0}, ex.slots = {slots, 0}, ex.off = {off, 0}, ex.q0 = {q0, 0}, ex.cnt = {cnt, 0}, ex.yi = {yi, 0}, ex.wt = {wt, 0};
     ex.gu = {gub, 0}, ex.mid = {mid, 0}, ex.midq = {midq, 0}, ex.eo = {eo, 0}, ex.items = {itb, 0};
