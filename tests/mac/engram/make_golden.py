@@ -1,8 +1,8 @@
 """Golden Engram hashes from the official implementation (the checkpoint's inference/engram.py), for test_hash.
 
 usage: python make_golden.py CKPT META OUT.bin [SEED]
-Needs numpy, torch, sympy. The token map comes from the checkpoint's tokenizer.json through the official
-build_compressed_token_map when it is there, else from META (stbl/meta/*.engram, which ckpt_meta.py made with the
+Needs numpy, torch, sympy and tokenizers < 0.23 (1.0 dropped get_vocab_size). The token map comes from the
+checkpoint's tokenizer.json through the official build_compressed_token_map when it is there, else from META (stbl/meta/*.engram, which ckpt_meta.py made with the
 same function). The primes and multipliers are the official functions' (EngramLayout.from_args,
 compute_hash_multipliers) and are written too, so the test checks META's against them.
 

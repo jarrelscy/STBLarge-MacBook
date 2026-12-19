@@ -141,7 +141,7 @@ struct LayerWeights {
     id<MTLBuffer> qk;         // [4][5120] float: q_weight * k_weight (the official model uses only their product)
 };
 
-// Kernels, compiled at open (engram.metal, with the core's formats.metal.h) through the core's context.
+// Kernels, compiled at open (engram_metal.h, with the core's formats.metal.h) through the core's context.
 class Kernels {
 public:
     explicit Kernels(Ctx *c);
