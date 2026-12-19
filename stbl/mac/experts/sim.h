@@ -40,7 +40,8 @@ struct SsdModel {
   double expert_bytes = 18800640;
   // Time to read n experts with up to `readers` in flight.
   double read_ms(int n, int readers) const;
-  static SsdModel measured_m5max();  // this Mac's numbers (docs/mac/experts.md)
+  static SsdModel measured_m5max();         // this Mac, the cache reading the packed copy (docs/mac/experts.md)
+  static SsdModel measured_m5max_shards();  // this Mac, the cache reading the shards (aligned cover + move)
 };
 
 struct SimConfig {

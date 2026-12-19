@@ -52,6 +52,10 @@ void prefetch_stats(const Store *x, uint64_t out[4]);
 // guessed reads and keeps at most one demand piece (4 MiB) in flight. The engine calls hold(true) right before
 // engram::begin queues a token's rows and hold(false) at rows_ready. (Not in the engine's expected header yet.)
 void hold(Store *x, bool on);
+// Where the experts come from: "packed <dir>" (the packed copy, pack.h: one aligned read per expert) or
+// "shards <dir> (<why not packed>)". open() uses the packed copy at $STBL_MAC_EXPERTS_DIR or <checkpoint>.mac-experts
+// when every group file is valid, unless STBL_MAC_EXPERTS_PACK=0; STBL_MAC_EXPERTS_VERIFY=1 checks each read's CRC32C.
+const std::string &source(const Store *x);
 // For stbl_io_bytes / stbl_read_wait / stbl_blocking: bytes read from the SSD, seconds blocked in wait, waits that
 // blocked. (Not in the engine's expected header yet: docs/mac/experts.md, requests.)
 void io_stats(const Store *x, uint64_t *bytes, double *wait_s, uint64_t *blocking);

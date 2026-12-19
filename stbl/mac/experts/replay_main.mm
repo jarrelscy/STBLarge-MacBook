@@ -4,11 +4,14 @@
 //   cache_replay [--dir D] [--slots N] [--readers R] [--piece MiB] [--gpu-ms-layer MS] [--tokens T] [--warm T]
 //                [--trace FILE | synthetic options as expert_sim: --reuse --zipf --window --seed]
 //                [--guess-oracle P]   prefetch, one layer ahead, a fraction P of the next layer's true misses
+//                [--packed]           read from the packed copy (<checkpoint>.mac-experts) instead of the shards
+//                [--latency R]        instead of a trace: R timings each of 1, 2, 3, 4, 6, 12 misses at once
 //
 // Memory: slots x 18.8 MB of shared MTLBuffer (keep slots <= 1000 for < 20 GB).
 #import <Metal/Metal.h>
 
 #include "cache.h"
+#include "pack.h"
 #include "sim.h"
 
 #include <chrono>
@@ -17,6 +20,7 @@
 #include <random>
 #include <string>
 #include <sys/mman.h>
+#include <algorithm>
 #include <thread>
 
 using namespace stbl::mac::experts;
@@ -60,6 +64,8 @@ int main(int argc, char** argv) {
     sp.window = 128;
     int warm = 100;
     double gpu_ms_layer = 0, oracle = 0;
+    bool packed = false;
+    int latency = 0;
     for (int i = 1; i < argc; ++i) {
       std::string a = argv[i];
       const char* v = i + 1 < argc ? argv[i + 1] : "0";
@@ -76,6 +82,8 @@ int main(int argc, char** argv) {
       else if (a == "--window") { sp.window = atoi(v); ++i; }
       else if (a == "--seed") { sp.seed = strtoull(v, 0, 10); ++i; }
       else if (a == "--guess-oracle") { oracle = atof(v); ++i; }
+      else if (a == "--packed") packed = true;
+      else if (a == "--latency") { latency = atoi(v); ++i; }
       else { fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     }
     CheckpointMap m = scan_checkpoint(dir);
@@ -92,9 +100,46 @@ int main(int argc, char** argv) {
     }
     printf("checkpoint: %d complete layers; %.1f%% of sampled expert pages in the buffer cache before the run\n",
            m.complete_layers(), 100 * cached_fraction(m));
-    ShardSource src(m, true);
-    auto c = ExpertCache::create(cfg, &src, &err);
+    std::unique_ptr<ExpertSource> src;
+    if (packed) {
+      auto ps = std::make_unique<PackedSource>();
+      std::vector<int> per;
+      for (int g = 0; g < kLayers; ++g) per.push_back(kExperts);
+      if (!ps->open(default_pack_dir(dir), per, true, &err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
+      src = std::move(ps);
+    } else {
+      src = std::make_unique<ShardSource>(m, true);
+    }
+    printf("source: %s\n", packed ? "packed copy" : "shards");
+    cfg.max_layers = kLayers;
+    auto c = ExpertCache::create(cfg, src.get(), &err);
     if (!c) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    if (latency > 0) {
+      // Miss latency: acquire + wait of n experts no slot holds (random layer, distinct ids), idle otherwise.
+      std::mt19937 lr(17);
+      for (int n : {1, 2, 3, 4, 6, 12}) {
+        std::vector<double> ms;
+        for (int rep = 0; rep < latency; ++rep) {
+          int layer = lr() % kLayers;
+          std::vector<int> ids;
+          while ((int)ids.size() < n) {
+            int e = lr() % kExperts;
+            if (!c->cached(layer, e) && std::find(ids.begin(), ids.end(), e) == ids.end()) ids.push_back(e);
+          }
+          double a = now_ms();
+          Lease le = c->acquire(layer, ids.data(), n);
+          if (!c->wait(le)) { fprintf(stderr, "read failed\n"); return 1; }
+          ms.push_back(now_ms() - a);
+          c->release(le);
+        }
+        std::sort(ms.begin(), ms.end());
+        printf("latency: %2d misses at once: p50 %.2f ms  p90 %.2f ms  p99 %.2f ms  (%.2f ms per expert at p50)\n", n,
+               ms[ms.size() / 2], ms[ms.size() * 9 / 10], ms[std::min(ms.size() - 1, ms.size() * 99 / 100)],
+               ms[ms.size() / 2] / n);
+      }
+      printf("cache: %s\n", c->stats().str().c_str());
+      return 0;
+    }
     std::mt19937 rng(9);
     double wait_ms = 0, t_start = 0;
     uint64_t miss0 = 0, bytes0 = 0;

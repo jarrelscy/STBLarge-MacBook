@@ -41,6 +41,7 @@ struct CacheConfig {
   int hold_inflight = 1;                   // while held (hold_guesses): demand pieces in flight at most, no guesses
   uint64_t piece_bytes = 4ull << 20;       // reads are split into pieces of at most this size
   bool nocache = true;                     // F_NOCACHE on the shard files (no second copy in the buffer cache)
+  bool verify_crc = false;                 // check each filled slot against the source's CRC32C (when it has one)
   bool aligned_reads = true;               // read 4 KiB-aligned ranges and move into place (see layout.h)
   int max_layers = kLayers + 3;            // backbone + the mtp (DSpark) layers
   int max_experts = kExperts;
@@ -71,8 +72,8 @@ struct CacheStats {
   uint64_t guess_late = 0;                          // routed guesses still reading at acquire (counted in misses)
   uint64_t guesses = 0, guess_cancelled = 0, guess_abandoned = 0, guess_demoted = 0;
   uint64_t evictions = 0;
-  uint64_t bytes_read = 0, pieces_read = 0, read_errors = 0;
-  double move_seconds = 0;                          // time spent moving aligned reads into place (reader threads)
+  uint64_t bytes_read = 0, pieces_read = 0, read_errors = 0, crc_errors = 0;
+  double move_seconds = 0;  // reader threads moving aligned reads into place and checking CRCs (verify_crc)
   double wait_seconds = 0;                          // time blocked in wait()
   uint64_t waits = 0, waits_blocked = 0;
   std::string str() const;
@@ -85,6 +86,8 @@ class ExpertSource {
   // The reads that fill the slot for (layer, expert); empty if the expert is unknown.
   virtual std::vector<Extent> extents(int layer, int expert) const = 0;
   virtual int fd(int file) const = 0;
+  // CRC32C of the slot's kSlotBytes once filled (0: not known; the packed copy knows it).
+  virtual uint32_t crc(int layer, int expert) const { return 0; }
 };
 
 class ShardSource : public ExpertSource {

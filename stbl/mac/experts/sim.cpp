@@ -98,12 +98,19 @@ double SsdModel::read_ms(int n, int readers) const {
 }
 
 SsdModel SsdModel::measured_m5max() {
-  // This Mac's internal SSD (M5 Max, 4 TB), F_NOCACHE pread at 4 KiB-aligned random offsets into a shared
-  // MTLBuffer, 0% of the file in the buffer cache (docs/mac/experts.md, "SSD"). The cache reads an expert as ~5
-  // pieces of 4 MiB on its reader threads, so one expert alone already has several reads in flight: 4 MiB pieces
-  // gave 13.1 GB/s with 2 in flight, 13.7 with 4, 13.8 with 8, 13.9 with 16.
+  // The cache's own miss latency on this Mac, reading the packed copy (pack.h; one aligned F_NOCACHE read per expert,
+  // 4 readers x 4 MiB pieces), from `cache_replay --packed --latency`: n experts missing at once took 1.95 ms (n = 1),
+  // 3.3 ms (2), 4.4 ms (3), 5.7 ms (4), 8.5 ms (6), 16.8 ms (12), i.e. 13.2 GB/s from 3 on. docs/mac/experts.md.
   SsdModel m;
-  m.gbps = {13.1, 13.6, 13.7, 13.8};
+  m.gbps = {9.64, 11.4, 13.0, 13.2};
+  return m;
+}
+
+SsdModel SsdModel::measured_m5max_shards() {
+  // The same reading the shards (two misaligned extents: aligned cover + move): 3.12 ms (1), 4.86 ms (2), 4.26 ms
+  // (3), 5.7 ms (4), 8.3 ms (6), 15.7 ms (12); ~26% of the shards' pages were in the buffer cache during it.
+  SsdModel m;
+  m.gbps = {6.03, 7.74, 13.2, 13.2};
   return m;
 }
 
