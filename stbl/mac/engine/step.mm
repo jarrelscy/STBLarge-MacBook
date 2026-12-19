@@ -147,8 +147,11 @@ struct Forward {
             static const int skip = getenv("STBL_MAC_SPEC_SKIP") ? atoi(getenv("STBL_MAC_SPEC_SKIP")) : 0;  // debugging: 1 Engram, 2 attention
             if (!(skip & 1) && engram::has(md.engram, t)) engram::apply(md.engram, k, t, g, n);
             block::attn_in(md.block, k, t, g, n);
-            if (!(skip & 2))
+            if (!(skip & 2)) {
+                attn_set_skip(attn::core(md.attn), (skip >> 2) & 3);  // debugging: 4 the compressor, 8 the candidate blocks
                 attn_encode(attn::core(md.attn), step_encoder(k), t, pos0, n, g.xn, 0, g.sub, 0, block::spec_fp8_input(md.block), 0);
+                attn_set_skip(attn::core(md.attn), 0);
+            }
             block::attn_out(md.block, k, t, g, n);
             block::guess(md.block, k, t, g, n, m->sroute, m->spec_top);
             block::use_spec(md.block, false);
@@ -268,6 +271,8 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits, int *next) 
     if (n < 1 || n > kMaxPos) throw std::runtime_error("bad position count");
     if (m->pos + n > m->ctx) throw std::runtime_error("context full");
     const auto t0 = clk::now();
+    const double p_hw = m->host_wait_s, p_sp = m->spec_s, p_rw = m->read_wait_s;
+    clk::time_point t_loop_end;
     if (const char *dd = getenv("STBL_MAC_DUMP"); dd && *dd) {  // the debugging path: stage by stage, then the head as below
         m->batch_pos0 = m->pos, m->batch_n = n;
         memcpy(buf_ptr(m->acts.tokens), tokens, sizeof(int) * n);
@@ -354,6 +359,7 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits, int *next) 
                 if (ci < f.chunks) f.encode(ci);
             }
         }
+        t_loop_end = clk::now();
         for (Step &k : f.cmds) step_wait(k);  // throws with the command buffer's error
         if (!f.stub.empty()) {
             if (f.signaled >= 0) experts::release(md.experts, f.signaled);
@@ -396,6 +402,11 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits, int *next) 
     m->pos += n;
     m->forwards++;
     m->tsum[0] += since(t0);
+    if (n >= 1 && n <= 16) {
+        double *p = m->prof[n];
+        p[0] += 1, p[1] += since(t0), p[2] += m->host_wait_s - p_hw, p[3] += m->spec_s - p_sp, p[4] += m->read_wait_s - p_rw;
+        p[5] += since(t_loop_end);
+    }
 }
 
 void rollback(stbl_model *m, int keep) {

@@ -412,6 +412,11 @@ def run(out_path, name, bench, lib_path, tokens=0):
                 ref_keep.append(int(f[1]))
         os.environ["STBL_CONF_FORCE"] = ",".join(force)
     rnd = 0
+    # SUITE_FORCE_ND=<an earlier run's json> (measuring): each round verifies as many drafts as that run's round did, so two
+    # builds whose drafts and verify agree go through the same rounds and must give the same tokens
+    force_nd = None
+    if os.environ.get("SUITE_FORCE_ND"):
+        force_nd = [p[0] for p in json.load(open(os.environ["SUITE_FORCE_ND"]))["turns"][0]["passes_log"]]
     machine = machine_state()  # 机器状态（载入阶段，不进计时）：开机时长、开机以来测速进程数、载入前的空闲块；引擎载入末尾量读速
     os.environ.setdefault("STBL_BW_PROBE", "2")
     err = ctypes.create_string_buffer(512)
@@ -495,6 +500,8 @@ def run(out_path, name, bench, lib_path, tokens=0):
                 t2 = time.time()
                 draft_avg = 0.9 * draft_avg + 0.1 * (t2 - t1)
                 n_d = drafts_to_verify(list(conf)[:nb], cost, draft_avg)
+                if force_nd is not None:  # SUITE_FORCE_ND (measuring): the verify counts of an earlier run's SUITE_PASSES rounds
+                    n_d = min(force_nd[rnd] if rnd < len(force_nd) else n_d, nb)
             ld, lt = ctypes.c_int(0), ctypes.c_int(-1)  # 这一轮挂的叶子：验证 [token, 草稿, 叶子]
             leaf = lazy and not nospec and has_leaf and lib.stbl_draft_leaf(m, ctypes.byref(ld), ctypes.byref(lt)) == 1
             buf, g = step_n([out[-1]] + list(d)[:n_d] + ([lt.value] if leaf else []))

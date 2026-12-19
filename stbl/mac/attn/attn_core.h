@@ -78,6 +78,7 @@ void attn_encode(AttnModule *m, id<MTLComputeCommandEncoder> enc, int layer, int
 // position before being written again, so going back to pos needs no copy: the next call just passes pos. This
 // records it and checks that the caller's positions agree.
 void attn_rollback(AttnModule *m, int pos);
+void attn_set_skip(AttnModule *m, int bits);  // debugging: 1 skips the compressor, 2 the candidate blocks
 // The caches hold positions 0 .. pos - 1 (written by the prefill, or garbage for a timing run): the next call may start
 // at pos.
 void attn_set_filled(AttnModule *m, int pos);

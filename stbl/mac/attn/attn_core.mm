@@ -116,6 +116,7 @@ struct AttnModule {
     // scratch [max_rows][...]
     id<MTLBuffer> xq, qkv, qr, qrq, q, ckg, lat, ik, iq, iw, iscore, picks, keep, asc, o, low, lowq;
     size_t kv_off = 0, cg_off = 0;  // kvs after qa in qkv; cg after ck in ckg (one output buffer for gemv_multi)
+    int skip_writes = 0;  // attn_set_skip (debugging the engine's stall-time guess): 1 the compressor, 2 the candidate blocks
     stbl::mac::linear::Linear lin;
     id<MTLBuffer> tk_hist, tk_sel, tk_cnt;
     id<MTLBuffer> apart, aden;  // attention: [rows][4][heads][head_dim] partial sums, [rows][heads] denominators  // top-k: [rows][65536] histogram (kept zero), [rows][2] threshold, chunk counts
@@ -263,6 +264,8 @@ void attn_state_ring(AttnModule *m, int layer, id<MTLBuffer> *kv, id<MTLBuffer> 
 const AttnConfig &attn_config(const AttnModule *m) { return m->c; }
 int attn_max_ctx(const AttnModule *m) { return m->max_ctx; }
 int attn_held(const AttnModule *m, int layer) { return m->L.at(layer).next_pos; }
+
+void attn_set_skip(AttnModule *m, int bits) { m->skip_writes = bits; }
 
 void attn_rollback(AttnModule *m, int pos) {
     for (auto &l : m->L) l.next_pos = std::min(l.next_pos, pos);
@@ -502,7 +505,7 @@ void attn_encode(AttnModule *m, id<MTLComputeCommandEncoder> e, int il, int pos,
     attn_rope_quant(m, e, m->q, ratio, c.heads, hd, pos, 0, 0, QM_NONE, ST_INPLACE, nil, 0, 0, n, nullptr, false);
 
     if (ratio) {
-        if (kv_src) {  // Compressor: the latent of every completed group, before RoPE, in lat; RoPE + FP4 into the cache
+        if (kv_src && !(m->skip_writes & 1)) {  // Compressor: the latent of every completed group, before RoPE, in lat; RoPE + FP4 into the cache
             if (ratio > 1)
                 attn_linear2(m, e, w.c_wkv, AttnTensor{}, hd, w.c_wgate, AttnTensor{}, hd, c.hidden, B(x, x_off), c.hidden,
                              B(m->ckg), hd, B(m->ckg, m->cg_off), hd, n, false);
@@ -533,7 +536,7 @@ void attn_encode(AttnModule *m, id<MTLComputeCommandEncoder> e, int il, int pos,
             attn_linear(m, e, w.i_proj, AttnTensor{}, c.idx_heads, c.hidden, 1, B(x, x_off), c.hidden, B(m->iw), c.idx_heads, n, true);
             if ((pos + n) / ratio > 0) {
                 attn_index_score(m, e, m->iq, own.idxk, m->iw, m->iscore, m->sstride, pos, ratio, n);
-                if (il == c.cand_layer) attn_cand_blocks(m, e, m->iscore, m->sstride, m->keep, m->kstride, pos, ratio, n);
+                if (il == c.cand_layer && !(m->skip_writes & 2)) attn_cand_blocks(m, e, m->iscore, m->sstride, m->keep, m->kstride, pos, ratio, n);
                 attn_index_topk(m, e, m->iscore, m->sstride, m->keep, m->kstride, c.cand_layer >= 0 && il > c.cand_layer,
                                 m->picks, c.index_topk, pos, ratio, n);
             }

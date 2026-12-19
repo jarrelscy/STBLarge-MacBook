@@ -143,6 +143,11 @@ int64_t cache_bytes(stbl_model *m, int ctx, int expert_slots) {
     double cache = std::min(cap - fixed - head, ws - fixed - 0.5 * kGiB);
     if (const char *mx = getenv("STBL_CACHE_MAX_GIB"); mx && *mx) cache = std::min(cache, atof(mx) * kGiB);
     cache = std::max(cache, 0.0);
+    if (getenv("STBL_MAC_PROFILE"))
+        fprintf(stderr, "stbl: memory: fixed = block %.2f + attention %.2f + attention caches %.2f + Engram %.2f + drafter %.2f + "
+                "activations %.2f GiB\n", block::resident_bytes(md.block) / kGiB, attn::resident_bytes(md.attn) / kGiB,
+                attn::cache_bytes(md.attn) / kGiB, (md.engram ? engram::resident_bytes(md.engram) : 0) / kGiB,
+                (md.dspark ? dspark::resident_bytes(md.dspark) : 0) / kGiB, acts / kGiB);
     fprintf(stderr, "stbl: memory: cap %.1f GiB (STBL_MEM_CAP_GIB), fixed %.1f GiB, headroom and reserve %.1f GiB, GPU working set "
             "%.1f GiB: expert cache %.1f GiB\n", cap / kGiB, fixed / kGiB, head / kGiB, ws / kGiB, cache / kGiB);
     if (ws > 0 && ws - fixed - 0.5 * kGiB < cap - fixed - head)
@@ -569,7 +574,7 @@ int stbl_block_test(stbl_model *m, int, int, int, const float *, const float *, 
 // The host's seconds: forward (whole), waits for the GPU's routing, waits for expert reads; the rest of the 9 sections 0.
 int stbl_timing(const stbl_model *m, double *sec, int n) {
     double v[9] = {};
-    if (m) v[0] = m->tsum[0], v[3] = m->host_wait_s, v[4] = m->read_wait_s;
+    if (m) v[0] = m->tsum[0], v[3] = m->host_wait_s, v[4] = m->read_wait_s, v[5] = m->spec_s, v[6] = (double)m->spec_runs;
     for (int i = 0; i < n && i < 9; i++) sec[i] = v[i];
     return 9;
 }
@@ -591,6 +596,27 @@ int stbl_cluster_serve(stbl_model *m, const char *, int) { return unsupported(m,
 
 void stbl_close(stbl_model *m) {
     if (!m) return;
+    if (getenv("STBL_MAC_PROFILE")) {
+        fprintf(stderr, "stbl: profile: rows forwards | ms per forward: all, wait for routing, guess, reads, after the layers, rest\n");
+        for (int n = 1; n <= 16; n++) {
+            const double *p = m->prof[n];
+            if (p[0] < 1) continue;
+            const double k = 1e3 / p[0];
+            fprintf(stderr, "stbl: profile: %2d %6.0f | %7.2f %7.2f %7.2f %7.2f %7.2f %7.2f\n", n, p[0], p[1] * k, p[2] * k, p[3] * k,
+                    p[4] * k, p[5] * k, (p[1] - p[2] - p[3] - p[4] - p[5]) * k);
+        }
+        if (m->mods.experts) {
+            uint64_t h = 0, mi = 0, g[4] = {}, by = 0, bl = 0;
+            double ws = 0;
+            stbl::mac::experts::stats(m->mods.experts, &h, &mi);
+            stbl::mac::experts::prefetch_stats(m->mods.experts, g);
+            stbl::mac::experts::io_stats(m->mods.experts, &by, &ws, &bl);
+            fprintf(stderr, "stbl: profile: lookups hit %llu missed %llu | guesses read %llu, routed and landed %llu, routed but late %llu, "
+                    "not routed %llu | %.1f GB read; stall-time guesses %llu runs, %llu experts\n", (unsigned long long)h,
+                    (unsigned long long)mi, (unsigned long long)g[0], (unsigned long long)g[1], (unsigned long long)g[2],
+                    (unsigned long long)g[3], by / 1e9, (unsigned long long)m->spec_runs, (unsigned long long)m->spec_guesses);
+        }
+    }
     try {
         free_all(m);
     } catch (const std::exception &e) {

@@ -72,6 +72,8 @@ struct stbl_model {
     double tsum[9] = {};
     uint64_t forwards = 0, layer_waits = 0, miss_layers = 0;
     double host_wait_s = 0, read_wait_s = 0;
+    // STBL_MAC_PROFILE: per row count n (1..16), forwards, seconds in all, waiting for R, the guess, reads, after the layers
+    double prof[17][6] = {};
 };
 
 namespace stbl::mac {
