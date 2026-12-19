@@ -63,6 +63,27 @@ a row are contiguous, and rows are `stride` floats apart.
 - `Cfg` overrides a kernel configuration (`bench_linear tune` explores them). `pick()` / `resolve()` show the built-in
   choice for a shape.
 
+### Drop-in for attn's `attn_linear` and block's matrix-vector kernels
+
+attn and block asked for this (their notes: their own kernels re-read activations per weight row, so 8 rows cost
+2.2x to 5x one row). Every attention and block shape of the checkpoint is covered and measured below. Each weight is
+read once for all rows: by the row-dot kernel at 1-2 rows, by the simdgroup-matrix kernel at 3-16.
+
+| Caller's matrix | Call |
+|---|---|
+| wq_a [1,280 x 5,120] + wkv [512 x 5,120] (same input) | `gemv_multi(enc, {wq_a, wkv}, {y_q, y_kv}, ..., x = the FP8-quantized attn_norm output, round_bf16 = true)` |
+| wq_b [32,768 x 1,280] (64 heads x 512), indexer wq_b [4,096 x 1,280] | `gemv(...)`, `round_bf16 = true` |
+| wo_a, 8 groups of [1,024 x 4,096] | `gemv_grouped(enc, wo_a, 1024, 4096, x = o [n][8][4096] quantized, x_stride 32768, ...)`, `round_bf16 = true` |
+| wo_b [5,120 x 8,192] | `gemv(...)`, `round_bf16 = true` |
+| compressor wkv + wgate (BF16 [512 x 5,120]), indexer weights_proj, wk (BF16) | `gemv_multi` / `gemv`, `round_bf16 = false` (the official code runs them in FP32) |
+| router gate (BF16 [384 x 5,120]) | `gemv(..., round_bf16 = false)` |
+| shared expert | `shared_gate_up(..., scratch)` then `gemv(w2, mid, round_bf16 = true)` |
+| head (BF16 [129,280 x 5,120]) | `gemv(..., round_bf16 = false)`; 1 row 2.3 ms, 16 rows 2.7 ms (block's own: 2.5 / 6.2 ms) |
+
+Inputs to FP8 matrices must be the official `act_quant` values (block's `fp8_input` already gives them). `Matrix` takes the
+tensor's codes and scales as `Buf`s (buffer + byte offset), so a shard's mmap wrapped once by `ctx_wrap` works without
+copies.
+
 Weights may be only 8-byte aligned, as a shard's mmap gives them: the kernels' 16-byte loads return the same bits at an
 8-byte offset (tested). k must be a multiple of 32. The simdgroup-matrix kernels need k % 64 (FP8, BF16) or k % 128 (FP4),
 and other shapes fall back to the row-dot kernel. Every shape of the checkpoint fits.
@@ -125,11 +146,81 @@ passes. The roundings are checked bit for bit against the same operations applie
 (BF16 outputs, FP8 act quant, SwiGLU). For the SwiGLU, up to 0.1% of values may sit one FP8 step off, where `exp` differs
 by an ulp between the CPU and the GPU; none have so far.
 
-TEST_RESULTS
+`make test` runs three programs, 142 checks, all passing (2026-12-19):
+
+- `test_linear`, synthetic data at the model's shapes:
+  - Every FP8 E4M3 code (all 256) at three scales, and every FP4 code byte (both nibbles) at three scales, decoded exactly.
+  - `act_quant_fp8` bit-exact against the CPU over magnitudes 0 to 1e3, and idempotent (re-quantizing block's
+    `fp8_input` changes nothing).
+  - GEMV for 1, 2, 3, 5, 6, 8, 12 and 16 rows on wq_a, wq_b, wkv, wo_b, shared w1/w2, ragged rows (100 x 160), the
+    grouped wo_a, the BF16 router and head (rows sampled), F32, and FP4 at both expert shapes. Largest error / bound: 0.08.
+  - `gemv_multi` bit-identical to separate calls; weights at an 8-byte offset bit-identical to aligned ones.
+  - Routed experts at decode (1 x top 6) and verify (6 and 16 x top 6) over 12 slots, in both slot layouts. 20% of the
+    sums go past the 10.0 clamp, so the clamps are exercised. The SwiGLU+quant output matches the reference
+    recomputation from the kernel's own sums at 0 differences.
+  - The shared expert, fused and through scratch.
+- `test_routed`: `linear::routed` through core's `Step` and the engine's `Acts` / `Route` (the shared copies of their
+  headers) for 1, 2, 3, 6 and 8 positions, two passes. Every row is bit-identical to the direct kernels run on that
+  pair alone, and no foreign value is written. Up to 36 jobs, 11 of them with 3+ columns.
+- `test_real`, on the checkpoint's own tensors (all 48 shards present), layer 2: wq_a, wq_b, wkv, wo_a (grouped),
+  wo_b, compressor wkv / wgate (BF16), indexer wq_b / weights_proj / wk, router, shared w1 / w2, the head, mtp.0
+  main_proj [5,120 x 15,360], and routed experts {0, 7, 42, 133, 256, 383} read into slots as two preads each (which
+  also checks the layout claim). Inputs are random FP8-quantized activations. Max error relative to sum |terms|: 1e-8 to
+  5e-8 for FP8 / FP4, up to 2.7e-7 for BF16 at 6 rows. The down projections show 8e-4: that is the BF16 rounding of
+  the output, which is allowed for separately.
 
 ## Measured (M5 Max, 40-core GPU)
 
-BENCH_RESULTS
+Peak read bandwidth: the probe kernels (`lin_bw_read*`, 2 GiB) give 506-575 GB/s depending on the run. The fastest
+stream seen is the BF16 head GEMV, 1,323.8 MB in 2,292.5 us = **577 GB/s**, measured on an idle GPU. Percentages below
+are against 577 GB/s.
+
+**Other modules' jobs were running on this GPU for most of the session** (test_prefill, the CPU reference, and others):
+consecutive runs of one cell differ by up to 1.8x. Each cell below is the fastest of 3 to 5 runs (each run: the best of 5
+command buffers of 4 to 60 serial calls on weights rotated over >= 512 MiB, so every call reads DRAM). Configurations
+are the current defaults. `make bench` reproduces it (`LIN_BENCH_ROUNDS=n`; it waits for an idle GPU first).
+
+us per call (% of 577 GB/s), n = input rows:
+
+| Kernel (weights + scales per call) | MB | n=1 | n=2 | n=4 | n=6 | n=8 | n=12 | n=16 |
+|---|---|---|---|---|---|---|---|---|
+| wq_a fp8 [1280 x 5120] | 6.56 | 14.6 (78%) | 16.1 (71%) | 16.8 (68%) | 16.5 (69%) | 16.9 (67%) | 29.2 (39%) | 30.0 (38%) |
+| wq_b fp8 [32768 x 1280] | 41.98 | 74.3 (98%) | 86.8 (84%) | 81.7 (89%) | 81.8 (89%) | 83.6 (87%) | 149.1 (49%) | 151.0 (48%) |
+| wkv fp8 [512 x 5120] | 2.62 | 6.7 (68%) | 8.4 (54%) | 9.8 (46%) | 10.1 (45%) | 10.3 (44%) | 17.5 (26%) | 17.9 (25%) |
+| wo_a fp8 grouped [8 x 1024 x 4096] | 33.59 | 61.3 (95%) | 66.1 (88%) | 71.8 (81%) | 75.5 (77%) | 81.3 (72%) | 142.2 (41%) | 144.1 (40%) |
+| wo_b fp8 [5120 x 8192] | 41.98 | 77.2 (94%) | 84.0 (87%) | 87.3 (83%) | 88.2 (82%) | 93.6 (78%) | 157.4 (46%) | 158.1 (46%) |
+| shared w2 fp8 [5120 x 2304] | 11.81 | 23.5 (87%) | 26.3 (78%) | 29.2 (70%) | 29.3 (70%) | 29.3 (70%) | 56.9 (36%) | 57.3 (36%) |
+| shared gate+up fp8 [2 x 2304 x 5120], fused | 23.62 | 52.7 (78%) | 56.9 (72%) | 69.6 (59%) | 69.7 (59%) | 70.0 (58%) | 137.0 (30%) | 138.0 (30%) |
+| shared gate+up fp8, scratch path | 23.62 | 54.4 (75%) | 60.1 (68%) | 60.1 (68%) | 60.1 (68%) | 59.4 (69%) | 121.6 (34%) | 125.9 (33%) |
+| router bf16 [384 x 5120] | 3.93 | 9.1 (75%) | 10.6 (64%) | 10.4 (65%) | 10.6 (64%) | 10.8 (63%) | 19.8 (34%) | 17.3 (39%) |
+| head bf16 [129280 x 5120] | 1323.83 | 2292.5 (100%) | 2301.3 (100%) | 2313.2 (99%) | 2328.4 (99%) | 2379.7 (96%) | 2540.7 (90%) | 2677.8 (86%) |
+| routed gate+up fp4, 6 experts x [2 x 2304 x 5120] | 75.20 | 149.9 (87%) | 189.5 (69%) | 211.9 (62%) | 219.6 (59%) | 222.6 (59%) | 585.4 (22%) | 601.2 (22%) |
+| routed down fp4, 6 experts x [5120 x 2304] | 37.60 | 82.6 (79%) | 92.3 (71%) | 100.1 (65%) | 105.7 (62%) | 123.1 (53%) | 292.6 (22%) | 305.9 (21%) |
+
+The routed rows give every one of the 6 experts all n columns: the worst case, which a real verify rarely reaches.
+
+Small matrices (wkv, wq_a, router) sit at 45-78% because a dispatch costs a few us whatever its size: merge them with
+`gemv_multi`.
+
+Per layer at decode, attention's projections take 235 us (40 layers: 9.4 ms; attn's own kernels: 15.3 ms) and 286 us at
+8 rows (11.4 ms; attn's own: 33 ms). The shared expert takes 76 us at 1 row and 89 us at 8.
+
+`routed` as the engine calls it (both passes, gate/up and down, the GPU-built jobs; pass 1 empty costs 2.7 us). Bytes are
+the distinct experts read x 18.8 MB, positions overlapping as drafts do:
+
+| Hits | Positions | Expert reads | us per layer | GB/s | % of 577 |
+|---|---|---|---|---|---|
+| 100% | 1 | 6 | 282 | 400 | 69% |
+| 100% | 3 | 17 | 750 | 426 | 74% |
+| 100% | 6 | 21 | 985 | 401 | 69% |
+| 100% | 8 | 28 | 1,286 | 409 | 71% |
+| 70% | 1 | 6 | 267 | 422 | 73% |
+| 70% | 3 | 17 | 713 | 448 | 78% |
+| 70% | 6 | 25 | 1,156 | 423 | 73% |
+| 70% | 8 | 33 | 1,548 | 401 | 70% |
+
+Decode's routed experts take about 0.27 ms per layer, 10.8 ms per token over 40 layers, of a 45 ms budget at
+22.2 tok/s. A 6-position verify takes about 1.0-1.2 ms per layer.
 
 ## Resident bytes
 
@@ -138,7 +229,7 @@ None of the weights (they belong to the callers). `routed` keeps about 2.8 MB of
 
 ## Not done
 
-- FP4 experts at 3+ columns per expert, and dense matrices at 12-16 rows, reach 45-65% of bandwidth. FP4 is compute-bound
+- FP4 experts at 3+ columns per expert reach 53-65% of bandwidth (22% at 12-16), and dense matrices at 12-16 rows 25-49%. FP4 is compute-bound
   on the simdgroup MMA (7.5 TMAC/s), and the dense 12-16-row case has twice the MMA work per byte of the 8-row case. The
   M5's GPU neural accelerators (Metal 4 tensor ops, FP16 / INT8) could lift this. FP16 operands would be exact here only
   with a per-32-block rescale of the inputs, so it is not done.

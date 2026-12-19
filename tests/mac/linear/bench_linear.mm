@@ -198,7 +198,7 @@ int main(int argc, char **argv) {
         }
         // routed (the engine's call): n positions x top 6 over a pool of >= 512 MiB of slots, both passes (70% hits)
         struct RoutedCase {
-            int n;
+            int n, hitpct;
             double bytes;
             Buf w, hit, slot[8];  // slot: 8 rotations of the slot ids (41 apart) so that the reads come from DRAM
             int distinct;
@@ -212,9 +212,10 @@ int main(int argc, char **argv) {
             for (uint64_t j = 0; j < reb * rslots / 4; j++) p[j] = (uint32_t)(j * 2654435761u) & 0x77777777u;
             for (int i = 0; i < 8 * 5120; i++) d.ptr<float>(rxn)[i] = (float)((i % 13) - 6) * 0.125f;
             std::mt19937 g(7);
+            for (int hp : {100, 70})
             for (int n : {1, 3, 6, 8}) {
                 RoutedCase c;
-                c.n = n;
+                c.n = n, c.hitpct = hp;
                 c.w = d.buf(64 * 4), c.hit = d.buf(64 * 4);
                 for (auto &b : c.slot) b = d.buf(64 * 4);
                 std::set<int> uniq;
@@ -226,7 +227,7 @@ int main(int argc, char **argv) {
                         if (std::find(pick.begin(), pick.end(), e) == pick.end()) pick.push_back(e);
                     }
                     for (int k = 0; k < 6; k++) {
-                        d.ptr<float>(c.w)[j * 8 + k] = 0.2f, d.ptr<int>(c.hit)[j * 8 + k] = g() % 10 < 7;
+                        d.ptr<float>(c.w)[j * 8 + k] = 0.2f, d.ptr<int>(c.hit)[j * 8 + k] = (int)(g() % 100) < hp;
                         for (int v = 0; v < 8; v++) d.ptr<int>(c.slot[v])[j * 8 + k] = (pick[k] + 41 * v) % rslots;
                         uniq.insert(pick[k] * 2 + (d.ptr<int>(c.hit)[j * 8 + k] ? 0 : 1));
                     }
@@ -247,13 +248,42 @@ int main(int argc, char **argv) {
                        }
                    }) / reps;
         };
-        const std::vector<int> ncols = {1, 2, 4, 6, 8, 12, 16};
+        const std::vector<int> ncols = {1, 2, 4, 6, 8, 12, 16};  // the table's columns (tbest's order)
+        // rounds: the whole table this many times (LIN_BENCH_ROUNDS, default 3), each cell the fastest round: the GPU is
+        // shared with other processes whose bursts last seconds
+        const int rounds = getenv("LIN_BENCH_ROUNDS") ? std::max(1, atoi(getenv("LIN_BENCH_ROUNDS"))) : 3;
+        std::vector<double> rbest(rcases.size(), 1e30);
+        std::vector<std::vector<double>> tbest(cases.size(), std::vector<double>(7, 1e30));
+        if (!tune)
+            for (int round = 0; round < rounds; round++) {
+                if (round) wait_idle(60);
+                for (size_t i = 0; i < rcases.size(); i++) rbest[i] = std::min(rbest[i], run_routed(rcases[i], 20));
+                for (size_t ci = 0; ci < cases.size(); ci++) {
+                    if (only && !strstr(cases[ci].name.c_str(), only)) continue;
+                    for (int q = 0; q < 7; q++) {
+                        const int nc = (int[]){1, 2, 4, 6, 8, 12, 16}[q];
+                        const int reps = std::max(4, std::min(60, (int)(4e9 / cases[ci].bytes)));
+                        tbest[ci][q] = std::min(tbest[ci][q], time_case(d, cases[ci], nc, {}, reps));
+                    }
+                }
+                fprintf(stderr, "round %d done\n", round + 1);
+            }
+        if (!tune) {  // the reference bandwidth: the probe's, or a kernel's own stream when that is faster (the head's)
+            double best = 0;
+            for (size_t ci = 0; ci < cases.size(); ci++)
+                for (double t : tbest[ci])
+                    if (t < 1e29) best = std::max(best, cases[ci].bytes / t / 1e9);
+            printf("reference read bandwidth: %.1f GB/s (probe %.1f, fastest kernel stream %.1f); %d rounds, each cell the fastest\n\n",
+                   std::max(g_peak, best), g_peak, best, rounds);
+            g_peak = std::max(g_peak, best);
+        }
         if (!tune && (!only || strstr("routed", only))) {
-            printf("routed (both passes, 70%% hits; bytes = distinct experts read x 18.8 MB):\n");
-            for (auto &c : rcases) {
-                const double t = run_routed(c, 20);
-                printf("  %d pos x top6: %2d expert reads  %8.1f us  %6.0f GB/s (%3.0f%% of peak)\n", c.n, c.distinct, t * 1e6,
-                       c.bytes / t / 1e9, 100 * c.bytes / t / 1e9 / g_peak);
+            printf("routed (both passes; bytes = distinct experts read x 18.8 MB):\n");
+            for (size_t ri = 0; ri < rcases.size(); ri++) {
+                auto &c = rcases[ri];
+                const double t = rbest[ri];
+                printf("  %3d%% hits, %d pos x top6: %2d expert reads  %8.1f us  %6.0f GB/s (%3.0f%% of peak)\n", c.hitpct, c.n,
+                       c.distinct, t * 1e6, c.bytes / t / 1e9, 100 * c.bytes / t / 1e9 / g_peak);
             }
             printf("\n");
         }
@@ -261,13 +291,13 @@ int main(int argc, char **argv) {
             printf("%-42s %10s", "kernel (weights + scales per call)", "MB");
             for (int nc : ncols) printf("  %6s n=%-2d", "us", nc);
             printf("\n");
-            for (auto &c : cases) {
+            for (size_t ci = 0; ci < cases.size(); ci++) {
+                auto &c = cases[ci];
                 if (only && !strstr(c.name.c_str(), only)) continue;
                 printf("%-42s %10.2f", c.name.c_str(), c.bytes / 1e6);
                 std::string gbs;
-                for (int nc : ncols) {
-                    const int reps = std::max(4, std::min(60, (int)(4e9 / c.bytes)));
-                    const double t = time_case(d, c, nc, {}, reps);
+                for (int q = 0; q < 7; q++) {
+                    const double t = tbest[ci][q];
                     printf("  %9.1f", t * 1e6);
                     char b[32];
                     snprintf(b, sizeof b, "  %8.0f%%", 100 * c.bytes / t / 1e9 / g_peak);
