@@ -38,6 +38,9 @@ struct CacheConfig {
   uint32_t slots = 256;                    // number of expert slots (kSlotBytes each)
   uint64_t max_buffer_bytes = 16ull << 30;  // slots are spread over MTLBuffers of at most this size
   int readers = 4;                         // reader threads (4 pieces of 4 MiB in flight already reach the SSD's rate)
+  // guessed pieces in flight at most: one reader always free for a stalled layer's demand pieces (4 readers, 3 for
+  // guesses: forced rounds +0.1 to +1.3% on 7 samples, same tokens; 5 or 6 readers with 3 for guesses were flat)
+  int guess_readers = 3;
   int hold_inflight = 1;                   // while held (hold_guesses): demand pieces in flight at most, no guesses
   uint64_t piece_bytes = 4ull << 20;       // reads are split into pieces of at most this size
   bool nocache = true;                     // F_NOCACHE on the shard files (no second copy in the buffer cache)
@@ -216,6 +219,7 @@ class ExpertCache {
   bool stop_ = false;
   bool hold_ = false;
   int inflight_ = 0;
+  int guess_inflight_ = 0;  // pieces taken from the guess queue still being read
   std::vector<std::thread> readers_;
   CacheStats st_;
 };
