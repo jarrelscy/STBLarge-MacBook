@@ -153,6 +153,8 @@ void rollback(Engram *e, int pos) { e->r->reader().truncate(pos); }
 
 void reset(Engram *e) { e->r->reader().truncate(0); }
 
+int tickets(const Engram *e) { return e->r->outstanding(); }
+
 // state: "ENG1", u32 positions, then int32 compressed ids (-1: an image position)
 size_t state_bytes(const Engram *, int pos) { return 8 + (size_t)pos * 4; }
 

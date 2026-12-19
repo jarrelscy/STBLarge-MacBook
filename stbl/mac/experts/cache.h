@@ -150,6 +150,8 @@ class ExpertCache {
   int keys(uint64_t* out, int cap) const;
   CacheStats stats() const;
   void reset_stats();
+  // Slots pinned by a lease, slots reading (a debug check: between forwards no slot is pinned).
+  void pin_counts(int* pinned, int* reading) const;
   const CacheConfig& config() const { return cfg_; }
 
  private:

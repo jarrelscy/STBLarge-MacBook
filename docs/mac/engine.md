@@ -45,7 +45,7 @@ Required means the path fails without it. R: `stblarge run` / `serve`; P: `run.p
 | `stbl_draft_auto(m, token, ids, conf, a, s, draft_s)` | R P B | the dynamic-verification rule inside: drafts up to the last worth verifying | required; forwards to `dspark::draft` with the rule (core/spec.cu `draft`) |
 | `stbl_head_screen_mode(m)` | R B | 1: forwards without logits use the screened head | implemented: 1 only when block has the screening copy; else 0 and serve asks for full logits |
 | `stbl_top1(m, out)` | R B | top logit per position after a screened forward | implemented (from `acts.top`) |
-| `stbl_logit_at`, `stbl_sample_gpu`, `stbl_sample_logits` | R | screened-head extras; `stbl_sample_gpu(n=0)` returns the cap or -2 | -1 / -2 (serve then samples on the host from the full logits) |
+| `stbl_logit_at`, `stbl_sample_gpu`, `stbl_sample_logits` | R | screened-head extras; `stbl_sample_gpu(n=0)` returns the cap or -2 | -2 (serve then samples on the host, and takes `draft_accept_ratio`'s values, from the full logits) |
 | `stbl_reset(m)` | R | position 0, drafter calibration to priors | implemented |
 | `stbl_state_size/save/load` | R | the sequence's state in host memory (serve's sessions and prefix snapshots) | implemented: format `STBLMAC1` (attn, Engram, drafter sections; section "State") |
 | `stbl_cache_keys`, `stbl_cache_warm`, `stbl_cache_free_slots` | R B | the expert cache manifest, read back at the next start | forwarded to `experts::keys / warm / free_slots` |

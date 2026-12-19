@@ -131,8 +131,11 @@ SHAPE_ERRORS = (TypeError, AttributeError, KeyError, IndexError, OverflowError) 
 
 def parse_body(body):
     """A request body's JSON, read as UTF-8 (RFC 8259), a leading byte order mark ignored: not an encoding json.loads would
-    guess from the bytes. UnicodeDecodeError: not UTF-8; ValueError: not JSON."""
-    return json.loads(body.decode("utf-8-sig") if body else "{}")
+    guess from the bytes. UnicodeDecodeError: not UTF-8; ValueError: not JSON; UnicodeEncodeError: a string with a lone
+    surrogate escape (\\ud800), which no UTF-8 text holds (the tokenizer refuses it)."""
+    req = json.loads(body.decode("utf-8-sig") if body else "{}")
+    json.dumps(req, ensure_ascii=False).encode("utf-8")
+    return req
 
 
 MEDIA_TYPES = ("image", "image_url", "input_image", "video", "video_url", "audio", "audio_url", "input_audio")
@@ -764,6 +767,8 @@ class Stopper:
 
 
 class Engine:
+    cut = False  # a second SIGINT / SIGTERM: the request in progress ends at its next forward (Handler.alive)
+
     def __init__(self, a):
         self.E, self.tok = model_registry.Format(CKPT), Tok(CKPT)  # the model's chat format
         self.ids_lock = threading.Lock()  # native(): the model's own id encoder, one call at a time
@@ -838,6 +843,8 @@ class Engine:
         self.draft = dsp not in ("", "0")  # the draft head loaded (core/engine_load.cu: STBL_DSPARK set and not 0)
         self.lazy = bool(lib.stbl_draft_lazy(self.m))
         self.screen = lib.stbl_head_screen_mode(self.m) == 1
+        if self.logit_at is not None and self.logit_at(self.m, 0, None, None, None) == -2:  # a library that cannot (the Mac
+            self.logit_at = None  # engine): the lenient knob takes the full logits (light() was every such request's 500)
         self.sg_cap = self.sgpu(self.m, 0, None, 0, 0, 1.0, 0, None, None, None, None, None) if self.sgpu else -2
         if self.sg_cap > 0:  # stbl_sample_gpu's buffers: [8][cap] tokens, logits, uniforms
             self.sg_buf = (np.empty(8, np.int32), np.empty(8 * self.sg_cap, np.int32), np.empty(8 * self.sg_cap, np.float32),
@@ -1583,6 +1590,8 @@ class Engine:
         st["conversation_id"]: the session used."""
         check_calls(req["messages"])
         msgs, tools = self.placed(req["messages"]), req.get("tools") or None
+        if tools is not None and not (isinstance(tools, list) and all(isinstance(t, dict) for t in tools)):
+            raise ValueError("tools must be a list of tool objects")
         think = self.think_of(req)
         cap = self.cap_of(req)
         sampler = self.sampler_of(req, int(req.get("_choice") or 0))
@@ -1818,6 +1827,17 @@ class Engine:
         self.counters["warmed"] = done
         log(f"warm: read {done} experts of the manifest's {len(keys)} in {time.time() - t0:.1f}s")
 
+    def engine_idle(self):
+        """The Mac engine's state between forwards (stbl_mac_idle; {} with another library): nothing pinned or leased, at most
+        one Engram ticket, no draft round open, the sequence whole."""
+        f = getattr(self.lib, "stbl_mac_idle", None)
+        if f is None:
+            return {}
+        v = (ctypes.c_int64 * 7)()
+        f.argtypes, f.restype = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int], ctypes.c_int
+        f(self.m, v, 7)
+        return {"engine_idle": dict(zip(("pinned", "reading", "leases", "engram_tickets", "round_open", "seq_bad", "pos"), list(v)))}
+
     def stats(self):
         h, mi = self.misses()
         return {"model": MODEL, "ctx": self.ctx, "load_s": round(self.load_s, 1), "pos": self.pos(), "current": self.cur.sid if self.cur else None,
@@ -1827,13 +1847,24 @@ class Engine:
                 **({"message_checkpoints": sum(len(s.marks) for s in self.sessions.values()), "message_checkpoint_gap": self.mark_gap(),
                     "message_checkpoints_saved": self.mark_n[0], "message_checkpoints_used": self.mark_n[1]} if self.mark_on else {}),
                 **({"spill_mib": round(self.store.spill.used / 2**20, 1), **self.store.spill.counts} if self.store.spill else {}),
-                **{k: round(v, 3) if isinstance(v, float) else v for k, v in self.counters.items()}}
+                **{k: round(v, 3) if isinstance(v, float) else v for k, v in self.counters.items()}, **self.engine_idle()}
 
 
 def rss():
-    for line in open("/proc/self/status"):
-        if line.startswith("VmRSS:"):
-            return int(line.split()[1]) * 1024
+    """The server's resident bytes: VmRSS on Linux, the task's resident size on macOS (no /proc there: /metrics and
+    /v1/stbl/stats failed on every call), else 0."""
+    if sys.platform == "darwin":
+        libc = ctypes.CDLL(None)
+        info, n = (ctypes.c_uint32 * 12)(), ctypes.c_uint32(12)  # mach_task_basic_info (MACH_TASK_BASIC_INFO = 20)
+        if libc.task_info(ctypes.c_uint32.in_dll(libc, "mach_task_self_"), 20, info, ctypes.byref(n)) != 0:
+            return 0
+        return info[2] | info[3] << 32  # resident_size, after virtual_size
+    try:
+        for line in open("/proc/self/status"):
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) * 1024
+    except OSError:
+        pass
     return 0
 
 
@@ -2428,9 +2459,21 @@ class Handler(BaseHTTPRequestHandler):
     strict_tools = False  # --responses-strict-tools: a tool type /v1/responses cannot hand the model is a 400, not skipped
     slot_dir = None  # --slot-save-path: where POST /slots/{id}?action=save / restore keep conversations
     slow = None  # stblarge serve's line when the model's copies are not read (on /health)
+    # --io-timeout-s: one read or write on a connection that takes longer (a client that connected and sends nothing, a body cut
+    # short, a stream nobody reads any more: its socket buffers full) ends the connection (socketserver: settimeout); without
+    # it each such connection kept a thread, and a stalled stream the engine, for good
+    timeout = 60.0
 
     def log_message(self, fmt, *args):
         pass
+
+    def handle(self):
+        """A client that left (reset, closed) or stalled past --io-timeout-s in the middle of a request: its connection ends
+        here, not with a traceback in the log (socketserver's handle_error) for each one."""
+        try:
+            super().handle()
+        except (ConnectionError, TimeoutError):
+            self.close_connection = True
 
     def reply(self, code, obj, ctype="application/json"):
         body = obj.encode() if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False).encode()
@@ -2507,13 +2550,27 @@ class Handler(BaseHTTPRequestHandler):
         return "".join(f"# HELP stblarge_{n} {h}\n# TYPE stblarge_{n} {t}\nstblarge_{n}{{model=\"{MODEL}\"}} {v}\n"
                        for n, t, h, v in rows) + e.mets.text(MODEL)
 
+    MAX_BODY = 256 << 20  # a request body's most bytes (413 above: rfile.read would allocate what Content-Length says)
+
     def do_POST(self):
         try:
-            req = parse_body(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = -1
+        if not 0 <= n <= self.MAX_BODY:  # read(-1) would wait for the client to close its side
+            self.close_connection = True
+            return self.fail(413 if n > 0 else 400, f"Content-Length: at most {self.MAX_BODY} bytes" if n > 0
+                             else "Content-Length: the body's size in bytes required")
+        try:
+            req = parse_body(self.rfile.read(n))
         except UnicodeDecodeError as e:
             return self.fail(400, f"the request body is not UTF-8, the encoding JSON is exchanged in (RFC 8259): {e.reason} at byte {e.start}")
+        except UnicodeEncodeError as e:
+            return self.fail(400, f"the request body holds a lone surrogate escape (\\u{ord(e.object[e.start]):04x}), not text")
         except ValueError:
             return self.fail(400, "bad JSON")
+        if not isinstance(req, dict):  # (req.get below)
+            return self.fail(400, "the request body must be a JSON object")
         if not self.gate():
             return
         eng, path = self.eng, self.path.split("?")[0]
@@ -2769,7 +2826,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
     def alive(self):
-        """False once the client has closed its connection (checked between verify forwards: generation stops there)."""
+        """False once the client has closed its connection (checked between verify forwards: generation stops there), or once
+        the server is cut short (a second SIGINT / SIGTERM: Engine.cut)."""
+        if self.eng is not None and self.eng.cut:
+            return False
         if not self.dead:
             try:
                 r, _, _ = select.select([self.connection], [], [], 0)
@@ -3081,6 +3141,9 @@ def main(prepare=None):
                          "pieces before), so a client that leaves stops it within about S seconds; the state is bit for bit the same as "
                          "one call, and each piece adds a fixed part of a prefill pass (0, the default: one call, and a client that "
                          "leaves stops the turn after its prefill; a request that does not stream: always one call)")
+    ap.add_argument("--io-timeout-s", type=float, default=60.0,
+                    help="a client connection on which one read or write waits this long (nothing sent, a body cut short, a stream "
+                         "it no longer reads) is closed; a stream cut this way stops its generation (0: no limit)")
     ap.add_argument("--heartbeat-s", type=float, default=15.0,
                     help="a stream that has sent nothing for this long (waiting for the engine, prefilling) gets a comment line (0: none)")
     ap.add_argument("--message-checkpoints", action="store_true",
@@ -3146,6 +3209,7 @@ def main(prepare=None):
         os.environ["STBL_PF_FAST"] = "2" if a.prefill == "fast" else "0"
     os.environ.setdefault("STBL_CACHE_RESERVE_GIB", str(a.session_budget_gib))  # the saved sessions live in host memory
     Handler.api_key, Handler.heartbeat_s = a.api_key, a.heartbeat_s
+    Handler.timeout = a.io_timeout_s if a.io_timeout_s > 0 else None
     Handler.resp_store, Handler.strict_tools = responses_api.Store(a.responses_store), a.responses_strict_tools
     Handler.slot_dir = a.slot_save_path
     run.check_lib(a.lib)  # before the port opens and anything is fetched
@@ -3160,12 +3224,21 @@ def main(prepare=None):
     httpd.daemon_threads = True
     stop = threading.Event()
 
+    signals = [0]
+
     def on_signal(signum, frame):
+        signals[0] += 1
         if not stop.is_set():
             stop.set()
             if Handler.eng is not None:  # the request in progress finishes; the waiting ones get a 503 (closing)
                 Handler.eng.closing = True
             threading.Thread(target=stop_serving, args=(httpd,), daemon=True).start()
+        elif signals[0] == 2 and Handler.eng is not None:  # a second one: the request in progress is cut at its next forward
+            log("second signal: the request in progress is cut (a third one exits at once)")
+            Handler.eng.cut = True
+        elif signals[0] >= 3:
+            log("third signal: exit now")
+            os._exit(1)
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
 

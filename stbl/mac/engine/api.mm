@@ -355,7 +355,9 @@ int stbl_top1(const stbl_model *m, float *out) {
     return m->top1_n;
 }
 
-int stbl_logit_at(stbl_model *m, int, const int *, const int *, float *) { return unsupported(m, "stbl_logit_at (needs the screened head)"); }
+// -2 (cannot, as stbl_sample_gpu's): serve.py asks with count 0 at load and then takes the full logits for the lenient knob
+// (with -1 it chose the screened path, and every request with draft_accept_ratio < 1 failed)
+int stbl_logit_at(stbl_model *m, int, const int *, const int *, float *) { return unsupported(m, "stbl_logit_at (needs the screened head)", -2); }
 
 int stbl_sample_gpu(stbl_model *m, int n, const int64_t *, uint64_t, uint64_t, double, int, int *, int *, float *, double *, int *) {
     if (n == 0) return -2;  // serve.py: no GPU sampling, it samples from the full logits
@@ -461,12 +463,32 @@ int stbl_state_load(stbl_model *m, const void *src, size_t len) {
 
 int stbl_pos(const stbl_model *m) { return m ? m->pos : -1; }
 
+// stbl.h, as the CUDA engine: every cached expert counted, at most cap written (serve.py's manifest asks the count with no
+// buffer first; the count of those written made it 0, and the manifest empty)
 int stbl_cache_keys(const stbl_model *m, uint64_t *keys, int cap) {
-    return m && m->mods.experts ? experts::keys(m->mods.experts, keys, keys ? cap : 0) : 0;
+    if (!m || !m->mods.experts) return 0;
+    std::vector<uint64_t> all((size_t)experts::slots(m->mods.experts));
+    const int n = experts::keys(m->mods.experts, all.data(), (int)all.size());
+    if (keys) std::copy(all.begin(), all.begin() + std::min(n, std::max(cap, 0)), keys);
+    return n;
 }
 int stbl_cache_warm(stbl_model *m, const uint64_t *keys, int n) {
     return guarded(m, -1, [&] { return experts::warm(m->mods.experts, keys, n); });
 }
+// A debug check of the state between forwards (tests/mac/serve): out = {expert cache slots pinned, slots reading, expert store
+// groups holding a lease, Engram tickets held, a draft round open, the sequence half written, pos}; between forwards the
+// first and third are 0 and Engram holds at most the last forward's ticket. Returns 7. Not while a forward runs.
+int stbl_mac_idle(const stbl_model *m, int64_t *out, int n) {
+    int64_t v[7] = {};
+    if (m) {
+        if (m->mods.experts) experts::idle(m->mods.experts, v);
+        v[3] = m->mods.engram ? engram::tickets(m->mods.engram) : 0;
+        v[4] = m->round_open, v[5] = m->seq_bad, v[6] = m->pos;
+    }
+    for (int i = 0; i < n && i < 7; i++) out[i] = v[i];
+    return 7;
+}
+
 int stbl_cache_free_slots(const stbl_model *m) { return m && m->mods.experts ? experts::free_slots(m->mods.experts) : 0; }
 int stbl_slot_pools(const stbl_model *, int64_t *, int) { return 0; }  // one slot size
 

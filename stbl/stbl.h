@@ -32,7 +32,8 @@ int stbl_head_screen_mode(const stbl_model *m);
 // or -1 when the last forward was not screened.
 int stbl_top1(const stbl_model *m, float *out);
 // After a screened stbl_step_n, before anything else runs: out[i] = token tokens[i]'s logit at position rows[i] of that forward,
-// the value the full output head would give (bit for bit), at most 2 tokens a position (core/logit_at.cu); returns 0, or -1.
+// the value the full output head would give (bit for bit), at most 2 tokens a position (core/logit_at.cu); returns 0, or -1;
+// -2 (at any count) from a library that cannot (the Mac engine): the caller takes the full logits.
 int stbl_logit_at(stbl_model *m, int count, const int *rows, const int *tokens, float *out);
 // After a stbl_step_n of n positions, before anything else runs: for serve.py's Sampler at temperature T, top_k (0: none; at most
 // 512) and key (seed, choice), row j's token taking position pos[j]: a set of tokens holding every token its pick can give, cnt[j]
@@ -88,6 +89,9 @@ int stbl_pos(const stbl_model *m);
 int stbl_cache_keys(const stbl_model *m, uint64_t *keys, int cap);
 int stbl_cache_warm(stbl_model *m, const uint64_t *keys, int n);
 int stbl_cache_free_slots(const stbl_model *m);
+// The Mac engine only (a debug check, between forwards): {expert cache slots pinned, slots reading, expert store groups holding a
+// lease, Engram tickets held, a draft round open, the sequence half written, pos}; returns 7.
+int stbl_mac_idle(const stbl_model *m, int64_t *out, int n);
 // STBL_SLOT_POOLS (default 1 when the expert groups' experts differ in size): the expert cache's pools, smallest slots first,
 // five numbers each into out (up to cap / 5 pools): slot bytes, expert bytes, slots, experts cached, reads into it (misses and
 // prefetches). Returns the pools (0: one slot size).
