@@ -737,6 +737,25 @@ id<MTLBuffer> syn_f32(Drafter::Impl &I, uint64_t seed, size_t n, float sd, float
 
 static void finish_setup(Drafter::Impl &I) {
     I.alloc_state();
+    // the position-specialized products a draft and a flush use, built now rather than at the first draft
+    const auto t = clk::now();
+    for (int n = 1; n <= kMaxPos; n++) {
+        for (int rs = 1; rs <= I.rs_fp8; rs *= 2) I.PN("gemv_fp8_np", n, rs);
+        I.PN("gemv_bf16_np", n, I.rs_bf16);
+    }
+    (void)t;
+}
+
+// One throwaway draft over zero features (the first GPU use of the weights' buffers costs about 0.13 s), then position 0
+// and the rule's priors again.
+static void warm_up(Drafter &d) {
+    const Config &c = d.config();
+    std::vector<float> mh((size_t)2 * c.T() * c.dim, 0.f);
+    d.set_features(0, 2, mh.data());
+    int ids[kMaxPos];
+    float conf[kMaxPos];
+    d.draft(0, ids, conf, c.block);
+    d.reset();
 }
 
 std::unique_ptr<Drafter> Drafter::open(const std::string &dir, int ctx) {
@@ -837,6 +856,7 @@ std::unique_ptr<Drafter> Drafter::open(const TensorSource &source, const Config 
     }
     I.head8 = quant_head(I, f);
     finish_setup(I);
+    warm_up(*d);
     return d;
 }
 
@@ -911,6 +931,7 @@ std::unique_ptr<Drafter> Drafter::synthetic(uint64_t seed, int ctx, const Config
     I.embed = syn_bf16(I, ++id, (size_t)c.vocab * c.dim, 1.0f);
     I.head8 = syn_fp8(I, ++id, c.vocab, c.dim, 1.0f / sqrtf((float)c.dim));
     finish_setup(I);
+    warm_up(*d);
     return d;
 }
 

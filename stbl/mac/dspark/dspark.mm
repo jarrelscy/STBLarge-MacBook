@@ -79,6 +79,13 @@ Dspark *load(const Modules &m, std::string &err) {
             CoreSource src(*m.ckpt);
             x->d = Drafter::open(src, c, ctx, m.ctx->dev, m.ctx->queue, embedded_source());
         }
+        // the rule's switches as the CUDA engine reads them (core/engine_load.cu): STBL_CONF_MARGIN (1), STBL_CONF_DYN_VER (1;
+        // STBL_CONF_PRICE its older name)
+        RuleSwitches &sw = x->d->switches();
+        if (const char *v = getenv("STBL_CONF_MARGIN"); v && v[0]) sw.margin = atoi(v) != 0;
+        const char *dv = getenv("STBL_CONF_DYN_VER");
+        if (!dv || !dv[0]) dv = getenv("STBL_CONF_PRICE");
+        if (dv && dv[0]) sw.dyn_ver = atoi(dv);
         return x.release();
     } catch (const std::exception &e) {
         err = e.what();

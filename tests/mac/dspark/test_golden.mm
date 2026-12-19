@@ -160,6 +160,7 @@ int main(int argc, char **argv) {
             std::sort(v.begin(), v.end());
             return v.empty() ? 0.0 : v[v.size() / 2];
         };
+        printf("the first draft after load: %.0f us\n", t_total.empty() ? 0.0 : t_total[0]);
         printf("stbl_draft on the real features: median %.0f us (flush + blocks %.0f: GPU %.0f, encoding %.0f; head and 5 picks %.0f: GPU %.0f) "
                "over %zu drafts\n",
                med(t_total), med(t_blocks), med(t_gpu), med(t_enc), med(t_steps), med(t_pg), t_total.size());
