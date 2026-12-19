@@ -156,7 +156,8 @@ python scripts/bench_suite.py summary OUT
 1. Kernels that give the same bits whatever the row count, so drafting never changes the text.
 2. A lone expert miss takes about 1.9 ms to read, more than one layer's compute. Answers with few accepted drafts
    (chat, stories) read only 7 to 8 GB/s of the SSD's 13.7, waiting on misses one layer at a time.
-3. Faster prefill.
+3. Compute each missing expert as soon as its read lands, so a layer does not wait for all of its misses.
+4. Faster prefill.
 
 The Metal work builds on [Yide-Milo-Li/STBLarge-MacBook](https://github.com/Yide-Milo-Li/STBLarge-MacBook)'s
 earlier Metal port (its dispatcher and SSD expert cache design). Licence: AGPL-3.0, as upstream.
