@@ -416,7 +416,10 @@ def run(out_path, name, bench, lib_path, tokens=0):
     # builds whose drafts and verify agree go through the same rounds and must give the same tokens
     force_nd = None
     if os.environ.get("SUITE_FORCE_ND"):
-        force_nd = [p[0] for p in json.load(open(os.environ["SUITE_FORCE_ND"]))["turns"][0]["passes_log"]]
+        fp = os.environ["SUITE_FORCE_ND"]
+        if os.path.isdir(fp):  # a directory: that run's json of this sample
+            fp = os.path.join(fp, name + ".json")
+        force_nd = [p[0] for p in json.load(open(fp))["turns"][0]["passes_log"]]
     machine = machine_state()  # 机器状态（载入阶段，不进计时）：开机时长、开机以来测速进程数、载入前的空闲块；引擎载入末尾量读速
     os.environ.setdefault("STBL_BW_PROBE", "2")
     err = ctypes.create_string_buffer(512)
