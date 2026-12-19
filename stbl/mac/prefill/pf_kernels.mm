@@ -21,7 +21,16 @@ const char *kEmbedded =
 #else
 const char *kEmbedded = nullptr;
 #endif
+struct StblMetalSource {
+    const char *name, *text;
+};
+extern "C" const StblMetalSource stbl_mac_metal_sources[] __attribute__((weak));  // the engine library's table
 std::string kernel_source(std::string *err) {
+    if (&stbl_mac_metal_sources != nullptr)
+        for (const StblMetalSource *e = stbl_mac_metal_sources; e->name; e++) {
+            const std::string n = e->name;
+            if (n.size() >= 21 && n.compare(n.size() - 21, 21, "prefill/prefill.metal") == 0) return e->text;
+        }
     if (kEmbedded) return kEmbedded;
     std::string dir = getenv("STBL_MAC_PREFILL_DIR") ? getenv("STBL_MAC_PREFILL_DIR") : std::string(__FILE__);
     if (!getenv("STBL_MAC_PREFILL_DIR")) dir = dir.substr(0, dir.find_last_of('/'));
@@ -56,6 +65,7 @@ bool pf_ctx_init_with(PfCtx &c, id<MTLDevice> dev, id<MTLCommandQueue> q, std::s
     MTLCompileOptions *o = [MTLCompileOptions new];
     o.languageVersion = MTLLanguageVersion4_0;
     o.mathMode = MTLMathModeSafe;  // no fast-math reassociation or flush of the explicit arithmetic
+    o.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
     NSError *e = nil;
     const std::string src = kernel_source(err);
     if (src.empty()) return false;
