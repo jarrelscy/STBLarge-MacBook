@@ -197,10 +197,19 @@ def machine_state():
     """开机时长与开机以来本机跑过的测速进程数（每次 run 往 /dev/shm 里按 boot_id 命名的文件追加一行，重启即清零；
     只数 bench_suite，不数 serve / run.py / 单测）。GPU 读带宽分档随开机以来的引擎启动次数变（2026-11-19 在一台 DGX Spark 上测得），
     所以每个样本的结果都带上它。"""
-    up = float(open("/proc/uptime").read().split()[0])
+    if sys.platform == "darwin":  # macOS: no /proc; boot time from sysctl, the run count beside the other temp files
+        import re
+        import subprocess
+        import tempfile
+        bt = subprocess.run(["sysctl", "-n", "kern.boottime"], capture_output=True, text=True).stdout
+        boot_s = int(re.search(r"sec = (\d+)", bt).group(1))
+        up, boot, shm = time.time() - boot_s, str(boot_s), tempfile.gettempdir()
+    else:
+        up = float(open("/proc/uptime").read().split()[0])
+        boot, shm = None, "/dev/shm"
     try:
-        boot = open("/proc/sys/kernel/random/boot_id").read().strip()
-        path = f"/dev/shm/stblarge-bench-runs-{boot}"
+        boot = boot or open("/proc/sys/kernel/random/boot_id").read().strip()
+        path = f"{shm}/stblarge-bench-runs-{boot}"
         new = not os.path.exists(path)
         with open(path, "a") as f:
             f.write(f"{time.time():.0f} {os.getpid()}\n")
