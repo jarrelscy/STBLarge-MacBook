@@ -717,6 +717,11 @@ static void test_api() {
     }
     printf("  load: %.1f s; weights %.2f GB resident, caches + tables + scratch %.1f MB at ctx %d\n", ::now_s() - t0,
            A::resident_bytes(a) / 1e9, A::cache_bytes(a) / 1e6, ctx);
+    for (int cx : {65536, 131072}) {  // the caches alone at longer contexts
+        AttnModule *mm = attn_create(g_dev, A::config_of(mc), cx);
+        printf("  caches + tables + scratch at ctx %d: %.1f MB\n", cx, attn_resident_bytes(mm) / 1e6);
+        attn_destroy(mm);
+    }
     // the reference for layers 0, 1, 2 (ratio 0, 0, 2: layer 2 is a kv + index source)
     AttnConfig rc = A::config_of(mc);
     rc.layers = 3, rc.ratio = {0, 0, 2}, rc.kv_source = {2}, rc.index_source = {2}, rc.cand_layer = -1;
