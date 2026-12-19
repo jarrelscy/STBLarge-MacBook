@@ -159,7 +159,7 @@ int ExpertCache::take_slot_locked() {
     free_.pop_back();
     return s;
   }
-  if (next_unused_ < cfg_.slots) return (int)next_unused_++;
+  if (int s = next_unused_locked(); s >= 0) return s;
   // Evictable: landed (or failed) and not pinned. Among the coldest tail by last use, the lowest decayed count.
   std::vector<std::pair<uint64_t, int>> ev;
   ev.reserve(cfg_.slots);
@@ -546,8 +546,7 @@ int ExpertCache::warm(const int* layers, const int* experts, int n) {
     if (where_[k] >= 0) continue;
     int s;
     if (!free_.empty()) { s = free_.back(); free_.pop_back(); }
-    else if (next_unused_ < cfg_.slots) s = (int)next_unused_++;
-    else break;
+    else if ((s = next_unused_locked()) < 0) break;
     if (!start_read_locked(s, k, false)) { free_.push_back(s); continue; }
     slots_[s].guess = false;  // not a guess: kept like a routed expert
     slots_[s].last_use = tick_;
@@ -577,6 +576,88 @@ void ExpertCache::release(Lease& l) {
   std::lock_guard<std::mutex> g(mu_);
   for (int s : l.slots) slots_[s].pins--;
   l.layer = -1;
+}
+
+Lease ExpertCache::pin_ahead(int layer, const int* experts, int n, int* started) {
+  std::lock_guard<std::mutex> g(mu_);
+  Lease l;
+  int st = 0;
+  for (int i = 0; i < n; ++i) {
+    const int e = experts[i];
+    if (layer < 0 || layer >= cfg_.max_layers || e < 0 || e >= cfg_.max_experts) continue;
+    if (std::find(l.experts.begin(), l.experts.end(), e) != l.experts.end()) continue;
+    const int k = key(layer, e);
+    int s = where_[k];
+    if (s >= 0 && (slots_[s].st == St::Ready || slots_[s].st == St::Reading)) {
+      if (slots_[s].guess) {  // pinned now: no longer a guess a later prefetch or acquire may drop
+        slots_[s].guess = false;
+        guessed_.erase(std::find(guessed_.begin(), guessed_.end(), s));
+      }
+    } else {
+      s = take_slot_locked();
+      if (s < 0) break;
+      if (!start_read_locked(s, k, false)) {
+        free_.push_back(s);
+        continue;
+      }
+      slots_[s].guess = false;
+      ++st;
+    }
+    slots_[s].pins++;
+    slots_[s].last_use = tick_;
+    l.experts.push_back(e);
+    l.slots.push_back(s);
+  }
+  if (started) *started = st;
+  l.layer = layer;
+  return l;
+}
+
+int ExpertCache::next_unused_locked() {
+  while (next_unused_ < cfg_.slots && !borrowed_.empty() && borrowed_[next_unused_]) ++next_unused_;
+  return next_unused_ < cfg_.slots ? (int)next_unused_++ : -1;
+}
+
+int ExpertCache::borrow(int m) {
+  std::lock_guard<std::mutex> g(mu_);
+  if (m <= 0 || m > (int)cfg_.slots) return -1;
+  if (borrowed_.empty()) borrowed_.assign(cfg_.slots, 0);
+  for (int s0 = (int)cfg_.slots - m; s0 >= 0; --s0) {
+    int bad = -1;
+    for (int s = s0 + m - 1; s >= s0 && bad < 0; --s)
+      if (borrowed_[s] || slots_[s].pins > 0 || slots_[s].st == St::Reading) bad = s;
+    if (bad >= 0) {
+      s0 = bad - m + 1;  // the next window to try ends below the bad slot
+      continue;
+    }
+    for (int s = s0; s < s0 + m; ++s) {
+      Slot& x = slots_[s];
+      if (x.key >= 0) {
+        if (where_[x.key] == s) where_[x.key] = -1;
+        if (cfg_.device_table && cfg_.device_table[x.key] == s) cfg_.device_table[x.key] = -1;
+      }
+      if (x.guess) {
+        x.guess = false;
+        guessed_.erase(std::find(guessed_.begin(), guessed_.end(), s));
+      }
+      x.key = -1;
+      x.st = St::Free;
+      borrowed_[s] = 1;
+    }
+    free_.erase(std::remove_if(free_.begin(), free_.end(), [&](int s) { return s >= s0 && s < s0 + m; }), free_.end());
+    return s0;
+  }
+  return -1;
+}
+
+void ExpertCache::give_back(int s0, int m) {
+  std::lock_guard<std::mutex> g(mu_);
+  if (s0 < 0 || borrowed_.empty()) return;
+  for (int s = s0; s < s0 + m && s < (int)cfg_.slots; ++s) {
+    if (!borrowed_[s]) continue;
+    borrowed_[s] = 0;
+    if ((uint32_t)s < next_unused_) free_.push_back(s);
+  }
 }
 
 bool ExpertCache::cached(int layer, int expert) const {

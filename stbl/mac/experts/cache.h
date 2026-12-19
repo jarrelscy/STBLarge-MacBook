@@ -125,6 +125,14 @@ class ExpertCache {
   int pending(const Lease& l) const;  // distinct slots of the lease still reading
   void slot_refs(const Lease& l, SlotRef* out) const;  // one per expert of the lease
   void release(Lease& l);
+  // A prompt pass's read-ahead: pins the experts (distinct), starting reads of those not present at low priority (behind
+  // every demand piece, like a guess, but never dropped as one: an acquire that routes to it promotes it to demand). Does
+  // not count as routing (no heat, no stats). Stops early, with a shorter lease, when no slot can be freed.
+  Lease pin_ahead(int layer, const int* experts, int n, int* started);
+  // Takes m contiguous slots out of the cache for the caller's own use (their experts dropped) until give_back: slots
+  // neither pinned nor being read, the highest such run. Returns the first slot, or -1 when there is no such run.
+  int borrow(int m);
+  void give_back(int s0, int m);
 
   // Metal: the buffers the slots live in (id<MTLBuffer> as void*, bridged), and their CPU addresses.
   int buffer_count() const { return (int)bufs_.size(); }
@@ -194,6 +202,8 @@ class ExpertCache {
   ExpertCache(const CacheConfig& cfg, const ExpertSource* src);
   int key(int layer, int expert) const { return layer * cfg_.max_experts + expert; }
   int take_slot_locked();
+  int next_unused_locked();  // the next never-used slot that is not borrowed, or -1
+  std::vector<uint8_t> borrowed_;  // borrow: slots out of the cache
   bool start_read_locked(int slot, int key, bool demand);
   void promote_locked(int slot);
   void drop_guess_locked(int slot);
