@@ -17,7 +17,7 @@ NAME_RX = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")  # no path separator, n
 SHA_RX = re.compile(r"[0-9a-f]{64}")
 # engine switches that do not change what a saved state holds: where the engine's files go and how much memory the expert cache
 # leaves (serve sets them itself); every other STBL_* variable is part of a state's fingerprint
-NOT_STATE = ("STBL_STATE_DIR", "STBL_CACHE_RESERVE_GIB", "STBL_CACHE_HEADROOM_GIB", "STBL_CACHE_MAX_GIB", "STBL_OFFICIAL")
+NOT_STATE = ("STBL_STATE_DIR", "STBL_CACHE_RESERVE_GIB", "STBL_CACHE_HEADROOM_GIB", "STBL_CACHE_MAX_GIB", "STBL_MEM_CAP_GIB", "STBL_OFFICIAL")
 
 
 def content_id(ckpt, name):

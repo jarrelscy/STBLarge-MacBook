@@ -6,7 +6,8 @@ not met prints the command that fixes it, for the user to run.
   stblarge doctor [MODEL] [--json]
 
 Each check is ok, note (a fact to know), warn (the engine runs, with the fallback the line names) or FAIL (the engine does not
-run here). Exit status: 0 no warn and no FAIL, 1 a warn and no FAIL, 2 a FAIL (or not Linux). Where each requirement comes
+run here). Exit status: 0 no warn and no FAIL, 1 a warn and no FAIL, 2 a FAIL (or neither Linux nor macOS; on macOS the checks
+are the Metal engine's: the machine, memory under the engine's cap, the library, Python, the model). Where each requirement comes
 from is beside its constant below."""
 
 import argparse
@@ -47,7 +48,7 @@ class Host:
 
     def __init__(self, root="/", env=None):
         self.root, self.env = root, os.environ if env is None else env
-        self.lib = os.path.join(HERE, "libstbl.so")
+        self.lib = os.path.join(HERE, "libstbl.dylib" if sys.platform == "darwin" else "libstbl.so")
 
     def path(self, p):
         return os.path.join(self.root, p.lstrip("/"))
@@ -140,6 +141,14 @@ class Host:
 
     def python(self):
         return sys.version_info[:3]
+
+    def sysctl(self, name):
+        """macOS: sysctl -n name's value as text, or None."""
+        try:
+            r = subprocess.run(["sysctl", "-n", name], capture_output=True, text=True, timeout=5)
+            return r.stdout.strip() if r.returncode == 0 else None
+        except (OSError, subprocess.SubprocessError):
+            return None
 
     def user(self):
         import getpass
@@ -274,14 +283,45 @@ class Doctor:
                             "(make -C stbl CUDA_HOME=DIR)", "stbl/run.py:73-74: the library needs the CUDA runtime it was built against")
         self.add("ok", "GPU", now + (f"; CUDA toolkit {tk} in {home}" if tk else ""))
 
-    def library(self):
+    def library(self, tree=HERE):
         lib = self.h.lib
         if not os.path.isfile(lib):
-            return self.add("FAIL", "engine library", f"{lib} is not built", f"make -C {HERE}", "stbl/run.py:65-79")
+            return self.add("FAIL", "engine library", f"{lib} is not built", f"make -C {tree}", "stbl/run.py:65-79")
         e = self.h.lib_error(lib)
         if e:
-            return self.add("FAIL", "engine library", f"{lib} does not load ({e})", f"make -C {HERE} (on this machine)", "stbl/run.py:65-79")
+            return self.add("FAIL", "engine library", f"{lib} does not load ({e})", f"make -C {tree} (on this machine)", "stbl/run.py:65-79")
         self.add("ok", "engine library", lib)
+
+    # ---- macOS (the Metal engine, docs/mac/engine.md): the machine, its memory under the engine's cap, the library, Python
+    def mac_machine(self):
+        sysname, rel, mach = self.h.system()
+        chip = self.h.sysctl("machdep.cpu.brand_string") or "?"
+        if mach != "arm64":
+            return self.add("FAIL", "machine", f"{chip} ({mach})", "a Mac with Apple silicon", "docs/mac/PLAN.md")
+        self.add("ok", "machine", f"{chip}, macOS {platform.mac_ver()[0] or rel}")
+
+    def mac_memory(self):
+        total = atoi(self.h.sysctl("hw.memsize") or "0")
+        wired = atoi(self.h.sysctl("iogpu.wired_limit_mb") or "0")  # 0: macOS's default limit of GPU memory
+        cap = float(self.h.env.get("STBL_MEM_CAP_GIB") or 100)
+        now = (f"{gib(total)}; the engine keeps its footprint under {cap:g} GiB (STBL_MEM_CAP_GIB, --mem-cap), the expert cache "
+               "taking what is left under it" + (f"; GPU wired limit {wired} MiB (iogpu.wired_limit_mb)" if wired else
+                                                  "; GPU wired limit: macOS's default"))
+        if total and cap * 2**30 > total - 8 * 2**30:
+            return self.add("warn", "memory", now + ": that leaves macOS under 8 GiB", "a lower --mem-cap (or STBL_MEM_CAP_GIB)",
+                            "stbl/mac/engine/api.mm cache_bytes")
+        self.add("ok", "memory", now)
+
+    def run_mac(self, model=None):
+        self.mac_machine()
+        self.mac_memory()
+        self.library(os.path.join(HERE, "mac"))
+        self.python()
+        if model:
+            found = self.model(model)
+            if found and found[0] and found[1][0] != "deepseek_v41":
+                self.add("FAIL", "model", f"{found[1][0]}: on macOS the engine runs deepseek_v41 only", None, "docs/mac/PLAN.md")
+        return self.rows
 
     def memory(self):
         kv = {}
@@ -549,9 +589,20 @@ def main(argv, host=None):
     a = ap.parse_args(argv)
     h = host or Host()
     sysname, rel, mach = h.system()
+    if sysname == "Darwin":  # the Metal engine
+        d = Doctor(h)
+        rows = d.run_mac(a.model)
+        code, summary = verdict(rows)
+        if a.json:
+            print(json.dumps({"system": [sysname, rel, mach], "checks": rows, "exit": code, "summary": summary}, indent=1))
+        else:
+            print(f"stblarge doctor: macOS {platform.mac_ver()[0] or rel} {mach} (the Metal engine)")
+            report(rows)
+            print(f"stblarge doctor: {summary}")
+        return code
     if sysname != "Linux":
-        msg = (f"this is {sysname}; the engine runs on Linux (it reads the checkpoint through io_uring, a Linux interface), so nothing "
-               "was checked")
+        msg = (f"this is {sysname}; the engine runs on Linux (it reads the checkpoint through io_uring, a Linux interface) and, "
+               "the Metal engine, on macOS, so nothing was checked")
         if a.json:
             print(json.dumps({"system": [sysname, rel, mach], "checks": [], "exit": 2, "summary": msg}, indent=1))
         else:

@@ -3093,7 +3093,10 @@ def main(prepare=None):
                          "comes back changed then starts over from the system prefix)")
     ap.add_argument("--state-dir", default=os.path.expanduser("~/.cache/stblarge"))
     ap.add_argument("--no-warm", action="store_true", help="do not read the expert cache manifest back at start")
-    ap.add_argument("--lib", default=os.path.join(HERE, "libstbl.so"))
+    ap.add_argument("--lib", default=run.LIB)
+    ap.add_argument("--mem-cap", type=run.mem_cap_arg, metavar="GIB",
+                    help="macOS: the engine's whole memory footprint at most (default 100 GiB, STBL_MEM_CAP_GIB; the expert cache "
+                         "takes what is left under it)")
     ap.add_argument("--model", default=CKPT, help=f"official checkpoint directory (default: STBL_OFFICIAL or {CKPT})")
     ap.add_argument("--served-model-name", nargs="+", help="model ids in /v1/models, the names a request may give (default: the "
                     "directory name); responses carry the request's, else the first")
@@ -3137,6 +3140,7 @@ def main(prepare=None):
         os.environ["STBL_CACHE_HEADROOM_GIB"] = str(a.headroom)
     if a.cache_max_gib is not None:
         os.environ["STBL_CACHE_MAX_GIB"] = str(a.cache_max_gib)
+    run.apply_mem_cap(a.mem_cap)
     reserve = apply_reserve(a.reserve, a.mode, a.ctx, "agent")
     if a.prefill:  # core/pf_fast.cu
         os.environ["STBL_PF_FAST"] = "2" if a.prefill == "fast" else "0"

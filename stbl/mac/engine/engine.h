@@ -1,0 +1,68 @@
+// The Mac engine's model (struct stbl_model of stbl/stbl.h) and its step (docs/mac/engine.md).
+#pragma once
+#include <chrono>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "attn/attn.h"
+#include "block/block.h"
+#include "dspark/dspark.h"
+#include "engine/events.h"
+#include "engine/types.h"
+#include "engram/engram.h"
+#include "experts/experts.h"
+#include "linear/linear.h"
+#include "prefill/prefill.h"
+
+// The modules this build has as stubs (stbl/mac/Makefile): "" when every module is in.
+#ifndef STBL_MAC_STUBS
+#define STBL_MAC_STUBS ""
+#endif
+
+struct stbl_model {
+    stbl::mac::ModelCfg cfg;
+    stbl::mac::Modules mods;
+    stbl::mac::Acts acts;
+    std::vector<stbl::mac::Route> routes;  // one per routed layer: main layers, then the drafter's
+    id<MTLSharedEvent> ev = nil;           // the step's handshake (engine/step.mm)
+    uint64_t ev_next = 1;                  // the next value the step uses (values only grow)
+    id<MTLSharedEvent> ev_rows = nil;      // a forward's Engram rows are in (its own event: see step.mm)
+    uint64_t rows_next = 0;
+
+    int ctx = 0;
+    int pos = 0;                   // the next position
+    int batch_pos0 = 0, batch_n = 0;  // the last forward's first position and positions (rollback)
+    bool seq_bad = false;          // a forward failed half way: the sequence needs stbl_reset or a state load
+    std::string err;
+
+    // switches read at open (docs/mac/engine.md, "Switches")
+    bool use_dspark = false;   // STBL_DSPARK
+    bool draft_lazy = true;    // STBL_DRAFT_LAZY
+    int head_screen = 0;       // STBL_HEAD_SCREEN: 1 when the block module has the screening copy and it is not off
+    int guess_top = 0;         // STBL_PREFETCH: the next layer's guesses per position (0: none)
+    int commit_layers = 4;     // STBL_MAC_COMMIT_LAYERS: layers per command buffer
+    uint64_t spin_ns = 200000;      // STBL_MAC_SPIN_US: the host spins this long on an event before it sleeps
+    uint64_t timeout_ns = 60000000000ull;  // a layer's wait for the GPU or for its reads
+
+    // after a screened forward (stbl_top1): its positions' top logits, -1 when the last forward was not screened
+    int top1_n = -1;
+    float top1[stbl::mac::kMaxPos] = {};
+
+    // a stbl_draft_auto round in progress (its verify ends at the next stbl_rollback)
+    bool round_open = false;
+    int round_drafts = 0;
+
+    // STBL_TIMING-like counters (stbl_timing): host seconds by section
+    double tsum[9] = {};
+    uint64_t forwards = 0, layer_waits = 0, miss_layers = 0;
+    double host_wait_s = 0, read_wait_s = 0;
+};
+
+namespace stbl::mac {
+// One forward of n <= kMaxPos positions at m->pos (engine/step.mm): logits [n][vocab] when not null, next[j] the greedy
+// token after position j. Throws on error (the caller marks the sequence bad).
+void forward(stbl_model *m, const int *tokens, int n, float *logits, int *next);
+// Keeps the first keep positions of the last forward.
+void rollback(stbl_model *m, int keep);
+}  // namespace stbl::mac
