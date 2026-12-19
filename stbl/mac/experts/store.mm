@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <vector>
@@ -256,8 +257,12 @@ void prompt(Store* x, bool on) {
 
 void prompt_counts(Store* x, int group, const int* experts, const int* counts, int n) {
   if (!x || n <= 0) return;
+  // weight ln(count) beyond the one acquire noted: the order of a layer's experts, at most a few decay times (half_life)
+  // of decode use, so that a long prompt's counts do not keep its experts through the whole answer
+  // (STBL_PROMPT_WEIGHT=raw: count - 1)
+  static const bool raw = getenv("STBL_PROMPT_WEIGHT") && !strcmp(getenv("STBL_PROMPT_WEIGHT"), "raw");
   std::vector<float> w(n);
-  for (int i = 0; i < n; ++i) w[i] = (float)std::max(0, counts[i] - 1);  // acquire noted one
+  for (int i = 0; i < n; ++i) w[i] = counts[i] <= 1 ? 0.f : raw ? (float)(counts[i] - 1) : (float)std::log((double)counts[i]);
   x->cache->add_heat(group, experts, w.data(), n);
 }
 
