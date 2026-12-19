@@ -4,7 +4,7 @@
 //                      hundreds of positions, decode and verify rows with rollback
 //   test_attn real     layer 1 of the checkpoint (when its shard is complete) against the reference
 //   test_attn bench    µs per layer at decode, contexts 1K / 8K / 32K
-#include "attn.h"
+#include "attn/attn.h"
 #include "attn_internal.h"
 #include "ref.h"
 
@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <functional>
 #include <map>
 #include <numeric>
 #include <random>
@@ -89,6 +90,26 @@ static double run_gpu(F f) {  // one command buffer; GPU ms
     return (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
 }
 static double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+// Device utilization of the GPU (IOAccelerator's PerformanceStatistics), or -1
+static int gpu_busy() {
+    FILE *f = popen("ioreg -r -c IOAccelerator -d 1 | grep -o '\"Device Utilization %\"=[0-9]*' | head -1 | cut -d= -f2", "r");
+    if (!f) return -1;
+    int v = -1;
+    if (fscanf(f, "%d", &v) != 1) v = -1;
+    pclose(f);
+    return v;
+}
+// Wait (up to max_s) until the GPU looks idle; returns the last utilization seen.
+static int wait_gpu_idle(double max_s = 600) {
+    const double t0 = now_s();
+    int u = gpu_busy();
+    while (u > 15 && now_s() - t0 < max_s) {
+        usleep(2000000);
+        u = gpu_busy();
+    }
+    return u;
+}
 
 // relative L2 error and the share of elements that differ (bf16 values)
 struct Cmp {
@@ -473,8 +494,9 @@ static void test_unit() {
 
 struct StackResult { double worst = 0, sum = 0; int count = 0; };
 
+// xscale: per layer, the scale of each input element (the layer's attn_norm.weight), or none (N(0, 1) inputs)
 static void run_stack(const AttnConfig &c, const std::vector<AttnLayerWeights> &W, int positions, uint64_t seed,
-                      const std::vector<float> *xscale, const char *title, double tol) {
+                      const std::vector<std::vector<float>> *xscale, const char *title, double tol) {
     const int L = c.layers, H = c.hidden;
     const int ctx = positions + 64;
     AttnModule *m = attn_create(g_dev, c, ctx);
@@ -484,13 +506,13 @@ static void run_stack(const AttnConfig &c, const std::vector<AttnLayerWeights> &
     ref::Model ref(ref_cfg(c), ctx, rw), ref32(ref_cfg(c), ctx, rw);
     std::vector<StackResult> res32(L);
     Rng r(seed);
-    auto gen_x = [&](float *dst) {
-        for (int i = 0; i < H; i++) dst[i] = ref::bf16(r.normal() * (xscale ? (*xscale)[i] : 1.0f));
+    auto gen_x = [&](float *dst, int il) {
+        for (int i = 0; i < H; i++) dst[i] = ref::bf16(r.normal() * (xscale ? (*xscale)[il][i] : 1.0f));
     };
     // the true inputs X[pos][layer]
     std::vector<float> X((size_t)positions * L * H);
     for (int p = 0; p < positions; p++)
-        for (int il = 0; il < L; il++) gen_x(&X[((size_t)p * L + il) * H]);
+        for (int il = 0; il < L; il++) gen_x(&X[((size_t)p * L + il) * H], il);
     const int R = c.max_rows;
     id<MTLBuffer> bx = newbuf((size_t)L * R * H * 4), bo = newbuf((size_t)L * R * H * 4);
     std::vector<StackResult> res(L);
@@ -508,7 +530,7 @@ static void run_stack(const AttnConfig &c, const std::vector<AttnLayerWeights> &
             for (int j = 0; j < n; j++) {
                 float *dst = xp + ((size_t)il * R + j) * H;
                 if (j < k) memcpy(dst, &X[((size_t)(pos + j) * L + il) * H], H * 4);
-                else gen_x(dst);
+                else gen_x(dst, il);
             }
         const double t0 = now_s();
         run_gpu([&](id<MTLComputeCommandEncoder> e) {
@@ -600,112 +622,190 @@ static void test_layers() {
     run_stack(c, W, 300, 5, nullptr, "synthetic stack", 1e-2);
 }
 
-// ---- real weights (layer 1, sliding window only) -------------------------------------------------------------------------
-
-struct StTensor { std::string dtype; size_t off, len; std::vector<int64_t> shape; };
-struct Shard {
-    std::string path;
-    size_t data0 = 0, size = 0;
-    std::map<std::string, StTensor> t;
-    bool complete = false;
-};
-static bool read_shard(const std::string &path, Shard &s) {
-    s.path = path;
-    const int fd = open(path.c_str(), O_RDONLY);
-    if (fd < 0) return false;
-    struct stat st;
-    fstat(fd, &st);
-    s.size = st.st_size;
-    uint64_t hl = 0;
-    if (pread(fd, &hl, 8, 0) != 8) return close(fd), false;
-    std::string h(hl, '\0');
-    if (pread(fd, h.data(), hl, 8) != (ssize_t)hl) return close(fd), false;
-    close(fd);
-    s.data0 = 8 + hl;
-    size_t end = 0, p = 0;
-    while ((p = h.find("\"dtype\"", p)) != std::string::npos) {
-        // the name: the key before this object
-        const size_t ob = h.rfind('{', p), ke = h.rfind('"', ob), ks = h.rfind('"', ke - 1);
-        const std::string name = h.substr(ks + 1, ke - ks - 1);
-        StTensor t;
-        const size_t d0 = h.find('"', h.find(':', p) + 1), d1 = h.find('"', d0 + 1);
-        t.dtype = h.substr(d0 + 1, d1 - d0 - 1);
-        const size_t sp = h.find("\"shape\"", p), sb = h.find('[', sp), se = h.find(']', sb);
-        std::string shp = h.substr(sb + 1, se - sb - 1);
-        for (size_t q = 0; q < shp.size();) {
-            t.shape.push_back(std::stoll(shp.substr(q)));
-            q = shp.find(',', q);
-            if (q == std::string::npos) break;
-            q++;
-        }
-        const size_t op = h.find("\"data_offsets\"", p), ob2 = h.find('[', op);
-        const size_t a = std::stoull(h.substr(ob2 + 1)), b = std::stoull(h.substr(h.find(',', ob2) + 1));
-        t.off = s.data0 + a, t.len = b - a;
-        end = std::max(end, b);
-        s.t[name] = t;
-        p = h.find('}', p);
-    }
-    s.complete = s.data0 + end == s.size;
-    return true;
-}
-static AttnTensor load_tensor(const Shard &s, const std::string &name) {
-    auto it = s.t.find(name);
-    if (it == s.t.end()) throw std::runtime_error("no tensor " + name);
-    const StTensor &t = it->second;
-    id<MTLBuffer> b = newbuf(t.len);
-    const int fd = open(s.path.c_str(), O_RDONLY);
-    size_t done = 0;
-    while (done < t.len) {
-        const ssize_t got = pread(fd, (uint8_t *)[b contents] + done, t.len - done, t.off + done);
-        if (got <= 0) throw std::runtime_error("read " + name);
-        done += got;
-    }
-    close(fd);
-    AttnDType dt = t.dtype == "F8_E4M3" ? ATTN_FP8 : t.dtype == "BF16" ? ATTN_BF16 : t.dtype == "F32" ? ATTN_F32 : t.dtype == "F8_E8M0" ? ATTN_E8M0 : ATTN_NONE;
-    return AttnTensor{b, 0, dt};
-}
+// ---- real weights ------------------------------------------------------------------------------------------------------
 
 static const char *kModel = "$HOME/models/DeepSeek-V4.1-Flash-1214";
 
-static bool real_layer1(AttnLayerWeights &w, std::vector<float> &norm) {
-    Shard s;
-    const std::string path = std::string(kModel) + "/model-00004-of-00048.safetensors";
-    if (!read_shard(path, s) || !s.complete || !s.t.count("layers.1.attn.wq_a.weight")) return false;
-    const std::string b = "layers.1.attn.";
-    w.wq_a = load_tensor(s, b + "wq_a.weight"), w.wq_a_s = load_tensor(s, b + "wq_a.scale");
-    w.wq_b = load_tensor(s, b + "wq_b.weight"), w.wq_b_s = load_tensor(s, b + "wq_b.scale");
-    w.wkv = load_tensor(s, b + "wkv.weight"), w.wkv_s = load_tensor(s, b + "wkv.scale");
-    w.wo_a = load_tensor(s, b + "wo_a.weight"), w.wo_a_s = load_tensor(s, b + "wo_a.scale");
-    w.wo_b = load_tensor(s, b + "wo_b.weight"), w.wo_b_s = load_tensor(s, b + "wo_b.scale");
-    w.q_norm = load_tensor(s, b + "q_norm.weight"), w.kv_norm = load_tensor(s, b + "kv_norm.weight");
-    w.sinks = load_tensor(s, b + "attn_sink");
-    const AttnTensor an = load_tensor(s, "layers.1.attn_norm.weight");
-    norm = ref_vec(an, 5120);
+// DeepSeek-V4.1-Flash-1214's text_config as the engine's read_config gives it (engine/config.cpp is the engine's).
+static stbl::mac::ModelCfg model_cfg() {
+    stbl::mac::ModelCfg c;
+    c.dir = kModel;
+    c.vocab = 129280, c.dim = 5120, c.layers = 40, c.heads = 64, c.kv_heads = 1, c.head_dim = 512, c.rope_dim = 64;
+    c.q_rank = 1280, c.o_rank = 1024, c.o_groups = 8, c.window = 128, c.eps = 1e-20f;
+    c.rope_theta = 10000, c.comp_rope_theta = 160000, c.yarn_factor = 16, c.yarn_beta_fast = 32, c.yarn_beta_slow = 1;
+    c.yarn_orig = 65536;
+    const AttnConfig d = attn_config_default();
+    c.ratio = d.ratio;
+    c.ratio.insert(c.ratio.end(), {0, 0, 0});  // the drafter's entries
+    c.kv_source = d.kv_source, c.index_source = d.index_source;
+    c.index_heads = 32, c.index_dim = 128, c.index_topk = 512, c.cand_layer = 20, c.cand_blocks = 2048, c.cand_block = 8;
+    return c;
+}
+
+static stbl::mac::st::Model *g_ckpt;
+static stbl::mac::Ctx *g_ctx;
+static bool open_ckpt() {
+    if (g_ckpt) return true;
+    g_ckpt = new stbl::mac::st::Model();
+    std::string err;
+    if (!g_ckpt->open(kModel, &err)) {
+        printf("  checkpoint not readable: %s\n", err.c_str());
+        delete g_ckpt, g_ckpt = nullptr;
+        return false;
+    }
     return true;
 }
 
+// Checkpoint layers [1, 2, 3, 20, 21, 24] as a 6-layer stack of the same kinds (ratio 0; ratio 2 kv + index source and
+// its reader; ratio 1 kv + index + candidate source, its reader, an index source using the candidates), inputs
+// N(0, 1) * the layer's attn_norm.weight; with the model's index_topk / candidate sizes (200 positions: the indexer
+// scores every compressed position, top-k keeps them all) and with small ones (300 positions: both selections active).
 static void test_real() {
-    printf("== real: layer 1 of the checkpoint (ratio 0) against the reference\n");
-    AttnLayerWeights w;
-    std::vector<float> norm;
-    if (!real_layer1(w, norm)) {
-        printf("  skipped: the shard with layer 1 is not complete\n");
+    printf("== real: checkpoint layers 1, 2, 3, 20, 21, 24 as a stack, against the reference\n");
+    if (!open_ckpt()) return;
+    const int ck[6] = {1, 2, 3, 20, 21, 24};
+    for (int small : {0, 1}) {
+        AttnConfig c = attn_config_default();
+        c.layers = 6;
+        c.ratio = {0, 2, 2, 1, 1, 1};
+        c.kv_source = {1, 3};
+        c.index_source = {1, 3, 5};
+        c.cand_layer = 3;
+        if (small) c.index_topk = 64, c.cand_blocks = 8, c.cand_block = 8;
+        std::vector<AttnLayerWeights> W(6);
+        std::vector<std::vector<float>> norm(6);
+        std::vector<id<MTLBuffer>> keep;
+        for (int il = 0; il < 6; il++) {
+            id<MTLBuffer> b;
+            std::string err;
+            if (!stbl::mac::attn::read_layer(g_ctx, g_ckpt, c, il, ck[il], W[il], &b, err)) {
+                printf("  skipped: %s\n", err.c_str());
+                return;
+            }
+            keep.push_back(b);
+            const auto &t = g_ckpt->need("layers." + std::to_string(ck[il]) + ".attn_norm.weight");
+            std::vector<uint16_t> v(5120);
+            g_ckpt->read(t, v.data());
+            norm[il] = ref::vec_bf16(v.data(), 5120);
+        }
+        run_stack(c, W, small ? 300 : 200, 9 + small, &norm,
+                  small ? "real layers, index_topk 64, candidates 8 x 8" : "real layers, the model's index_topk and candidates", 1e-2);
+    }
+}
+
+// The engine's interface: load() of all 40 layers from the checkpoint, forward / rollback on Acts through a Step, the
+// first 3 layers against the reference, and save / restore.
+static void test_api() {
+    namespace A = stbl::mac::attn;
+    using namespace stbl::mac;
+    printf("== api: load all 40 layers, forward / rollback through Step and Acts, save / restore\n");
+    if (!open_ckpt()) return;
+    const ModelCfg mc = model_cfg();
+    const int ctx = 4096;
+    std::string err;
+    const double t0 = ::now_s();
+    A::Attn *a = A::load(g_ctx, g_ckpt, mc, ctx, err);
+    if (!a) {
+        printf("  load failed: %s\n", err.c_str());
+        g_fail++;
         return;
     }
-    AttnConfig c = attn_config_default();
-    c.layers = 2;
-    c.ratio = {0, 0};
-    c.kv_source = {}, c.index_source = {};
-    c.cand_layer = -1;
-    std::vector<AttnLayerWeights> W(2);
-    W[1] = w;
-    run_stack(c, W, 200, 9, &norm, "layer 1 (real weights), x = N(0,1) * attn_norm.weight", 1e-2);
+    printf("  load: %.1f s; weights %.2f GB resident, caches + tables + scratch %.1f MB at ctx %d\n", ::now_s() - t0,
+           A::resident_bytes(a) / 1e9, A::cache_bytes(a) / 1e6, ctx);
+    // the reference for layers 0, 1, 2 (ratio 0, 0, 2: layer 2 is a kv + index source)
+    AttnConfig rc = A::config_of(mc);
+    rc.layers = 3, rc.ratio = {0, 0, 2}, rc.kv_source = {2}, rc.index_source = {2}, rc.cand_layer = -1;
+    std::vector<ref::LayerW *> rw;
+    std::vector<id<MTLBuffer>> keep;
+    std::vector<std::vector<float>> norm(3);
+    for (int il = 0; il < 3; il++) {
+        AttnLayerWeights w;
+        id<MTLBuffer> b;
+        if (!A::read_layer(g_ctx, g_ckpt, rc, il, il, w, &b, err)) { printf("  %s\n", err.c_str()); g_fail++; return; }
+        keep.push_back(b);
+        rw.push_back(ref_layer(rc, il, w));
+        std::vector<uint16_t> v(5120);
+        g_ckpt->read(g_ckpt->need("layers." + std::to_string(il) + ".attn_norm.weight"), v.data());
+        norm[il] = ref::vec_bf16(v.data(), 5120);
+    }
+    ref::Model ref(ref_cfg(rc), ctx, rw);
+    const int L = 40, H = 5120, P = 60;
+    Acts acts;
+    acts.xn = ctx_alloc(g_ctx, (size_t)8 * H * 4), acts.sub = ctx_alloc(g_ctx, (size_t)8 * H * 4);
+    Rng r(21);
+    std::vector<float> X((size_t)P * L * H);
+    for (int p = 0; p < P; p++)
+        for (int il = 0; il < L; il++)
+            for (int i = 0; i < H; i++) X[((size_t)p * L + il) * H + i] = ref::bf16(r.normal() * (il < 3 ? norm[il][i] : 1.0f));
+    // one forward of n rows at pos (rows j >= k get other inputs); outputs [L][n][H]
+    auto fwd = [&](int pos, int n, int k, std::vector<float> &outs) {
+        outs.assign((size_t)L * n * H, 0.f);
+        for (int il = 0; il < L; il++) {  // a step per layer here, to read each layer's output
+            float *x = (float *)[acts.xn contents];
+            for (int j = 0; j < n; j++)
+                for (int i = 0; i < H; i++) x[(size_t)j * H + i] = j < k ? X[((size_t)(pos + j) * L + il) * H + i] : ref::bf16(r.normal());
+            Step s = step_begin(g_ctx);
+            A::forward(a, s, il, pos, n, acts);
+            step_run(s);
+            memcpy(&outs[(size_t)il * n * H], [acts.sub contents], (size_t)n * H * 4);
+        }
+    };
+    double worst = 0;
+    int pos = 0, step = 0;
+    std::vector<float> outs;
+    std::vector<uint8_t> saved;
+    int saved_pos = -1;
+    std::vector<float> after_save;  // layer outputs of the forward right after the save
+    while (pos < P) {
+        const int n = std::min(step % 3 == 2 ? 8 : 1, P - pos), k = n == 8 ? 5 : n;
+        fwd(pos, n, k, outs);
+        if (k < n) {
+            Step s = step_begin(g_ctx);
+            A::rollback(a, s, k);
+            step_run(s);
+        }
+        for (int j = 0; j < k; j++)
+            for (int il = 0; il < 3; il++) {
+                ref::g_accum = 0;
+                const auto want = ref.forward(il, pos + j, &X[((size_t)(pos + j) * L + il) * H]);
+                worst = std::max(worst, compare(&outs[((size_t)il * n + j) * H], want.data(), H).rel);
+            }
+        pos += k, step++;
+        if (saved_pos < 0 && pos >= P / 2) {  // save here, and remember the next forward's outputs (then drop it again)
+            saved_pos = pos;
+            saved.resize(A::state_bytes(a, saved_pos));
+            if (!A::save(a, saved_pos, saved.data(), saved.size(), err)) { printf("  save: %s\n", err.c_str()); g_fail++; }
+            fwd(pos, 1, 1, after_save);
+            Step s = step_begin(g_ctx);
+            A::rollback(a, s, 0);
+            step_run(s);
+        }
+    }
+    printf("  40 layers, %d positions (decode and 8-row verifies keeping 5): layers 0-2 against the reference: max rel err %.2e\n", P,
+           worst);
+    CHECK(worst < 2e-2, "api: layers 0-2 against the reference");
+    // restore the saved state into a reset module: the next forward gives the same outputs, bit for bit
+    A::reset(a);
+    if (!A::restore(a, saved_pos, saved.data(), saved.size(), err)) {
+        printf("  restore: %s\n", err.c_str());
+        g_fail++;
+    } else {
+        std::vector<float> again;
+        fwd(saved_pos, 1, 1, again);
+        const Cmp cm = compare(again.data(), after_save.data(), again.size());
+        printf("  save at %d (%.2f MB), reset, restore: the next forward's 40 outputs differ in %zu of %zu values\n", saved_pos,
+               saved.size() / 1e6, cm.ndiff, cm.n);
+        CHECK(cm.ndiff == 0, "api: restore");
+    }
+    for (auto *p : rw) delete p;
+    A::unload(a);
 }
 
 // ---- timings ----------------------------------------------------------------------------------------------------------------
 
 static void bench() {
     printf("== bench: decode µs per layer (GPU time of one command buffer; synthetic weights of the real sizes)\n");
+    printf("  GPU utilization before: %d%%\n", wait_gpu_idle());
     AttnConfig c = attn_config_default();
     const int max_ctx = 32768 + 64;
     // three sets of the per-layer projections (so consecutive layers do not hit a cache), plus each layer's extras
@@ -791,21 +891,98 @@ static void bench() {
     attn_destroy(m);
 }
 
+// GPU time of single pieces (median of 9 command buffers, each the piece `reps` times)
+static void bench_pieces() {
+    printf("== pieces: GPU µs per call (median; each command buffer repeats the call over 4 weight copies)\n");
+    printf("  GPU utilization before: %d%%\n", wait_gpu_idle());
+    AttnConfig c = attn_config_default();
+    const int ctx = 32768 + 64;
+    AttnModule *m = attn_create(g_dev, c, ctx);
+    Rng r(5);
+    auto time = [&](const char *name, int reps, std::function<void(id<MTLComputeCommandEncoder>, int)> f) {
+        std::vector<double> t;
+        for (int k = 0; k < 9; k++) t.push_back(run_gpu([&](id<MTLComputeCommandEncoder> e) { for (int i = 0; i < reps; i++) f(e, i); }));
+        std::sort(t.begin(), t.end());
+        printf("  %-60s %8.1f µs\n", name, t[4] * 1e3 / reps);
+    };
+    struct Lin { const char *name; int rows, k, groups; };
+    for (const Lin &l : {Lin{"wq_a 1280 x 5120 (6.6 MB)", 1280, 5120, 1}, Lin{"wq_b 32768 x 1280 (42 MB)", 32768, 1280, 1},
+                         Lin{"wkv 512 x 5120 (2.6 MB)", 512, 5120, 1}, Lin{"wo_a 8 x 1024 x 4096 (34 MB)", 8192, 4096, 8},
+                         Lin{"wo_b 5120 x 8192 (42 MB)", 5120, 8192, 1}, Lin{"index wq_b 4096 x 1280 (5.2 MB)", 4096, 1280, 1}}) {
+        AttnTensor w[4], s[4];
+        for (int i = 0; i < 4; i++) gen_fp8(r, l.rows, l.k, w[i], s[i]);
+        const int kin = l.k * l.groups;
+        for (int n : {1, 8}) {
+            id<MTLBuffer> bx = upload(rand_bf16_vec(r, (size_t)n * kin)), by = newbuf((size_t)n * l.rows * 4);
+            char name[128];
+            snprintf(name, sizeof name, "linear %s n=%d", l.name, n);
+            time(name, 32, [&](id<MTLComputeCommandEncoder> e, int i) {
+                attn_linear(m, e, w[i % 4], s[i % 4], l.rows, l.k, l.groups, {bx, 0}, kin, {by, 0}, l.rows, n, true);
+            });
+        }
+    }
+    {
+        AttnTensor w = gen_bf16(r, (size_t)512 * 5120, 0.01f);
+        id<MTLBuffer> bx = upload(rand_bf16_vec(r, 5120)), by = newbuf(512 * 4);
+        time("linear compressor wkv bf16 512 x 5120 (5.2 MB) n=1", 8, [&](id<MTLComputeCommandEncoder> e, int) {
+            attn_linear(m, e, w, AttnTensor{}, 512, 5120, 1, {bx, 0}, 5120, {by, 0}, 512, 1, true);
+        });
+    }
+    for (int len : {1024, 8192, 32768}) {
+        const int pos = len - 1;
+        id<MTLBuffer> q = upload(rand_bf16_vec(r, 32 * 128)), w = upload(rand_bf16_vec(r, 32));
+        std::vector<uint16_t> kb((size_t)len * 128);
+        for (auto &v : kb) v = bf16_bits(r.normal());
+        id<MTLBuffer> keys = upload(kb), sc = newbuf((size_t)(len + 8) * 4);
+        id<MTLBuffer> keep = newbuf(len / 8 + 16), picks = newbuf(512 * 4);
+        char name[128];
+        snprintf(name, sizeof name, "index score, %d keys", len);
+        time(name, 32, [&](id<MTLComputeCommandEncoder> e, int) { attn_index_score(m, e, q, keys, w, sc, len + 8, pos, 1, 1); });
+        snprintf(name, sizeof name, "candidate blocks, %d scores", len);
+        time(name, 32, [&](id<MTLComputeCommandEncoder> e, int) { attn_cand_blocks(m, e, sc, len + 8, keep, len / 8 + 16, pos, 1, 1); });
+        snprintf(name, sizeof name, "top-512, %d scores (masked)", len);
+        time(name, 32, [&](id<MTLComputeCommandEncoder> e, int) {
+            attn_index_topk(m, e, sc, len + 8, keep, len / 8 + 16, true, picks, 512, pos, 1, 1);
+        });
+    }
+    {
+        const int pos = 32767;
+        id<MTLBuffer> q = upload(rand_bf16_vec(r, 8 * 64 * 512));
+        std::vector<uint16_t> wb(256 * 512), cb((size_t)(pos + 2) * 512);
+        for (auto &v : wb) v = bf16_bits(r.normal());
+        for (auto &v : cb) v = bf16_bits(r.normal());
+        std::vector<int> pk(8 * 512);
+        for (int i = 0; i < 8 * 512; i++) pk[i] = (i % 512) * 60;
+        id<MTLBuffer> win = upload(wb), comp = upload(cb), picks = upload(pk), o = newbuf(8 * 64 * 512 * 4);
+        AttnTensor sinks = gen_f32(r, 64, 0, 1);
+        time("sparse attention, 128 + 512 rows, 64 heads", 32, [&](id<MTLComputeCommandEncoder> e, int) {
+            attn_sparse(m, e, q, win, comp, picks, sinks, o, pos, 1, 1);
+        });
+        time("sparse attention, 8 rows", 32, [&](id<MTLComputeCommandEncoder> e, int) {
+            attn_sparse(m, e, q, win, comp, picks, sinks, o, pos - 7, 1, 8);
+        });
+    }
+    attn_destroy(m);
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
-        g_dev = MTLCreateSystemDefaultDevice();
-        g_q = [g_dev newCommandQueue];
+        g_ctx = stbl::mac::ctx_create();
+        g_dev = g_ctx->dev;
+        g_q = g_ctx->queue;
         g_gen = new Gen();
         printf("device: %s\n", [[g_dev name] UTF8String]);
         std::vector<std::string> what;
         for (int i = 1; i < argc; i++) what.push_back(argv[i]);
-        if (what.empty()) what = {"unit", "layers", "real"};
+        if (what.empty()) what = {"unit", "layers", "real", "api"};
         try {
             for (const auto &w : what) {
                 if (w == "unit") test_unit();
                 else if (w == "layers") test_layers();
                 else if (w == "real") test_real();
+                else if (w == "api") test_api();
                 else if (w == "bench") bench();
+                else if (w == "pieces") bench_pieces();
                 else printf("unknown: %s\n", w.c_str());
             }
         } catch (const std::exception &e) {

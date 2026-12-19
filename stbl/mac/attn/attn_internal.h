@@ -1,6 +1,6 @@
 // stbl/mac/attn: the pieces attn_encode chains, exposed for the unit tests (tests/mac/attn) and for the prefill module.
 #pragma once
-#include "attn.h"
+#include "attn_core.h"
 
 enum { ATTN_QM_NONE = 0, ATTN_QM_FP8 = 1, ATTN_QM_FP4_32 = 2, ATTN_QM_FP4_16 = 3 };  // quantization after RoPE
 enum { ATTN_ST_INPLACE = 0, ATTN_ST_RING = 1, ATTN_ST_COMP = 2 };                  // where the result goes

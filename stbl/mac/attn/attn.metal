@@ -175,63 +175,61 @@ struct LinArgs {
     uint total_rows;
 };
 
-// y[j][r] = sum_c W[r][c] * x[j][c] (* scale of block (r/32, c/32)); one simdgroup per output row, 8 bytes of weight
-// per lane per step. dtype: 0 FP8 E4M3 + UE8M0 scales, 1 BF16, 2 F32.
-template <int DT>
-inline void lin_body(device const uchar *w, device const uchar *sc, device const float *x, device float *y,
-                     constant LinArgs &a, uint r, uint lane) {
+// y[j][r] = sum_c W[r][c] * x[j][c] (* scale of block (r/32, c/32)); one simdgroup per output row, 16 bytes of weight
+// per lane per step, N positions at once (a compile-time count: the accumulators stay in registers). DT: 0 FP8 E4M3 +
+// UE8M0 scales, 1 BF16, 2 F32. x rows 16-byte aligned.
+template <int DT, int N>
+kernel void k_lin(device const uchar *w [[buffer(0)]], device const uchar *sc [[buffer(1)]],
+                  device const float *x [[buffer(2)]], device float *y [[buffer(3)]], constant LinArgs &a [[buffer(4)]],
+                  uint sg [[simdgroup_index_in_threadgroup]], uint tg [[threadgroup_position_in_grid]],
+                  uint lane [[thread_index_in_simdgroup]], uint nsg [[simdgroups_per_threadgroup]]) {
+    const uint r = tg * nsg + sg;
     if (r >= a.total_rows) return;
     const uint g = a.group_rows ? r / a.group_rows : 0;
     x += g * a.k;
-    float acc[16];
-    for (uint j = 0; j < 16; j++) acc[j] = 0.0f;
-    constexpr uint per = DT == 0 ? 8 : (DT == 1 ? 4 : 2);  // values per lane per step (8 bytes)
     constexpr uint esz = DT == 0 ? 1 : (DT == 1 ? 2 : 4);
+    constexpr uint per = 16 / esz;  // values per lane per step
+    float acc[N];
+    for (int j = 0; j < N; j++) acc[j] = 0.0f;
     device const uchar *wr = w + (size_t)r * a.k * esz;
-    const uint kb = a.k / 32;
+    device const uchar *sr = sc + (r / 32) * (a.k / 32);
     for (uint c0 = lane * per; c0 < a.k; c0 += 32 * per) {
-        float wv[8];
-        const uint2 raw = *(device const uint2 *)(wr + (size_t)c0 * esz);
+        const uint2 r0 = *(device const uint2 *)(wr + (size_t)c0 * esz), r1 = *(device const uint2 *)(wr + (size_t)c0 * esz + 8);
+        float wv[per];
         if (DT == 0) {
-            for (uint t = 0; t < 4; t++) wv[t] = e4m3_val(uchar((raw.x >> (8 * t)) & 0xffu));
-            for (uint t = 0; t < 4; t++) wv[4 + t] = e4m3_val(uchar((raw.y >> (8 * t)) & 0xffu));
+            const uint u[4] = {r0.x, r0.y, r1.x, r1.y};
+            for (uint t = 0; t < 16; t++) wv[t] = e4m3_val(uchar((u[t / 4] >> (8 * (t % 4))) & 0xffu));
         } else if (DT == 1) {
-            wv[0] = bf16_val(ushort(raw.x & 0xffffu)), wv[1] = bf16_val(ushort(raw.x >> 16));
-            wv[2] = bf16_val(ushort(raw.y & 0xffffu)), wv[3] = bf16_val(ushort(raw.y >> 16));
+            const uint u[4] = {r0.x, r0.y, r1.x, r1.y};
+            for (uint t = 0; t < 8; t++) wv[t] = bf16_val(ushort((u[t / 2] >> (16 * (t % 2))) & 0xffffu));
         } else {
-            wv[0] = as_type<float>(raw.x), wv[1] = as_type<float>(raw.y);
+            wv[0] = as_type<float>(r0.x), wv[1] = as_type<float>(r0.y), wv[2] = as_type<float>(r1.x), wv[3] = as_type<float>(r1.y);
         }
-        const float s = DT == 0 ? e8m0_val(sc[(r / 32) * kb + c0 / 32]) : 1.0f;
-        for (uint j = 0; j < a.n; j++) {
-            device const float *xj = x + j * a.xstride + c0;
+        const float s = DT == 0 ? e8m0_val(sr[c0 / 32]) : 1.0f;
+        for (int j = 0; j < N; j++) {
+            device const float4 *xj = (device const float4 *)(x + j * a.xstride + c0);
             float d = 0.0f;
-            for (uint t = 0; t < per; t++) d += wv[t] * xj[t];
+            for (uint t = 0; t < per / 4; t++) {
+                const float4 xv = xj[t];
+                d += wv[4 * t] * xv.x + wv[4 * t + 1] * xv.y + wv[4 * t + 2] * xv.z + wv[4 * t + 3] * xv.w;
+            }
             acc[j] += d * s;
         }
     }
-    for (uint j = 0; j < a.n; j++) {
+    for (int j = 0; j < N; j++) {
         const float v = simd_sum(acc[j]);
         if (lane == 0) y[j * a.ystride + r] = a.round_out ? bf16r(v) : v;
     }
 }
-kernel void k_lin_fp8(device const uchar *w [[buffer(0)]], device const uchar *sc [[buffer(1)]],
-                      device const float *x [[buffer(2)]], device float *y [[buffer(3)]], constant LinArgs &a [[buffer(4)]],
-                      uint r [[simdgroup_index_in_threadgroup]], uint tg [[threadgroup_position_in_grid]],
-                      uint lane [[thread_index_in_simdgroup]], uint nsg [[simdgroups_per_threadgroup]]) {
-    lin_body<0>(w, sc, x, y, a, tg * nsg + r, lane);
-}
-kernel void k_lin_bf16(device const uchar *w [[buffer(0)]], device const uchar *sc [[buffer(1)]],
-                       device const float *x [[buffer(2)]], device float *y [[buffer(3)]], constant LinArgs &a [[buffer(4)]],
-                       uint r [[simdgroup_index_in_threadgroup]], uint tg [[threadgroup_position_in_grid]],
-                       uint lane [[thread_index_in_simdgroup]], uint nsg [[simdgroups_per_threadgroup]]) {
-    lin_body<1>(w, sc, x, y, a, tg * nsg + r, lane);
-}
-kernel void k_lin_f32(device const uchar *w [[buffer(0)]], device const uchar *sc [[buffer(1)]],
-                      device const float *x [[buffer(2)]], device float *y [[buffer(3)]], constant LinArgs &a [[buffer(4)]],
-                      uint r [[simdgroup_index_in_threadgroup]], uint tg [[threadgroup_position_in_grid]],
-                      uint lane [[thread_index_in_simdgroup]], uint nsg [[simdgroups_per_threadgroup]]) {
-    lin_body<2>(w, sc, x, y, a, tg * nsg + r, lane);
-}
+#define LIN_INST(DT, NAME, N) template [[host_name(NAME #N)]] kernel void k_lin<DT, N>(device const uchar *, device const uchar *, \
+    device const float *, device float *, constant LinArgs &, uint, uint, uint, uint);
+#define LIN_ALL(DT, NAME) LIN_INST(DT, NAME, 1) LIN_INST(DT, NAME, 2) LIN_INST(DT, NAME, 3) LIN_INST(DT, NAME, 4) \
+    LIN_INST(DT, NAME, 5) LIN_INST(DT, NAME, 6) LIN_INST(DT, NAME, 7) LIN_INST(DT, NAME, 8) LIN_INST(DT, NAME, 9) \
+    LIN_INST(DT, NAME, 10) LIN_INST(DT, NAME, 11) LIN_INST(DT, NAME, 12) LIN_INST(DT, NAME, 13) LIN_INST(DT, NAME, 14) \
+    LIN_INST(DT, NAME, 15) LIN_INST(DT, NAME, 16)
+LIN_ALL(0, "k_lin_fp8_")
+LIN_ALL(1, "k_lin_bf16_")
+LIN_ALL(2, "k_lin_f32_")
 
 // ---- compressor ----------------------------------------------------------------------------------------------------
 
@@ -304,10 +302,10 @@ kernel void k_index_score(device const float *q [[buffer(0)]], device const usho
         const uint2 raw = *(device const uint2 *)(kr + 4 * c);
         const float4 kv = float4(bf16_val(ushort(raw.x & 0xffffu)), bf16_val(ushort(raw.x >> 16)),
                                  bf16_val(ushort(raw.y & 0xffffu)), bf16_val(ushort(raw.y >> 16)));
-        for (uint h = 0; h < a.heads; h++) acc[h] += dot(qs[h * d4 + c], kv);
+        for (uint h = 0; h < 32; h++) acc[h] += dot(qs[h * d4 + c], kv);  // heads == 32 (checked at create)
     }
     float s = 0.0f;
-    for (uint h = 0; h < a.heads; h++) s += bf16r(max(bf16r(acc[h]), 0.0f) * ws[h]);
+    for (uint h = 0; h < 32; h++) s += bf16r(max(bf16r(acc[h]), 0.0f) * ws[h]);
     score[j * a.sstride + t] = bf16r(s);
 }
 
@@ -321,9 +319,20 @@ kernel void k_index_score(device const float *q [[buffer(0)]], device const usho
             threadgroup_barrier(mem_flags::mem_threadgroup);                                              \
             const uint hi = shift == 24 ? 0u : (0xffffffffu << uint(shift + 8));                          \
             const uint pf = prefix;                                                                       \
-            for (uint i = tid; i < (N); i += nt) {                                                        \
-                const uint key = KEY(i);                                                                  \
-                if ((key & hi) == pf) atomic_fetch_add_explicit(&hist[(key >> uint(shift)) & 255u], 1u, memory_order_relaxed); \
+            for (uint i0 = 0; i0 < (N); i0 += nt) {                                                       \
+                const uint i = i0 + tid;                                                                  \
+                uint bin = 0xffffffffu;                                                                   \
+                if (i < (N)) {                                                                            \
+                    const uint key = KEY(i);                                                              \
+                    if ((key & hi) == pf) bin = (key >> uint(shift)) & 255u;                              \
+                }                                                                                         \
+                /* clustered scores share a bin: one add per simdgroup for the first lane's bin */         \
+                const uint first = simd_broadcast_first(bin);                                             \
+                const uint same = simd_sum(bin == first ? 1u : 0u);                                       \
+                if (lane == 0 && first != 0xffffffffu)                                                    \
+                    atomic_fetch_add_explicit(&hist[first], same, memory_order_relaxed);                  \
+                if (bin != first && bin != 0xffffffffu)                                                   \
+                    atomic_fetch_add_explicit(&hist[bin], 1u, memory_order_relaxed);                      \
             }                                                                                             \
             threadgroup_barrier(mem_flags::mem_threadgroup);                                              \
             if (tid == 0) {                                                                               \
@@ -506,6 +515,7 @@ kernel void k_attn_out(device const float *sc [[buffer(0)]], device const ushort
                        uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
                        uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float4 pr[640];
+    threadgroup uint rowoff[640];
     threadgroup float red[4];
     threadgroup float mb[4][16];  // running max after block b
     const uint j = tg.z, h0 = tg.y * 4, i = tg.x * 128 + tid;
@@ -537,20 +547,30 @@ kernel void k_attn_out(device const float *sc [[buffer(0)]], device const ushort
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint last = nblk - 1;
+    device const int *pk = picks + j * a.pstride;
     for (uint t = tid; t < cnt; t += 128) {
         const uint b = (t + off) / 64;
         float4 p;
         for (uint hh = 0; hh < 4; hh++)
             p[hh] = bf16r(exp(s[hh * a.lmax + t] - mb[hh][b])) * exp(mb[hh][b] - mb[hh][last]);
         pr[t] = p;
+        rowoff[t] = t < nwin ? (uint(pos - int(nwin) + 1 + int(t)) % a.ring) * a.d : uint(pk[t - nwin]) * a.d;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    device const int *pk = picks + j * a.pstride;
     float4 acc = 0.0f;
-    for (uint t = 0; t < cnt; t++) {
-        device const ushort *r = attn_row(a, win, comp, pk, pos, nwin, t);
-        acc += pr[t] * bf16_val(r[i]);
+    uint t = 0;
+    for (; t + 8 <= nwin; t += 8) {
+        float v[8];
+        for (uint u = 0; u < 8; u++) v[u] = bf16_val(win[rowoff[t + u] + i]);
+        for (uint u = 0; u < 8; u++) acc += pr[t + u] * v[u];
     }
+    for (; t < nwin; t++) acc += pr[t] * bf16_val(win[rowoff[t] + i]);
+    for (; t + 8 <= cnt; t += 8) {
+        float v[8];
+        for (uint u = 0; u < 8; u++) v[u] = bf16_val(comp[rowoff[t + u] + i]);
+        for (uint u = 0; u < 8; u++) acc += pr[t + u] * v[u];
+    }
+    for (; t < cnt; t++) acc += pr[t] * bf16_val(comp[rowoff[t] + i]);
     device float *o = out + ((size_t)j * a.heads + h0) * a.d + i;
     o[0] = bf16r(acc.x / red[0]);
     o[a.d] = bf16r(acc.y / red[1]);
