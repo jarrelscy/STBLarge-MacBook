@@ -33,6 +33,10 @@ struct stbl_model {
     int ctx = 0;
     int pos = 0;                   // the next position
     int batch_pos0 = 0, batch_n = 0;  // the last forward's first position and positions (rollback)
+    bool stubs_ok = false;         // STBL_MAC_STUBS=1: a build with stubs opens, and a forward runs up to the first stub
+    std::vector<uint64_t> rwait;   // stbl_read_wait: per layer, waits for reads, of them stalls (> 50 us), their ns
+    int ext_next = 0;              // STBL_DRAFT_EXT: the last rule round kept its whole block (the next drafts the long block)
+    bool draft_ext = false;
     bool seq_bad = false;          // a forward failed half way: the sequence needs stbl_reset or a state load
     std::string err;
 

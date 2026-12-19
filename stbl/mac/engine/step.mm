@@ -35,6 +35,11 @@ struct Forward {
     int layers, chunk, chunks;
     std::vector<Step> cmds;  // committed, in order
     bool want_logits;
+    // STBL_MAC_STUBS=1: a stub met while encoding stops the encoding there; what was encoded runs (its last layer's
+    // routing served by the host if its lookup was encoded), then the forward fails saying how far it got.
+    std::string stub;        // the stub's message
+    int signaled = -1;       // the last layer whose R was encoded
+    std::string trace;       // what ran, for the message
 
     uint64_t R(int il) const { return base + 2 * (uint64_t)il + 1; }  // the GPU: layer il routed and looked up
     uint64_t S(int il) const { return R(il) + 1; }                    // the host: layer il's slots all there
@@ -58,6 +63,7 @@ struct Forward {
         if (m->guess_top > 0 && il + 1 < layers) block::guess(md.block, k, il + 1, a, n, r, m->guess_top);
         experts::lookup(md.experts, k, n, r);
         ev::signal(k, m->ev, R(il));
+        signaled = il;
         block::shared(md.block, k, il, a, n);
         id<MTLBuffer> pool = experts::pool(md.experts);
         const size_t eb = experts::expert_bytes(md.experts, il);
@@ -80,6 +86,15 @@ struct Forward {
                 block::final_norm(m->mods.block, k, m->acts, n);
                 block::head(m->mods.block, k, m->acts, n, want_logits || m->head_screen != 1);
             }
+        } catch (const NotImplemented &e) {
+            if (!m->stubs_ok) {
+                step_cmdbuf(k);
+                throw;
+            }
+            stub = e.what();  // run what was encoded, then stop (forward())
+            step_commit(k);
+            cmds.push_back(k);
+            return;
         } catch (...) {
             step_cmdbuf(k);  // never committed: its encoder ended, the buffer dropped
             throw;
@@ -125,28 +140,47 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits, int *next) 
     m->batch_pos0 = m->pos, m->batch_n = n;
     memcpy(buf_ptr(m->acts.tokens), tokens, sizeof(int) * n);
     const bool has_engram = !c.engram_layers.empty();
-    if (has_engram) engram::begin(md.engram, tokens, n, m->pos);  // its row reads start before anything is encoded
+    if (has_engram) {  // its row reads start before anything is encoded, ahead of the expert reads (experts::hold)
+        experts::hold(md.experts, true);
+        engram::begin(md.engram, tokens, n, m->pos);
+    }
     try {
         f.encode(0);
-        if (f.chunks > 1) f.encode(1);
+        if (f.chunks > 1 && f.stub.empty()) f.encode(1);
         if (has_engram) {  // the rows, before layer 1 waits for them
             std::string e;
-            if (!engram::rows_ready(md.engram, m->timeout_ns, e)) throw std::runtime_error("Engram rows: " + e);
+            const bool ok = engram::rows_ready(md.engram, m->timeout_ns, e);
+            experts::hold(md.experts, false);
+            if (!ok) throw std::runtime_error("Engram rows: " + e);
             ev::set(m->ev_rows, f.rows);
         }
         for (int il = 0; il < c.layers; il++) {
+            if (!f.stub.empty() && il > f.signaled) break;
             const auto tw = clk::now();
             if (!ev::wait_value(m->ev, f.R(il), m->spin_ns, m->timeout_ns))
                 throw std::runtime_error("layer " + std::to_string(il) + ": the GPU did not reach its routing (timeout)");
             m->host_wait_s += since(tw);
             m->layer_waits++;
             const int misses = experts::resolve(md.experts, n, m->routes[il]);
+            double waited = 0;
             if (misses > 0) {
                 const auto tr = clk::now();
                 std::string e;
                 if (!experts::wait(md.experts, il, m->timeout_ns, e)) throw std::runtime_error("layer " + std::to_string(il) + " experts: " + e);
-                m->read_wait_s += since(tr);
+                waited = since(tr);
+                m->read_wait_s += waited;
                 m->miss_layers++;
+                uint64_t *w = &m->rwait[(size_t)il * 4];  // stbl_read_wait: waits, stalls (> 50 us), their nanoseconds
+                w[0]++, w[2] += (uint64_t)(waited * 1e9);
+                if (waited > 50e-6) w[1]++, w[3] += (uint64_t)(waited * 1e9);
+            }
+            if (!f.stub.empty()) {  // the layer the partial forward reached: what its routing asked for
+                const int *ids = buf_as<const int>(m->routes[il].ids), *hit = buf_as<const int>(m->routes[il].hit);
+                std::string t = "layer " + std::to_string(il) + " routed position 0 to experts";
+                for (int k2 = 0; k2 < c.topk; k2++) t += " " + std::to_string(ids[k2]) + (hit[k2] ? "" : "*");
+                char b[160];
+                snprintf(b, sizeof b, " (* missing at lookup); %d read in %.2f ms", misses, waited * 1e3);
+                f.trace = t + b;
             }
             ev::set(m->ev, f.S(il));
             if (il > 0) experts::release(md.experts, il - 1);  // the GPU is past layer il - 1's experts (R(il) came after them)
@@ -157,9 +191,21 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits, int *next) 
             }
         }
         for (Step &k : f.cmds) step_wait(k);  // throws with the command buffer's error
+        if (!f.stub.empty()) {
+            if (f.signaled >= 0) experts::release(md.experts, f.signaled);
+            double gpu = 0;
+            for (Step &k : f.cmds) gpu += step_gpu_ms(k);
+            f.cmds.clear();
+            m->batch_n = 0;
+            char b[200];
+            snprintf(b, sizeof b, "; the partial forward ran %.2f ms on the GPU%s%s", gpu, f.trace.empty() ? "" : "; ", f.trace.c_str());
+            fprintf(stderr, "stbl: partial forward at position %d: %s%s\n", m->pos, f.stub.c_str(), b);
+            throw NotImplemented((f.stub.substr(f.stub.find(':') + 2) + b).c_str());
+        }
         experts::release(md.experts, c.layers - 1);
         f.cmds.clear();
     } catch (...) {
+        if (has_engram) experts::hold(md.experts, false);
         f.drain();
         throw;
     }
