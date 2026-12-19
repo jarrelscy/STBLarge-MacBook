@@ -1121,6 +1121,10 @@ std::vector<float> Drafter::debug(const std::string &b, size_t count) const {
     return std::vector<float>(p, p + std::min(count, (size_t)[x length] / 4));
 }
 
+void Drafter::set_window(int b, const float *rows) {
+    memcpy([p_->B[b].win contents], rows, (size_t)p_->c.window * p_->c.head_dim * 4);
+}
+
 Drafter::Tensor Drafter::tensor(const std::string &name) const {
     const Impl &I = *p_;
     Tensor t;

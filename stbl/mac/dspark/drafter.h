@@ -124,8 +124,9 @@ class Drafter {
     // GPU microseconds of each piece of a draft at n positions (each encoded `reps` times in a command buffer of its own):
     // for tuning; run after a draft (it reuses that draft's buffers)
     std::vector<std::pair<std::string, double>> profile(int n, int reps);
-    // the window ring of block b (window x head_dim)
+    // the window ring of block b (window x head_dim), and its rows replaced (a state load; sync follows)
     std::vector<float> window(int b) const;
+    void set_window(int b, const float *rows);
 
     // Weight access for the reference (tests): a tensor's bytes and its format as stored on the device.
     struct Tensor {
