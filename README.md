@@ -24,44 +24,45 @@ requantized. The Python front end (`stblarge run`, `stblarge serve`, `scripts/be
 unchanged. The engine behind it is new and lives in `stbl/mac/`. It builds `stbl/libstbl.dylib` and
 implements the same C interface as the CUDA engine (`stbl/stbl.h`).
 
-It is a work in progress. It produces correct text. Its average decode speed is 97% of one DGX Spark's.
+It is a work in progress. It produces correct text. Its average decode speed is 99% of one DGX Spark's.
 
 ### Speed
 
 Decode speed in tokens per second, from `scripts/bench_suite.py` at its defaults: one sample per process,
 cold start, greedy, DSpark drafting on. Measured on an Apple M5 Max (40-core GPU, 128 GB) on 2026-12-20, at
-commit `01c9d55`, under the default 90 GiB memory cap. Spark figures are upstream's chart.
+commit `12383f0`, under the default 90 GiB memory cap. Spark figures are upstream's chart.
 
 | Sample | Mac, 90 GiB cap | DGX Spark |
 |---|---:|---:|
-| Code, C | 29.4 | 31.0 |
-| Code, Python | 23.8 | 26.7 |
-| Tool call, simple | 25.0 | 26.4 |
-| Tool call, parallel | 21.0 | 26.2 |
-| Tool call, multiple | 25.0 | 26.2 |
-| Airline support | 19.5 | 22.2 |
-| Chat | 21.4 | 19.3 |
-| Long document 1 (15,834-token prompt) | 18.3 | 21.3 |
-| Long writing, English | 20.8 | 18.4 |
-| Long writing, Chinese | 20.1 | 19.0 |
-| Essay, Chinese | 19.4 | 17.4 |
-| Story, English | 19.5 | 15.5 |
-| **Average of these 12** | **21.9** | **22.5** |
+| Code, C | 29.9 | 31.0 |
+| Code, Python | 24.9 | 26.7 |
+| Tool call, simple | 25.4 | 26.4 |
+| Tool call, parallel | 21.5 | 26.2 |
+| Tool call, multiple | 25.3 | 26.2 |
+| Airline support | 20.5 | 22.2 |
+| Chat | 21.7 | 19.3 |
+| Long document 1 (15,834-token prompt) | 18.7 | 21.3 |
+| Long writing, English | 20.1 | 18.4 |
+| Long writing, Chinese | 20.0 | 19.0 |
+| Essay, Chinese | 19.0 | 17.4 |
+| Story, English | 19.6 | 15.5 |
+| **Average of these 12** | **22.2** | **22.5** |
 
-- Long document 2 (a 22,435-token prompt) decodes at 18.6 tokens per second.
+- Long document 2 (a 22,435-token prompt) decodes at 19.1 tokens per second.
 - Prefill of the two long prompts is 118 tokens per second, against the Spark's 277.
 - What limits decode is reading routed experts from the SSD. The expert cache is 75.6 GiB under the 90 GiB cap,
   against about 104 GiB on the Spark.
 - Under a 100 GiB cap (`STBL_MEM_CAP_GIB=100`) the average is 22.9, above the Spark's 22.5 (Code, C 31.4; Airline
   support 22.1; Long document 2 20.0). The cache is then 80.6 GiB: it is one Metal buffer, and that is the largest
   this GPU allows. macOS can start to swap at this cap when other large apps are open.
-- The speed went from 19.4 to 21.9 in these changes:
+- The speed went from 19.4 to 22.2 in these changes:
   - The expert store guesses only one layer ahead (`STBL_MAC_LOOKAHEAD`, default 1, was 3).
   - The drafter's routed experts go through the expert store, as the model's own do. This took 6.7 GiB of
     fixed memory off and gave it to the cache.
   - The prompt pass leaves each layer's most used experts in the cache. Before, the cache held mostly the last
     layers' experts after a prompt, and decode started by missing the first layers'.
   - The embedding table is read from the checkpoint a row at a time, 1.2 GiB more cache.
+  - The stall-time guess takes 7 experts per position (was 8).
 
 ### Quality
 
