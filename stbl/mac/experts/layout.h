@@ -9,9 +9,14 @@
 // (verified on every expert of model-00004; `scan_checkpoint` checks it for every expert it finds and reports any
 // expert that does not fit, in which case it falls back to one extent per tensor).
 //
-// A cache slot holds the expert as [w1 | w2 | w3 | s1 | s2 | s3] at the fixed offsets below, so the `linear` module's
-// kernels need only the slot's base offset. Slot size is rounded up to 16 KiB (the page size), so every slot and every
-// destination of a read is page-aligned.
+// A cache slot holds the expert as [w1 | w2 | w3 | gap | s1 | s2 | s3 | gap] at the fixed offsets below, so the
+// `linear` module's kernels need only the slot's base offset; w1 and s1 are 16 KiB-aligned.
+//
+// Why the gaps: macOS reads with F_NOCACHE straight into the destination (no copy, nothing left in the buffer cache)
+// only when the file offset and the destination are both 4 KiB-aligned; otherwise the read goes through the buffer
+// cache (about 20% slower, and it fills memory with file pages: measured, docs/mac/experts.md). The checkpoint's
+// expert extents start at offsets that are 8 or 0 mod 16 and anywhere mod 4096, so the cache reads the 4 KiB-aligned
+// range around each extent (up to 8 KiB more) and then moves the bytes down into place; the gap is room for that.
 #pragma once
 #include <cstdint>
 #include <map>
@@ -32,17 +37,25 @@ constexpr uint64_t kS13Bytes = (uint64_t)kInter * (kHidden / 32);      // 368,64
 constexpr uint64_t kS2Bytes = (uint64_t)kHidden * (kInter / 32);       // 368,640    (s2: [5120][72])
 constexpr uint64_t kExpertBytes = 2 * kW13Bytes + kW2Bytes + 2 * kS13Bytes + kS2Bytes;  // 18,800,640
 constexpr uint64_t kPage = 16384;
-constexpr uint64_t kSlotBytes = (kExpertBytes + kPage - 1) / kPage * kPage;              // 18,808,832
+constexpr uint64_t kDirectAlign = 4096;  // F_NOCACHE direct reads need file offset and destination aligned to this
+constexpr uint64_t kSlotBytes = 2 * kW13Bytes + kW2Bytes + kPage + ((2 * kS13Bytes + kS2Bytes + 2 * kDirectAlign +
+                                                                    kPage - 1) / kPage * kPage);  // 18,825,216
 
 // Offsets of the six tensors inside a slot (checkpoint order: weights w1 w2 w3, then scales w1 w2 w3).
+// The last byte of an aligned read: weights read into [0, 3 * 5,898,240 + 8 KiB) < s1; scales into
+// [s1, s1 + 1,105,920 + 8 KiB) <= kSlotBytes.
 struct SlotOffsets {
   static constexpr uint64_t w1 = 0;
   static constexpr uint64_t w2 = kW13Bytes;
   static constexpr uint64_t w3 = kW13Bytes + kW2Bytes;
-  static constexpr uint64_t s1 = 2 * kW13Bytes + kW2Bytes;  // 17,694,720 = 1080 pages: page-aligned
+  static constexpr uint64_t s1 = 2 * kW13Bytes + kW2Bytes + kPage;  // 17,711,104 = 1081 pages
   static constexpr uint64_t s2 = s1 + kS13Bytes;
   static constexpr uint64_t s3 = s2 + kS2Bytes;
 };
+
+static_assert(3 * kW13Bytes + 2 * kDirectAlign <= SlotOffsets::s1, "weights' aligned read must end before s1");
+static_assert(SlotOffsets::s1 + 3 * kS13Bytes + 2 * kDirectAlign <= kSlotBytes, "scales' aligned read must fit");
+static_assert(kSlotBytes % kPage == 0 && SlotOffsets::s1 % kPage == 0, "slots and s1 are page-aligned");
 
 // One contiguous read: `len` bytes at `off` of file `file` go to `dst` bytes into the slot.
 struct Extent {

@@ -40,11 +40,14 @@ struct CacheConfig {
   int readers = 4;                         // reader threads
   uint64_t piece_bytes = 4ull << 20;       // reads are split into pieces of at most this size
   bool nocache = true;                     // F_NOCACHE on the shard files (no second copy in the buffer cache)
+  bool aligned_reads = true;               // read 4 KiB-aligned ranges and move into place (see layout.h)
   int max_layers = kLayers + 3;            // backbone + the mtp (DSpark) layers
   int max_experts = kExperts;
   double half_life = 128;                  // positions, for the decayed routing count
   double tail_frac = 0.5;                  // fraction of evictable slots (coldest by last use) scanned for a victim
   bool allocate_metal = true;              // false: plain page-aligned host memory (simulation / tests without GPU)
+  void* metal_device = nullptr;            // (__bridge void*) id<MTLDevice>, e.g. the core module's Ctx::dev;
+                                           // null: MTLCreateSystemDefaultDevice() (the same device on this Mac)
 };
 
 struct SlotRef {
@@ -66,6 +69,7 @@ struct CacheStats {
   uint64_t guesses = 0, guess_cancelled = 0, guess_abandoned = 0, guess_demoted = 0;
   uint64_t evictions = 0;
   uint64_t bytes_read = 0, pieces_read = 0, read_errors = 0;
+  double move_seconds = 0;                          // time spent moving aligned reads into place (reader threads)
   double wait_seconds = 0;                          // time blocked in wait()
   uint64_t waits = 0, waits_blocked = 0;
   std::string str() const;
@@ -125,8 +129,12 @@ class ExpertCache {
  private:
   enum class St : uint8_t { Free, Reading, Ready, Failed };
   struct Piece {
-    Extent e;
+    Extent e;       // the read: 4 KiB-aligned file range and slot destination (unless the expert is split)
+    uint64_t need;  // bytes of it that must come back (the aligned range may run past the end of the file)
     std::atomic<uint8_t> claimed{0};
+  };
+  struct Fixup {  // after the reads: move `len` bytes from `from` to `to` inside the slot
+    uint64_t from, to, len;
   };
   struct Slot {
     int key = -1;
@@ -139,6 +147,7 @@ class ExpertCache {
     uint64_t last_use = 0;
     std::unique_ptr<Piece[]> pieces;
     int n_pieces = 0;
+    std::vector<Fixup> fixups;
     std::atomic<int> pending{0};
     std::atomic<bool> failed{false};
   };

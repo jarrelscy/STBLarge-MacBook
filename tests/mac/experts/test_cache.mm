@@ -92,7 +92,10 @@ static void test_basic(const SynthSource& src) {
   for (int i = 0; i < 4; ++i) CHECK(src.slot_ok(c->slot_data(a.slots[i]), 0, a.experts[i]));
   CHECK(a.slots[0] == a.slots[2]);
   auto s = c->stats();
-  CHECK(s.lookups == 3 && s.misses == 3 && s.hits == 0 && s.bytes_read == 3 * kExpertBytes);
+  CHECK(s.lookups == 3 && s.misses == 3 && s.hits == 0);
+  // Aligned reads: each of the 2 extents read as its 4 KiB-aligned cover (at most 8 KiB more), then moved into place.
+  CHECK(s.bytes_read >= 3 * kExpertBytes && s.bytes_read <= 3 * (kExpertBytes + 4 * kDirectAlign));
+  CHECK(s.move_seconds > 0);
   c->release(a);
   Lease b = get(*c, 0, {5, 9});
   s = c->stats();

@@ -20,16 +20,16 @@ static double now_s() {
 }
 
 std::string CacheStats::str() const {
-  char b[640];
+  char b[768];
   snprintf(b, sizeof b,
            "lookups %llu hits %llu (%.2f%%) misses %llu | guesses %llu: hit %llu late %llu demoted %llu "
-           "abandoned %llu cancelled %llu | evictions %llu | read %.3f GB in %llu pieces, %llu errors | "
+           "abandoned %llu cancelled %llu | evictions %llu | read %.3f GB in %llu pieces, %llu errors, moves %.2f ms | "
            "wait %.3f ms total over %llu waits (%llu blocked)",
            (unsigned long long)lookups, (unsigned long long)hits, lookups ? 100.0 * hits / lookups : 0.0,
            (unsigned long long)misses, (unsigned long long)guesses, (unsigned long long)guess_hits,
            (unsigned long long)guess_late, (unsigned long long)guess_demoted, (unsigned long long)guess_abandoned,
            (unsigned long long)guess_cancelled, (unsigned long long)evictions, bytes_read / 1e9,
-           (unsigned long long)pieces_read, (unsigned long long)read_errors, wait_seconds * 1e3,
+           (unsigned long long)pieces_read, (unsigned long long)read_errors, move_seconds * 1e3, wait_seconds * 1e3,
            (unsigned long long)waits, (unsigned long long)waits_blocked);
   return b;
 }
@@ -73,7 +73,7 @@ std::unique_ptr<ExpertCache> ExpertCache::create(const CacheConfig& cfg, const E
   c->slots_per_buf_ = (uint32_t)std::min<uint64_t>(cfg.slots, cfg.max_buffer_bytes / kSlotBytes);
   id<MTLDevice> dev = nil;
   if (cfg.allocate_metal) {
-    dev = MTLCreateSystemDefaultDevice();
+    dev = cfg.metal_device ? (__bridge id<MTLDevice>)cfg.metal_device : MTLCreateSystemDefaultDevice();
     if (!dev) { *err = "no Metal device"; return nullptr; }
     if ((uint64_t)c->slots_per_buf_ * kSlotBytes > dev.maxBufferLength)
       c->slots_per_buf_ = (uint32_t)(dev.maxBufferLength / kSlotBytes);
@@ -181,10 +181,26 @@ int ExpertCache::take_slot_locked() {
 bool ExpertCache::start_read_locked(int s, int k, bool demand) {
   std::vector<Extent> ext = src_->extents(k / cfg_.max_experts, k % cfg_.max_experts);
   if (ext.empty()) return false;
+  // Aligned reads (two extents, the checkpoint's layout): each extent is read as the 4 KiB-aligned range around it,
+  // to a 4 KiB-aligned place in the slot, and moved down by its misalignment afterwards.
+  const bool align = cfg_.aligned_reads && ext.size() == 2;
   std::vector<Extent> pieces;
-  for (auto& e : ext)
-    for (uint64_t o = 0; o < e.len; o += cfg_.piece_bytes)
-      pieces.push_back({e.file, e.off + o, std::min(cfg_.piece_bytes, e.len - o), e.dst + o});
+  std::vector<uint64_t> need;
+  std::vector<Fixup> fixups;
+  for (auto& e : ext) {
+    uint64_t head = align ? e.off % kDirectAlign : 0;
+    uint64_t off = e.off - head;
+    uint64_t len = align ? (head + e.len + kDirectAlign - 1) / kDirectAlign * kDirectAlign : e.len;
+    if (head) fixups.push_back({e.dst + head, e.dst, e.len});
+    const uint64_t piece = align ? cfg_.piece_bytes / kDirectAlign * kDirectAlign : cfg_.piece_bytes;
+    for (uint64_t o = 0; o < len; o += piece) {
+      uint64_t n = std::min(piece, len - o);
+      pieces.push_back({e.file, off + o, n, e.dst + o});
+      // Bytes that must be there: up to the extent's real end.
+      uint64_t real_end = head + e.len;
+      need.push_back(o >= real_end ? 0 : std::min(n, real_end - o));
+    }
+  }
   Slot& x = slots_[s];
   x.key = k;
   x.st = St::Reading;
@@ -194,7 +210,11 @@ bool ExpertCache::start_read_locked(int s, int k, bool demand) {
   ++x.gen;
   x.pieces.reset(new Piece[pieces.size()]);
   x.n_pieces = (int)pieces.size();
-  for (size_t i = 0; i < pieces.size(); ++i) x.pieces[i].e = pieces[i];
+  for (size_t i = 0; i < pieces.size(); ++i) {
+    x.pieces[i].e = pieces[i];
+    x.pieces[i].need = need[i];
+  }
+  x.fixups = std::move(fixups);
   x.pending = (int)pieces.size();
   x.failed = false;
   where_[k] = s;
@@ -274,6 +294,7 @@ void ExpertCache::reader_main() {
     if (x.gen != j.gen || x.st != St::Reading || x.pieces[j.piece].claimed) continue;
     x.pieces[j.piece].claimed = 1;
     Extent e = x.pieces[j.piece].e;
+    const uint64_t need = x.pieces[j.piece].need;
     uint8_t* dst = slot_data(j.slot) + e.dst;
     int fd = src_->fd(e.file);
     lk.unlock();
@@ -281,7 +302,8 @@ void ExpertCache::reader_main() {
     bool ok = true;
     while (got < e.len) {
       ssize_t r = pread(fd, dst + got, e.len - got, e.off + got);
-      if (r <= 0) { ok = false; break; }
+      if (r < 0 || (r == 0 && got < need)) { ok = false; break; }
+      if (r == 0) break;  // end of file inside the alignment padding
       got += r;
     }
     lk.lock();
@@ -290,6 +312,19 @@ void ExpertCache::reader_main() {
     if (!ok) {
       x.failed = true;
       ++st_.read_errors;
+    }
+    if (x.pending == 1 && !x.failed && !x.abandoned && !x.fixups.empty()) {
+      // The last piece: move the aligned reads into place, outside the lock. `pending` stays 1 until the move is
+      // done, so the slot stays Reading: it cannot be evicted, cancelled or reused meanwhile (a drop marks it
+      // abandoned and finish_slot_locked frees it).
+      std::vector<Fixup> fx = x.fixups;
+      uint8_t* base = slot_data(j.slot);
+      lk.unlock();
+      double t0 = now_s();
+      for (auto& f : fx) memmove(base + f.to, base + f.from, f.len);
+      double dt = now_s() - t0;
+      lk.lock();
+      st_.move_seconds += dt;
     }
     if (--x.pending == 0) finish_slot_locked(j.slot);
   }

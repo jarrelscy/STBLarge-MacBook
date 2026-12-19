@@ -28,8 +28,8 @@ bool save_trace(const std::string& path, const Trace& t, std::string* err);
 // change).
 struct SynthParams {
   int tokens = 2000, layers = 40, experts = 384, topk = 6;
-  double reuse = 0.8, zipf = 0.6;
-  int window = 64, drift_every = 0;
+  double reuse = 0.8, zipf = 1.0;  // calibrated: ~11 misses/token at 5,900 slots (expert_sim --calibrate)
+  int window = 128, drift_every = 0;
   uint64_t seed = 1;
 };
 Trace synth_trace(const SynthParams& p);
