@@ -7,6 +7,7 @@
 #include <memory>
 #include <stdexcept>
 
+#include "block/block.h"
 #include "core/safetensors.h"
 #include "dspark/drafter.h"
 
@@ -77,7 +78,10 @@ Dspark *load(const Modules &m, std::string &err) {
         } else {
             if (!m.ckpt) throw std::runtime_error("dspark: no checkpoint reader");
             CoreSource src(*m.ckpt);
-            x->d = Drafter::open(src, c, ctx, m.ctx->dev, m.ctx->queue, embedded_source());
+            // the block module's BF16 embedding table, shared (block loads before the drafter)
+            id<MTLBuffer> emb = m.block ? block::embed_buffer(m.block) : nil;
+            if (const char *v = getenv("DSPARK_OWN_EMBED"); v && v[0] && atoi(v)) emb = nil;
+            x->d = Drafter::open(src, c, ctx, m.ctx->dev, m.ctx->queue, embedded_source(), emb, 0);
         }
         // the rule's switches as the CUDA engine reads them (core/engine_load.cu): STBL_CONF_MARGIN (1), STBL_CONF_DYN_VER (1;
         // STBL_CONF_PRICE its older name)

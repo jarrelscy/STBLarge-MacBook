@@ -72,8 +72,10 @@ class Drafter {
 #ifdef __OBJC__
     // From any tensor source, on the engine's device and queue (nil: the system default device, a queue of its own);
     // metal: the kernels' source text (empty: dspark.metal read from DSPARK_METAL or the path compiled in).
+    // embed: the main model's BF16 embedding table [vocab][dim] at byte offset embed_off, shared (the block module's), in
+    // place of a copy of embed.weight of its own (1.32 GB); nil: its own copy.
     static std::unique_ptr<Drafter> open(const TensorSource &src, const Config &c, int ctx, id<MTLDevice> dev, id<MTLCommandQueue> q,
-                                         const std::string &metal);
+                                         const std::string &metal, id<MTLBuffer> embed = nil, size_t embed_off = 0);
     static std::unique_ptr<Drafter> synthetic(uint64_t seed, int ctx, const Config &c, id<MTLDevice> dev, id<MTLCommandQueue> q,
                                               const std::string &metal);
     // The target side: the BF16 mean of the hc copies of the stream h (rows [n][hc][dim] at byte offset off) for target layer
@@ -115,7 +117,9 @@ class Drafter {
     // input ([n][dim]), logits ([n][vocab], with the head run), and the Markov context of draft k ([rank]).
     std::vector<float> last_features() const;
     std::vector<float> last_head_input() const;
-    std::vector<float> last_logits(int rows) const;
+    std::vector<float> last_logits(int rows) const;  // with the screen on: the MXFP4 copy's scores
+    std::vector<float> exact_logits(int rows);        // the FP8 copy's (the head computed again, without the screen)
+    std::vector<int> screen_counts() const;           // the screen's candidates of each pick of the last draft
     std::vector<float> last_top2() const;  // [n][2]
     // The bias the Markov head gives after token (vocab floats) and its embedding (rank floats).
     std::vector<float> markov_bias(int token);
@@ -137,7 +141,12 @@ class Drafter {
     };
     Tensor tensor(const std::string &name) const;  // names as the checkpoint's under mtp.<b>. / embed / head8
     size_t resident_bytes() const;
+    bool shares_embedding() const;
     uint64_t expert_slot_bytes() const;
+    struct ExpertOffsets {
+        uint64_t w1, w1s, w3, w3s, w2, w2s, bytes;  // byte offsets of a slot's codes and scales (the checkpoint's order)
+    };
+    ExpertOffsets expert_offsets() const;
     const float *confidence_weights() const;  // [dim + rank]
 
     struct Impl;

@@ -636,3 +636,160 @@ kernel void argmax2(device const float *row [[buffer(0)]], device const float *b
         if (lane == 0) *out_id = id, out_v[0] = v, out_v[1] = v2;
     }
 }
+
+// ---- the draft head's MXFP4 screen (the CUDA engine's STBL_DS_SCREEN, ops/draft_screen.cu) -----------------------------
+// At load: the FP8 copy (32 x 32 tiles) as MXFP4 (codes [V][k / 2], value 2i in the low nibble; UE8M0 scales [V][k / 32]),
+// one simdgroup a 32-value block; and per row the bound cb[r] of |q8_r - q4_r| (Cauchy-Schwarz with the FP32 roundings),
+// one simdgroup a row. Per draft: A = the MXFP4 copy's scores (linear's FP4 gemv); per pick, the rows whose window
+// A + B +- c cb |xq| reaches the second-largest window bottom are computed exactly from the FP8 copy, and their argmax and
+// top two are the pick (c = 0.1, the drafter's calibration: a window, not a proof, as the CUDA engine's).
+inline float fp4_round(float a) {  // |v| <= 6 to E2M1, nearest (ties to the even code)
+    return a <= 0.25f ? 0.f : a < 0.75f ? 0.5f : a <= 1.25f ? 1.f : a < 1.75f ? 1.5f : a <= 2.5f ? 2.f : a < 3.5f ? 3.f : a <= 5.f ? 4.f : 6.f;
+}
+kernel void quant_mx4(device const uchar *q [[buffer(0)]], device const uchar *scale [[buffer(1)]], device uchar *codes [[buffer(2)]],
+                      device uchar *s4 [[buffer(3)]], constant uint2 &a [[buffer(4)]], uint gid [[thread_position_in_grid]],
+                      uint lane [[thread_index_in_simdgroup]]) {
+    const uint rows = a.x, k = a.y, nblk = k / 32;
+    const ulong b = gid / 32;
+    if (b >= (ulong)rows * nblk) return;
+    const uint r = uint(b / nblk), kb = uint(b % nblk);
+    const float v = e4m3(q[b * 32 + lane]) * e8m0(scale[(ulong)(r / 32) * nblk + kb]);
+    const float am = max(simd_max(fabs(v)), 6.f * exp2(-126.f));
+    const uint bits = as_type<uint>(am * (1.0f / 6.0f));
+    const int e = int((bits >> 23) & 0xff) - 127 + ((bits & 0x7fffff) ? 1 : 0);
+    const float sc = ldexp(1.0f, e);
+    const float m = fp4_round(min(fabs(v) / sc, 6.f));
+    uint c = m <= 2.f ? uint(m * 2.f) : (m <= 4.f ? uint(m) + 2u : 7u);
+    if (v < 0.f && m > 0.f) c |= 8u;
+    const uint hi = simd_shuffle_down(c, 1);
+    if (!(lane & 1)) codes[b * 16 + lane / 2] = uchar(c | hi << 4);
+    if (lane == 0) s4[b] = uchar(e + 127);
+}
+kernel void ds_bound(device const uchar *q [[buffer(0)]], device const uchar *scale [[buffer(1)]], device const uchar *codes [[buffer(2)]],
+                     device const uchar *s4 [[buffer(3)]], device float *cb [[buffer(4)]], constant uint2 &a [[buffer(5)]],
+                     uint gid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint rows = a.x, k = a.y, nblk = k / 32, r = gid / 32;
+    if (r >= rows) return;
+    float d2 = 0.f, a2 = 0.f, b2 = 0.f;
+    for (uint i = lane; i < k; i += 32) {
+        const float x = e4m3(q[(ulong)r * k + i]) * e8m0(scale[(ulong)(r / 32) * nblk + i / 32]);
+        const uchar cc = codes[((ulong)r * k + i) / 2];
+        const float y = kFp4[(i & 1) ? cc >> 4 : cc & 15] * e8m0(s4[(ulong)r * nblk + i / 32]);
+        d2 += (x - y) * (x - y), a2 += x * x, b2 += y * y;
+    }
+    d2 = simd_sum(d2), a2 = simd_sum(a2), b2 = simd_sum(b2);
+    if (lane == 0) {
+        const float n = float(k / 32 + 8), u = 1.0f / 16777216.0f, gamma = n * u / (1 - n * u);
+        cb[r] = (sqrt(d2) + gamma * (sqrt(a2) + sqrt(b2))) * (1.0f + 1e-4f);  // FP32 here (no FP64 on the GPU): a margin up
+    }
+}
+// |xq_j| rounded up, one threadgroup a row
+kernel void row_norm(device const float *x [[buffer(0)]], device float *out [[buffer(1)]], constant uint &k [[buffer(2)]],
+                     uint row [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]],
+                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float part[8];
+    float s = 0.f;
+    for (uint i = tid; i < k; i += 256) s += x[(ulong)row * k + i] * x[(ulong)row * k + i];
+    s = simd_sum(s);
+    if (lane == 0) part[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float t = 0.f;
+        for (uint w = 0; w < 8; w++) t += part[w];
+        out[row] = sqrt(t) * (1.0f + 1e-5f);
+    }
+}
+struct ScreenArgs {
+    uint rows, k, nparts, pad;
+    float c, pad0, pad1, pad2;
+};
+inline void top2_merge(thread float &v1, thread float &v2, float w1, float w2) {
+    const float lo = min(v1, w1);
+    v1 = max(v1, w1), v2 = max(lo, max(v2, w2));
+}
+// per threadgroup the two largest window bottoms A + B - c cb X of its rows -> part[2 tg], part[2 tg + 1]
+kernel void ds_lo(device const float *A [[buffer(0)]], device const float *bias [[buffer(1)]], device const float *cb [[buffer(2)]],
+                  device const float *xnorm [[buffer(3)]], device float *part [[buffer(4)]], constant ScreenArgs &a [[buffer(5)]],
+                  uint tg [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]],
+                  uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const float X = a.c * xnorm[0];
+    float v1 = -INFINITY, v2 = -INFINITY;
+    for (uint r = tg * 256 + tid; r < a.rows; r += a.nparts * 256) top2_merge(v1, v2, A[r] + bias[r] - cb[r] * X, -INFINITY);
+    for (uint o = 16; o > 0; o >>= 1) top2_merge(v1, v2, simd_shuffle_xor(v1, o), simd_shuffle_xor(v2, o));
+    threadgroup float s1[8], s2[8];
+    if (lane == 0) s1[sg] = v1, s2[sg] = v2;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        for (uint i = 1; i < 8; i++) top2_merge(v1, v2, s1[i], s2[i]);
+        part[2 * tg] = v1, part[2 * tg + 1] = v2;
+    }
+}
+// the candidates: rows whose window top A + B + c cb X reaches the second-largest bottom -> cand[count++]
+kernel void ds_select(device const float *A [[buffer(0)]], device const float *bias [[buffer(1)]], device const float *cb [[buffer(2)]],
+                      device const float *xnorm [[buffer(3)]], device const float *part [[buffer(4)]], constant ScreenArgs &a [[buffer(5)]],
+                      device int *cand [[buffer(6)]], device atomic_int *count [[buffer(7)]], uint tg [[threadgroup_position_in_grid]],
+                      uint tid [[thread_position_in_threadgroup]]) {
+    threadgroup float T;
+    if (tid == 0) {
+        float v1 = -INFINITY, v2 = -INFINITY;
+        for (uint p = 0; p < a.nparts; p++) top2_merge(v1, v2, part[2 * p], part[2 * p + 1]);
+        T = v2;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float X = a.c * xnorm[0], t = T;
+    for (uint r = tg * 256 + tid; r < a.rows; r += a.nparts * 256)
+        if (A[r] + bias[r] + cb[r] * X >= t) cand[atomic_fetch_add_explicit(count, 1, memory_order_relaxed)] = int(r);
+}
+// the candidates' exact values from the FP8 copy (per 32-value block: products, times the tile scale) + bias; one
+// simdgroup a candidate
+kernel void ds_rows(device const uchar *w [[buffer(0)]], device const uchar *scale [[buffer(1)]], device const float *x [[buffer(2)]],
+                    device const float *bias [[buffer(3)]], device const int *cand [[buffer(4)]], device const int *count [[buffer(5)]],
+                    device float *val [[buffer(6)]], constant ScreenArgs &a [[buffer(7)]], uint gid [[thread_position_in_grid]],
+                    uint lane [[thread_index_in_simdgroup]], uint nthreads [[threads_per_grid]]) {
+    const uint nblk = a.k / 32, cnt = uint(count[0]);
+    for (uint i = gid / 32; i < cnt; i += nthreads / 32) {
+        const uint r = uint(cand[i]);
+        device const uchar *wr = w + (ulong)r * a.k;
+        float acc = 0.f;
+        for (uint kb = lane; kb < nblk; kb += 32) {
+            const uint4 b0 = *(device const uint4 *)(wr + kb * 32), b1 = *(device const uint4 *)(wr + kb * 32 + 16);
+            device const float4 *xp = (device const float4 *)(x + kb * 32);
+            float s = 0.f;
+            for (uint t = 0; t < 8; t++) {
+                const uint u = t < 4 ? b0[t] : b1[t - 4];
+                const float4 xv = xp[t];
+                s += e4m3(u & 0xff) * xv.x + e4m3((u >> 8) & 0xff) * xv.y + e4m3((u >> 16) & 0xff) * xv.z + e4m3(u >> 24) * xv.w;
+            }
+            acc += s * e8m0(scale[(ulong)(r / 32) * nblk + kb]);
+        }
+        acc = simd_sum(acc);
+        if (lane == 0) val[i] = acc + bias[r];
+    }
+}
+// argmax (ties to the lower id) and top two over the candidates; one threadgroup of 1024
+kernel void ds_reduce(device const float *val [[buffer(0)]], device const int *cand [[buffer(1)]], device const int *count [[buffer(2)]],
+                      device int *out_id [[buffer(3)]], device float *out_v [[buffer(4)]], uint tid [[thread_position_in_threadgroup]],
+                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sv[32], sv2[32];
+    threadgroup int si[32];
+    const uint cnt = uint(count[0]);
+    float v = -INFINITY, v2 = -INFINITY;
+    int id = 0x7fffffff;
+    for (uint i = tid; i < cnt; i += 1024) amax2_merge(v, id, v2, val[i], cand[i], -INFINITY);
+    for (uint o = 16; o > 0; o >>= 1) {
+        const float bv = simd_shuffle_down(v, o), bv2 = simd_shuffle_down(v2, o);
+        const int bi = simd_shuffle_down(id, o);
+        if (lane + o < 32) amax2_merge(v, id, v2, bv, bi, bv2);
+    }
+    if (lane == 0) sv[sg] = v, si[sg] = id, sv2[sg] = v2;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        v = sv[lane], id = si[lane], v2 = sv2[lane];
+        for (uint o = 16; o > 0; o >>= 1) {
+            const float bv = simd_shuffle_down(v, o), bv2 = simd_shuffle_down(v2, o);
+            const int bi = simd_shuffle_down(id, o);
+            if (lane + o < 32) amax2_merge(v, id, v2, bv, bi, bv2);
+        }
+        if (lane == 0) *out_id = id == 0x7fffffff ? 0 : id, out_v[0] = v, out_v[1] = v2;
+    }
+}
