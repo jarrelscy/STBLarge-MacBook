@@ -27,6 +27,21 @@ inline float e4m3f(uint c) {  // E4M3 (bias 7, no infinities; 0x7f / 0xff are Na
 inline float e8m0f(uint s) { return as_type<float>(s << 23); }  // UE8M0: 2^(s - 127) (s = 0 gives 0, as the CUDA engine)
 constant float kFp4[16] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
 
+// The BF16 bits of a stored code times its UE8M0 scale 2^(s - 127), by integer arithmetic on the exponent (exact: the
+// codes have 4 (E4M3) or 2 (E2M1) significant bits). Scale byte 0 gives 0, as e8m0f does. Scales above 2^120 would
+// overflow the exponent field; no checkpoint scale comes near.
+inline uint fp8_bf16(uint c, uint s) {  // c: one E4M3 byte
+    const uint e = (c >> 3) & 15u, sg = (c & 128u) << 8;
+    if (s == 0u) return sg;
+    if (e) return sg | ((e + s - 7u) << 7) | ((c & 7u) << 4);
+    return sg | (as_type<uint>(float(c & 7u) * 0.001953125f * e8m0f(s)) >> 16);  // subnormal codes
+}
+inline uint fp4_bf16(uint c, uint s) {  // c: an E2M1 code in the low 4 bits
+    const uint e = (c >> 1) & 3u, m = c & 1u, sg = (c & 8u) << 12;
+    const uint mag = s == 0u ? 0u : e ? (((e + s - 1u) << 7) | (m << 6)) : (m ? ((s - 1u) << 7) : 0u);
+    return sg | mag;
+}
+
 inline float pow2_ceil(float t) {  // the smallest power of two >= t (t > 0, normal)
     const uint b = as_type<uint>(t);
     const int e = int((b >> 23) & 0xffu) - 127 + ((b & 0x7fffffu) != 0u);
@@ -74,10 +89,9 @@ inline void deq_tile(threadgroup bfloat *ws, device const uchar *w, device const
         for (int i = tid; i < BN * BK / 4; i += NT) {
             const int r = i / (BK / 4), c = (i % (BK / 4)) * 4, n = min(n0 + r, nlast);  // rows past the matrix: its last (not stored)
             const uint v = *(device const uint *)(w + (size_t)n * K + k0 + c);
-            const float s = e8m0f(sc[(size_t)(n >> 5) * ksc + ((k0 + c) >> 5)]);
-            threadgroup bfloat *d = ws + r * BK + c;
-            d[0] = bfloat(e4m3f(v & 255u) * s), d[1] = bfloat(e4m3f((v >> 8) & 255u) * s);
-            d[2] = bfloat(e4m3f((v >> 16) & 255u) * s), d[3] = bfloat(e4m3f(v >> 24) * s);
+            const uint s = sc[(size_t)(n >> 5) * ksc + ((k0 + c) >> 5)];
+            *(threadgroup uint2 *)(ws + r * BK + c) =
+                uint2(fp8_bf16(v & 255u, s) | (fp8_bf16((v >> 8) & 255u, s) << 16), fp8_bf16((v >> 16) & 255u, s) | (fp8_bf16(v >> 24, s) << 16));
         }
     } else {  // BF16 as stored
         for (int i = tid; i < BN * BK / 4; i += NT) {
@@ -159,125 +173,88 @@ inline void deq_fp4(threadgroup bfloat *ws, device const uchar *w, device const 
     for (int i = tid; i < BN * BK / 8; i += NT) {  // 4 bytes = 8 values a step
         const int r = i / (BK / 8), c = (i % (BK / 8)) * 8;
         const uint v = *(device const uint *)(w + (size_t)(n0 + r) * (K / 2) + (k0 + c) / 2);
-        const float s = e8m0f(sc[(size_t)(n0 + r) * (K / 32) + ((k0 + c) >> 5)]);
-        threadgroup bfloat *d = ws + r * BK + c;
-#pragma clang loop unroll(full)
-        for (int j = 0; j < 8; j++) d[j] = bfloat(kFp4[(v >> (4 * j)) & 15u] * s);
+        const uint s = sc[(size_t)(n0 + r) * (K / 32) + ((k0 + c) >> 5)];
+        *(threadgroup uint4 *)(ws + r * BK + c) = uint4(fp4_bf16(v, s) | (fp4_bf16(v >> 4, s) << 16), fp4_bf16(v >> 8, s) | (fp4_bf16(v >> 12, s) << 16),
+                                                      fp4_bf16(v >> 16, s) | (fp4_bf16(v >> 20, s) << 16), fp4_bf16(v >> 24, s) | (fp4_bf16(v >> 28, s) << 16));
     }
 }
 
-// gate and up of every pair row of every expert of the batch, SwiGLU with the clamps, times the pair's routing weight:
-// mid[q][i] = bf16(silu(min(g, L)) * clamp(u, -L, L) * wt[q]), g = bf16(x_q . w1_i), u = bf16(x_q . w3_i) (the CUDA engine's
-// k_pf_swiglu on its round_out GEMMs). Grid: (I / BN, row tiles of the widest expert, experts).
-template <int BM, int BN, int NSG>
-inline void gu_body(device const bfloat *xg, device const uchar *slots, device const ulong *off, device const int *q0, device const int *cnt,
-                    device const float *wt, device float *mid, constant ExpP &p, threadgroup bfloat *ws, uint3 tg, uint tid) {
+// One FP4 product of every pair row of every expert of the batch. Grid: (Nout / BN, row tiles); row tile y is items[y]:
+// an expert entry and its first row (the host's tile plan, pf_expert_tiles). MODE 0, gate and up: K = D inputs, Nout = 2 I outputs, output n < I from w1 row n, n >= I from w3 row n - I,
+// gu[q][n] = bf16(x_q . w_n) (the CUDA engine's round_out GEMMs). MODE 1, down: K = I, Nout = D from w2,
+// eo[yi[q]][n] = bf16(midq_q . w2_n), the pair's output row yi[q] (position j, route r: j * topk + r).
+template <int MODE, int BM, int BN, int NSG>
+inline void exp_body(device const bfloat *xin, device const uchar *slots, device const ulong *off, device const int *q0, device const int *cnt,
+                     device const int *yi, device void *out, constant ExpP &p, device const int2 *items, threadgroup bfloat *ws, uint3 tg, uint tid) {
     constexpr int BK = 64, NT = NSG * 32;
-    const int e = tg.z, rows = cnt[e], m0 = tg.y * BM, n0 = tg.x * BN;
-    if (m0 >= rows) return;
-    const int qa = q0[e], K = p.D;
+    const int2 it = items[tg.y];  // (entry, first row) of this row tile
+    const int e = it.x, rows = cnt[e], m0 = it.y, n0 = tg.x * BN;
+    const int qa = q0[e], K = MODE == 0 ? p.D : p.I, Nout = MODE == 0 ? 2 * p.I : p.D;
     device const uchar *slot = slots + off[e];
+    const int sg = MODE == 1 ? 4 : n0 < p.I ? 0 : 2, nr = MODE == 0 && n0 >= p.I ? n0 - p.I : n0;  // BN divides I
+    device const uchar *wc = slot + p.seg[sg], *wsc = slot + p.seg[sg + 1];
     constexpr auto desc = matmul2d_descriptor(BM, BN, BK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<NSG>> op;
-    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> X((device bfloat *)xg + (size_t)qa * K, dextents<int32_t, 2>(K, rows));
-    tensor<threadgroup bfloat, extents<int32_t, BK, BN>, tensor_inline> G(ws, extents<int32_t, BK, BN>());
-    tensor<threadgroup bfloat, extents<int32_t, BK, BN>, tensor_inline> U(ws + BN * BK, extents<int32_t, BK, BN>());
-    auto cg = op.template get_destination_cooperative_tensor<decltype(X), decltype(G), float>();
-    auto cu = op.template get_destination_cooperative_tensor<decltype(X), decltype(G), float>();
-#pragma clang loop unroll(full)
-    for (uint16_t i = 0; i < cg.get_capacity(); ++i)
-        if (cg.is_valid_element(i)) cg[i] = 0.f, cu[i] = 0.f;
-    const bool full = m0 + BM <= rows;
-    for (int k0 = 0; k0 < K; k0 += BK) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        deq_fp4<BN, BK, NT>(ws, slot + p.seg[0], slot + p.seg[1], n0, k0, K, tid);
-        deq_fp4<BN, BK, NT>(ws + BN * BK, slot + p.seg[2], slot + p.seg[3], n0, k0, K, tid);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (full) {
-            auto tX = X.template slice<BK, BM>(k0, m0);
-            op.run(tX, G, cg), op.run(tX, U, cu);
-        } else {
-            auto tX = X.slice(k0, m0);
-            op.run(tX, G, cg), op.run(tX, U, cu);
-        }
-    }
-    const float L = p.limit;
-#pragma clang loop unroll(full)
-    for (uint16_t i = 0; i < cg.get_capacity(); ++i) {
-        if (!cg.is_valid_element(i)) continue;
-        const auto idx = cg.get_multidimensional_index(i);
-        const int m = m0 + idx[1], n = n0 + idx[0];
-        if (m >= rows) continue;
-        float gv = bf16r(cg[i]), uv = bf16r(cu[i]);
-        if (L > 0) uv = clamp(uv, -L, L), gv = min(gv, L);
-        mid[(size_t)(qa + m) * p.I + n] = bf16r(gv / (1.f + exp(-gv)) * uv * wt[qa + m]);
-    }
-}
-
-// down: eo[yi[q]][d] = bf16(mid_q . w2_d) (mid FP8-quantized, as BF16), the pair's output row yi[q] (position j, route r:
-// j * topk + r). Grid: (D / BN, row tiles, experts).
-template <int BM, int BN, int NSG>
-inline void dn_body(device const bfloat *mq, device const uchar *slots, device const ulong *off, device const int *q0, device const int *cnt,
-                    device const int *yi, device bfloat *eo, constant ExpP &p, threadgroup bfloat *ws, uint3 tg, uint tid) {
-    constexpr int BK = 64, NT = NSG * 32;
-    const int e = tg.z, rows = cnt[e], m0 = tg.y * BM, n0 = tg.x * BN;
-    if (m0 >= rows) return;
-    const int qa = q0[e], K = p.I;
-    device const uchar *slot = slots + off[e];
-    constexpr auto desc = matmul2d_descriptor(BM, BN, BK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<desc, execution_simdgroups<NSG>> op;
-    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> X((device bfloat *)mq + (size_t)qa * K, dextents<int32_t, 2>(K, rows));
+    // rows past the expert's last: the next expert's or the padding (outputs not stored)
+    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> X((device bfloat *)xin + (size_t)qa * K, dextents<int32_t, 2>(K, m0 + BM));
     tensor<threadgroup bfloat, extents<int32_t, BK, BN>, tensor_inline> W0(ws, extents<int32_t, BK, BN>());
     tensor<threadgroup bfloat, extents<int32_t, BK, BN>, tensor_inline> W1(ws + BN * BK, extents<int32_t, BK, BN>());
     auto cT = op.template get_destination_cooperative_tensor<decltype(X), decltype(W0), float>();
 #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < cT.get_capacity(); ++i)
         if (cT.is_valid_element(i)) cT[i] = 0.f;
-    const bool full = m0 + BM <= rows;
-    for (int k0 = 0, t = 0; k0 < K; k0 += BK, t ^= 1) {
-        deq_fp4<BN, BK, NT>(ws + t * BN * BK, slot + p.seg[4], slot + p.seg[5], n0, k0, K, tid);
+    for (int k0 = 0, t = 0; k0 < K; k0 += BK, t ^= 1) {  // two stages, one barrier a step
+        deq_fp4<BN, BK, NT>(ws + t * BN * BK, wc, wsc, nr, k0, K, tid);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (full) {
-            auto tX = X.template slice<BK, BM>(k0, m0);
-            if (t) op.run(tX, W1, cT); else op.run(tX, W0, cT);
-        } else {
-            auto tX = X.slice(k0, m0);
-            if (t) op.run(tX, W1, cT); else op.run(tX, W0, cT);
-        }
+        auto tX = X.template slice<BK, BM>(k0, m0);
+        if (t) op.run(tX, W1, cT);
+        else op.run(tX, W0, cT);
     }
 #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
         if (!cT.is_valid_element(i)) continue;
-        const auto idx = cT.get_multidimensional_index(i);
+        const auto idx = cT.get_multidimensional_index(i);  // [0] column, [1] row
         const int m = m0 + idx[1], n = n0 + idx[0];
-        if (m < rows) eo[(size_t)yi[qa + m] * p.D + n] = bfloat(cT[i]);
+        if (m >= rows) continue;
+        if (MODE == 0) ((device float *)out)[(size_t)(qa + m) * Nout + n] = bf16r(cT[i]);
+        else ((device bfloat *)out)[(size_t)yi[qa + m] * Nout + n] = bfloat(cT[i]);
     }
 }
 
-#define PF_GU(name, BM, BN, NSG)                                                                                                  \
-    kernel void name(device const bfloat *xg [[buffer(0)]], device const uchar *slots [[buffer(1)]], device const ulong *off [[buffer(2)]], \
-                     device const int *q0 [[buffer(3)]], device const int *cnt [[buffer(4)]], device const float *wt [[buffer(5)]],        \
-                     device float *mid [[buffer(6)]], constant ExpP &p [[buffer(7)]], uint3 tg [[threadgroup_position_in_grid]],             \
-                     uint tid [[thread_index_in_threadgroup]]) {                                                                          \
-        threadgroup bfloat ws[2 * BN * 64];                                                                                               \
-        gu_body<BM, BN, NSG>(xg, slots, off, q0, cnt, wt, mid, p, ws, tg, tid);                                                           \
-    }
-#define PF_DN(name, BM, BN, NSG)                                                                                                  \
-    kernel void name(device const bfloat *mq [[buffer(0)]], device const uchar *slots [[buffer(1)]], device const ulong *off [[buffer(2)]], \
+#define PF_EXP(name, MODE, BM, BN, NSG)                                                                                           \
+    kernel void name(device const bfloat *xin [[buffer(0)]], device const uchar *slots [[buffer(1)]], device const ulong *off [[buffer(2)]], \
                      device const int *q0 [[buffer(3)]], device const int *cnt [[buffer(4)]], device const int *yi [[buffer(5)]],          \
-                     device bfloat *eo [[buffer(6)]], constant ExpP &p [[buffer(7)]], uint3 tg [[threadgroup_position_in_grid]],             \
-                     uint tid [[thread_index_in_threadgroup]]) {                                                                          \
+                     device void *out [[buffer(6)]], constant ExpP &p [[buffer(7)]], device const int2 *items [[buffer(8)]],                  \
+                     uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {                               \
         threadgroup bfloat ws[2 * BN * 64];                                                                                               \
-        dn_body<BM, BN, NSG>(mq, slots, off, q0, cnt, yi, eo, p, ws, tg, tid);                                                            \
+        exp_body<MODE, BM, BN, NSG>(xin, slots, off, q0, cnt, yi, out, p, items, ws, tg, tid);                                                   \
     }
-PF_GU(pf_exp_gu_32x64, 32, 64, 4)
-PF_GU(pf_exp_gu_64x64, 64, 64, 4)
-PF_GU(pf_exp_gu_128x64, 128, 64, 4)
-PF_GU(pf_exp_gu_256x64, 256, 64, 8)
-PF_DN(pf_exp_dn_32x64, 32, 64, 4)
-PF_DN(pf_exp_dn_64x64, 64, 64, 4)
-PF_DN(pf_exp_dn_128x64, 128, 64, 4)
-PF_DN(pf_exp_dn_256x64, 256, 64, 8)
+PF_EXP(pf_exp_gu_32x64, 0, 32, 64, 4)
+PF_EXP(pf_exp_gu_64x64, 0, 64, 64, 4)
+PF_EXP(pf_exp_gu_128x64, 0, 128, 64, 4)
+PF_EXP(pf_exp_gu_256x64, 0, 256, 64, 8)
+PF_EXP(pf_exp_dn_32x64, 1, 32, 64, 4)
+PF_EXP(pf_exp_dn_64x64, 1, 64, 64, 4)
+PF_EXP(pf_exp_dn_128x64, 1, 128, 64, 4)
+PF_EXP(pf_exp_dn_256x64, 1, 256, 64, 8)
+
+// SwiGLU with the clamps and the pair's routing weight, then act_quant of the result (the CUDA engine's k_pf_swiglu and
+// stbl_act_quant_fp8): mid = bf16(silu(min(g, L)) * clamp(u, -L, L) * wt[q]), g = gu[q][i], u = gu[q][I + i];
+// midq[q][i] = act_quant(mid) (BF16), mid itself into midf when p.z. One thread a value, a SIMD group 32 values of a row.
+kernel void pf_swiglu_quant(device const float *gu [[buffer(0)]], device const float *wt [[buffer(1)]], device bfloat *midq [[buffer(2)]],
+                            device float *midf [[buffer(3)]], constant uint4 &p [[buffer(4)]],  // Q, I, write midf, limit (float bits)
+                            uint i [[thread_position_in_grid]]) {
+    const uint I = p.y, q = i / I, c = i % I;
+    if (q >= p.x) return;  // I % 32 == 0: whole SIMD groups leave together
+    const float L = as_type<float>(p.w);
+    float gv = gu[(size_t)q * 2 * I + c], uv = gu[(size_t)q * 2 * I + I + c];
+    if (L > 0) uv = clamp(uv, -L, L), gv = min(gv, L);
+    const float v = bf16r(gv / (1.f + exp(-gv)) * uv * wt[q]);
+    if (p.z) midf[i] = v;
+    const float amax = max(simd_max(fabs(v)), 1e-4f);
+    const float s = pow2_ceil(amax * (1.0f / 448.0f));
+    midq[i] = bfloat(bf16r(e4m3_round(clamp(v / s, -448.f, 448.f)) * s));
+}
 
 // ---- gathers and sums ---------------------------------------------------------------------------------------------
 // dst[q][k] = src[xi[q]][k] (BF16 rows of k values, 4 a thread)

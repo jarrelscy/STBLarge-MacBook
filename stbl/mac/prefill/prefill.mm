@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <cstring>
 #include <string>
 
 namespace stbl_mac {
@@ -138,6 +139,15 @@ PfSlotLayout pf_slot_layout_packed(int D, int I) {
     return l;
 }
 
+PfSlotLayout pf_slot_layout_checkpoint(int D, int I) {
+    PfSlotLayout l;
+    const uint64_t c13 = (uint64_t)I * D / 2, s13 = (uint64_t)I * D / 32, c2 = (uint64_t)D * I / 2, s2 = (uint64_t)D * I / 32;
+    l.seg[0] = 0, l.seg[4] = c13, l.seg[2] = c13 + c2;                         // codes w1, w2, w3
+    l.seg[1] = 2 * c13 + c2, l.seg[5] = 2 * c13 + c2 + s13, l.seg[3] = 2 * c13 + c2 + s13 + s2;  // scales w1, w2, w3
+    l.bytes = 2 * c13 + c2 + 2 * s13 + s2;
+    return l;
+}
+
 void pf_gather_rows(PfCtx &c, id<MTLComputeCommandEncoder> enc, PfBuf x, PfBuf xi, PfBuf xg, int rows, int k) {
     if (rows <= 0) return;
     [enc setComputePipelineState:pf_pipe(c, "pf_gather_rows")];
@@ -147,28 +157,59 @@ void pf_gather_rows(PfCtx &c, id<MTLComputeCommandEncoder> enc, PfBuf x, PfBuf x
     [enc dispatchThreads:MTLSizeMake(k / 4, rows, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
+void pf_expert_tiles(const std::vector<int> &cnt, std::vector<int> &items, int cls[5], int force_rows) {
+    static const int rows[4] = {32, 64, 128, 256};
+    std::vector<int> by[4];
+    for (int e = 0; e < (int)cnt.size(); e++) {
+        if (force_rows) {
+            const int c = force_rows == 32 ? 0 : force_rows == 64 ? 1 : force_rows == 128 ? 2 : 3;
+            for (int m = 0; m < cnt[e]; m += force_rows) by[c].push_back(e), by[c].push_back(m);
+            continue;
+        }
+        int m = 0;
+        for (; cnt[e] - m >= 256; m += 256) by[3].push_back(e), by[3].push_back(m);
+        const int r = cnt[e] - m;
+        if (r > 0) {
+            const int c = r <= 32 ? 0 : r <= 64 ? 1 : r <= 128 ? 2 : 3;
+            by[c].push_back(e), by[c].push_back(m);
+        }
+    }
+    items.clear();
+    for (int c = 0; c < 4; c++) {
+        cls[c] = (int)items.size() / 2;
+        items.insert(items.end(), by[c].begin(), by[c].end());
+    }
+    cls[4] = (int)items.size() / 2;
+    (void)rows;
+}
+
 void pf_experts(PfCtx &c, id<MTLComputeCommandEncoder> enc, const PfExperts &e) {
     if (e.ne <= 0) return;
-    const char *tile = e.tile;
-    if (!tile) {
-        const double mean = (double)e.Q / e.ne;
-        tile = mean > 160 ? "256x64" : mean > 72 ? "128x64" : mean > 40 ? "64x64" : "32x64";
-    }
-    int bm, bn, nsg;
-    tile_dims(tile, bm, bn, nsg);
+    static const char *tiles[4] = {"32x64", "64x64", "128x64", "256x64"};
+    static const int nsgs[4] = {4, 4, 4, 8};
     ExpP p{e.D, e.I, e.limit, 0, {e.lay.seg[0], e.lay.seg[1], e.lay.seg[2], e.lay.seg[3], e.lay.seg[4], e.lay.seg[5]}};
-    const int ty = (e.widest + bm - 1) / bm;
-    [enc setComputePipelineState:pf_pipe(c, std::string("pf_exp_gu_") + tile)];
-    set(enc, e.xg, 0), set(enc, e.slots, 1), set(enc, e.off, 2), set(enc, e.q0, 3), set(enc, e.cnt, 4), set(enc, e.wt, 5), set(enc, e.mid, 6);
-    [enc setBytes:&p length:sizeof p atIndex:7];
-    [enc dispatchThreadgroups:MTLSizeMake(e.I / bn, ty, e.ne) threadsPerThreadgroup:MTLSizeMake(32 * nsg, 1, 1)];
+    auto product = [&](const char *kind, PfBuf in, PfBuf out, int nout) {
+        for (int t = 0; t < 4; t++) {
+            const int n = e.cls[t + 1] - e.cls[t];
+            if (!n) continue;
+            [enc setComputePipelineState:pf_pipe(c, std::string("pf_exp_") + kind + "_" + tiles[t])];
+            set(enc, in, 0), set(enc, e.slots, 1), set(enc, e.off, 2), set(enc, e.q0, 3), set(enc, e.cnt, 4), set(enc, e.yi, 5), set(enc, out, 6);
+            [enc setBytes:&p length:sizeof p atIndex:7];
+            set(enc, PfBuf{e.items.buf, e.items.off + (size_t)e.cls[t] * 8}, 8);
+            [enc dispatchThreadgroups:MTLSizeMake(nout / 64, n, 1) threadsPerThreadgroup:MTLSizeMake(32 * nsgs[t], 1, 1)];
+        }
+    };
+    product("gu", e.xg, e.gu, 2 * e.I);
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    pf_act_quant_fp8(c, enc, e.mid, e.midq, PfBuf{}, (size_t)e.Q * e.I);
+    [enc setComputePipelineState:pf_pipe(c, "pf_swiglu_quant")];
+    set(enc, e.gu, 0), set(enc, e.wt, 1), set(enc, e.midq, 2), set(enc, e.mid.buf ? e.mid : e.gu, 3);
+    uint32_t lim;
+    memcpy(&lim, &e.limit, 4);
+    const uint32_t sp[4] = {(uint32_t)e.Q, (uint32_t)e.I, e.mid.buf ? 1u : 0u, lim};
+    [enc setBytes:sp length:16 atIndex:4];
+    [enc dispatchThreads:MTLSizeMake((size_t)e.Q * e.I, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    [enc setComputePipelineState:pf_pipe(c, std::string("pf_exp_dn_") + tile)];
-    set(enc, e.midq, 0), set(enc, e.slots, 1), set(enc, e.off, 2), set(enc, e.q0, 3), set(enc, e.cnt, 4), set(enc, e.yi, 5), set(enc, e.eo, 6);
-    [enc setBytes:&p length:sizeof p atIndex:7];
-    [enc dispatchThreadgroups:MTLSizeMake(e.D / bn, ty, e.ne) threadsPerThreadgroup:MTLSizeMake(32 * nsg, 1, 1)];
+    product("dn", e.midq, e.eo, e.D);
 }
 
 void pf_moe_sum(PfCtx &c, id<MTLComputeCommandEncoder> enc, PfBuf eo, PfBuf shared, PfBuf out, int n, int topk, int dim) {

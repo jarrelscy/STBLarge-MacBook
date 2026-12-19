@@ -153,7 +153,7 @@ static void test_dense(PfCtx &c, const DenseCase &t) {
 }
 
 // routed experts at the real shapes, few experts, skewed counts (incl. one wider than the widest tile)
-static void test_experts(PfCtx &c, const char *tile, int n, int E, uint64_t seed) {
+static void test_experts(PfCtx &c, int force_rows, int n, int E, uint64_t seed) {
     const int D = 5120, I = 2304, topk = 6;
     Rng r(seed);
     PfSlotLayout lay = pf_slot_layout_packed(D, I);
@@ -200,12 +200,16 @@ static void test_experts(PfCtx &c, const char *tile, int n, int E, uint64_t seed
     memcpy(wt.contents, b.wt.data(), Q * 4);
     id<MTLBuffer> off = pf_buf(c, ne * 8);
     for (int e = 0; e < ne; e++) ((uint64_t *)off.contents)[e] = (uint64_t)b.expert[e] * slot;
-    id<MTLBuffer> xg = pf_buf(c, (size_t)Q * D * 2), mid = pf_buf(c, (size_t)Q * I * 4), midq = pf_buf(c, (size_t)Q * I * 2),
+    id<MTLBuffer> xg = pf_buf(c, (size_t)(Q + 256) * D * 2), mid = pf_buf(c, (size_t)Q * I * 4), gub = pf_buf(c, (size_t)Q * I * 8), midq = pf_buf(c, (size_t)(Q + 256) * I * 2),
                   eo = pf_buf(c, (size_t)n * topk * D * 2);
     PfExperts ex;
     ex.xg = {xg, 0}, ex.slots = {slots, 0}, ex.off = {off, 0}, ex.q0 = {q0, 0}, ex.cnt = {cnt, 0}, ex.yi = {yi, 0}, ex.wt = {wt, 0};
-    ex.mid = {mid, 0}, ex.midq = {midq, 0}, ex.eo = {eo, 0};
-    ex.ne = ne, ex.Q = Q, ex.widest = b.widest, ex.lay = lay, ex.tile = tile;
+    ex.gu = {gub, 0}, ex.mid = {mid, 0}, ex.midq = {midq, 0}, ex.eo = {eo, 0};
+    ex.ne = ne, ex.Q = Q, ex.widest = b.widest, ex.lay = lay;
+    std::vector<int> items;
+    pf_expert_tiles(b.cnt, items, ex.cls, force_rows);
+    id<MTLBuffer> itb = ibuf(items);
+    ex.items = {itb, 0};
     run(c, [&](id<MTLComputeCommandEncoder> e) {
         pf_gather_rows(c, e, {xb, 0}, {xi, 0}, {xg, 0}, Q, D);
         [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -274,8 +278,8 @@ static void test_experts(PfCtx &c, const char *tile, int n, int E, uint64_t seed
     }
     CHECK(mbad == 0, "experts mid: %ld out of tolerance", mbad);
     CHECK(dbad == 0, "experts down: %ld out of tolerance", dbad);
-    printf("experts tile %-7s n %4d E %2d: %d pairs, widest %d; %zu rows checked (%ld down outputs); max mid err/scale %.3g, down err/sum|xw| %.3g%s\n",
-           tile ? tile : "auto", n, E, Q, b.widest, rows.size(), checked, worst_mid, worst_dn, (mbad || dbad || qbad || gbad) ? "  FAIL" : "");
+    printf("experts rows %-4d n %4d E %2d: %d pairs, widest %d; %zu rows checked (%ld down outputs); max mid err/scale %.3g, down err/sum|xw| %.3g%s\n",
+           force_rows, n, E, Q, b.widest, rows.size(), checked, worst_mid, worst_dn, (mbad || dbad || qbad || gbad) ? "  FAIL" : "");
 }
 
 static void test_moe_sum(PfCtx &c) {
@@ -351,11 +355,12 @@ int main(int argc, char **argv) {
             {"router bf16-w f32-x", 256, 384, 5120, 1, PF_X_F32, PF_W_BF16, false, nullptr, 4},
         };
         for (const auto &t : cases) test_dense(c, t);
-        test_experts(c, "32x64", 64, 12, 11);
-        test_experts(c, "64x64", 300, 24, 12);
-        test_experts(c, "128x64", 300, 12, 13);
-        test_experts(c, "256x64", 520, 8, 14);
-        test_experts(c, nullptr, 700, 40, 15);
+        test_experts(c, 32, 64, 12, 11);
+        test_experts(c, 64, 300, 24, 12);
+        test_experts(c, 128, 300, 12, 13);
+        test_experts(c, 256, 520, 8, 14);
+        test_experts(c, 0, 700, 40, 15);  // the default plan: 256-row tiles and the smallest that holds the rest
+        test_experts(c, 0, 1100, 6, 16);
         printf(g_fail ? "test_prefill: %d FAILED\n" : "test_prefill: all passed\n", g_fail);
         return g_fail ? 1 : 0;
     }

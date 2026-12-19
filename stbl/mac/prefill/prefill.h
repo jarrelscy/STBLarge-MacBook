@@ -61,22 +61,35 @@ struct PfSlotLayout {
     uint64_t bytes;
 };
 PfSlotLayout pf_slot_layout_packed(int D, int I);
+// The checkpoint's own order, one expert as two preads (core/FORMATS.md): codes w1, w2, w3, then scales w1, w2, w3.
+PfSlotLayout pf_slot_layout_checkpoint(int D, int I);
 
 struct PfExperts {
-    PfBuf xg;     // gathered activations [Q][D] BF16 (FP8-quantized), Q = number of pairs
+    // xg and midq hold Q rows and 256 rows of padding after them (any values): a tile reads past an expert's last row
+    // (its outputs there are not stored)
+    PfBuf xg;     // gathered activations [Q + 256][D] BF16 (FP8-quantized), Q = number of pairs
     PfBuf slots;  // the slot buffer
     PfBuf off;    // [ne] uint64: byte offset of entry e's slot in `slots`
     PfBuf q0, cnt, yi;  // [ne], [ne], [Q] int32
     PfBuf wt;     // [Q] float
-    PfBuf mid;    // [Q][I] FP32 scratch (SwiGLU output)
-    PfBuf midq;   // [Q][I] BF16 (mid FP8-quantized)
+    PfBuf gu;     // [Q][2 I] FP32 scratch: gate (columns < I) and up, each rounded to BF16
+    PfBuf mid;    // optional (buf nil: not written): [Q][I] FP32, the SwiGLU output before act_quant (for tests)
+    PfBuf midq;   // [Q + 256][I] BF16 (mid FP8-quantized)
     PfBuf eo;     // [n * topk][D] BF16: every pair's output at row j * topk + r
     int ne = 0, Q = 0, widest = 0, D = 5120, I = 2304;
     float limit = 10.f;
     PfSlotLayout lay{};
-    const char *tile = nullptr;  // "32x64", "64x64", "128x64", "256x64"; null: from the mean rows per expert
+    // the row tiles (pf_expert_tiles): items [n_items] int2 (entry, first row), sorted by tile class; class c (rows 32,
+    // 64, 128, 256) is items cls[c] .. cls[c + 1] - 1
+    PfBuf items;
+    int cls[5] = {0, 0, 0, 0, 0};
 };
-// gate/up + SwiGLU (+ routing weight), act_quant of mid, down into eo. Three dispatches.
+// The row tiles of a batch: each expert's rows in tiles of 256, the rest in the smallest tile that holds it (each
+// tile decodes the expert's weights once, so the fewest tiles that cover the rows). force_rows (32 / 64 / 128 / 256):
+// every tile that size instead.
+void pf_expert_tiles(const std::vector<int> &cnt, std::vector<int> &items, int cls[5], int force_rows = 0);
+// gate/up (one product over w1 and w3 rows), SwiGLU (+ routing weight) fused with act_quant, down into eo. Three
+// dispatches, with memory barriers between them.
 void pf_experts(PfCtx &c, id<MTLComputeCommandEncoder> enc, const PfExperts &e);
 // xg[q] = x[xi[q]] (BF16 rows of k values; k % 4 == 0)
 void pf_gather_rows(PfCtx &c, id<MTLComputeCommandEncoder> enc, PfBuf x, PfBuf xi, PfBuf xg, int rows, int k);
