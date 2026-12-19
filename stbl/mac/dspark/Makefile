@@ -7,21 +7,23 @@ ROOT := $(abspath $(HERE)/../../..)
 TESTS := $(ROOT)/tests/mac/dspark
 BUILD := $(HERE)build
 CKPT ?= $(HOME)/models/DeepSeek-V4.1-Flash-1214
-CXXFLAGS := -O2 -std=c++17 -Wall -Wextra -Wno-unused-parameter -I$(HERE)
-OBJCFLAGS := $(CXXFLAGS) -fobjc-arc -DDSPARK_METAL_SRC='"$(HERE)dspark.metal"'
+CXXFLAGS := -O2 -std=c++20 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -I$(HERE) -I$(ROOT)/stbl/mac
+OBJCFLAGS := $(CXXFLAGS) -fobjc-arc -DDSPARK_METAL_SRC='"$(HERE)dspark.metal"' -DSTBL_MAC_CORE_SRC_DIR='"$(ROOT)/stbl/mac/core"'
 LDFLAGS := -framework Metal -framework Foundation -pthread
 
-LIB_SRC := $(HERE)drafter.mm $(HERE)st_reader.cpp
+# (linear's routed.mm sees the engine's types on this include path, so core's context links in too)
+LIB_SRC := $(HERE)drafter.mm $(HERE)st_reader.cpp $(ROOT)/stbl/mac/linear/linear.mm $(ROOT)/stbl/mac/linear/routed.mm \
+	$(ROOT)/stbl/mac/core/mac_ctx.mm $(ROOT)/stbl/mac/core/safetensors.cpp
 LIB_HDR := $(HERE)drafter.h $(HERE)protocol.h $(HERE)formats.h $(HERE)st_reader.h
 
 .PHONY: all test test-protocol test-drafter test-engine-api test-golden bench clean
 
-# the engine's interface (dspark.h / dspark.mm) against core's shared copy and the engine's published types
-SHARED ?= $(HOME)/src/external/mac-dsv41-shared
+# the engine's interface (dspark.h / dspark.mm) against the tree's core and engine types
+CORE := $(ROOT)/stbl/mac/core
 API_FLAGS := -O2 -std=c++20 -ffp-contract=off -fobjc-arc -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
-	-I$(SHARED) -I$(ROOT)/stbl/mac -DSTBL_MAC_CORE_SRC_DIR='"$(SHARED)/core"' -DDSPARK_METAL_SRC='"$(HERE)dspark.metal"'
-API_SRC := $(HERE)dspark.mm $(LIB_SRC) $(SHARED)/core/mac_ctx.mm $(SHARED)/core/safetensors.cpp
-HAVE_SHARED := $(wildcard $(SHARED)/engine/types.h)
+	-I$(ROOT)/stbl/mac -DSTBL_MAC_CORE_SRC_DIR='"$(CORE)"' -DDSPARK_METAL_SRC='"$(HERE)dspark.metal"'
+API_SRC := $(HERE)dspark.mm $(LIB_SRC)
+HAVE_SHARED := $(wildcard $(ROOT)/stbl/mac/engine/types.h)
 
 all: $(BUILD)/test_protocol $(BUILD)/test_drafter $(BUILD)/test_golden $(if $(HAVE_SHARED),$(BUILD)/test_engine_api)
 
@@ -32,6 +34,7 @@ $(BUILD)/test_golden: $(TESTS)/test_golden.mm $(TESTS)/npz.h $(LIB_SRC) $(LIB_HD
 
 test-golden: $(BUILD)/test_golden
 	$(BUILD)/test_golden $(CKPT) $(GOLDEN)
+	DSPARK_TEST_SHARED_EMBED=1 $(BUILD)/test_golden $(CKPT) $(GOLDEN) | tail -6
 
 $(BUILD)/test_engine_api: $(TESTS)/test_engine_api.mm $(API_SRC) $(LIB_HDR) $(HERE)dspark.h $(HERE)dspark.metal Makefile
 	@mkdir -p $(BUILD)

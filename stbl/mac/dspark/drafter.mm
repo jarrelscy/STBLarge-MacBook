@@ -16,6 +16,7 @@
 #include <thread>
 
 #include "formats.h"
+#include "linear/linear.h"
 #include "st_reader.h"
 
 #ifndef DSPARK_METAL_SRC
@@ -43,13 +44,13 @@ struct Block {
     id<MTLBuffer> win;      // [window][head_dim]
 };
 
-// one expert slot: w1 codes, w1 scales, w3 codes, w3 scales, w2 codes, w2 scales (the CUDA engine's cache slot layout)
+// one expert slot in the checkpoint's order, as linear's routed kernels read it (linear::expert_layout): the codes of w1,
+// w2, w3, then their scales (18,800,640 bytes)
 struct SlotLayout {
     uint64_t w1, w1s, w3, w3s, w2, w2s, bytes;
     explicit SlotLayout(const Config &c) {
-        const uint64_t gc = (uint64_t)c.inter * c.dim / 2, gs = (uint64_t)c.inter * c.dim / 32;
-        const uint64_t dc = (uint64_t)c.dim * c.inter / 2, ds = (uint64_t)c.dim * c.inter / 32;
-        w1 = 0, w1s = gc, w3 = gc + gs, w3s = 2 * gc + gs, w2 = 2 * (gc + gs), w2s = w2 + dc, bytes = w2s + ds;
+        const uint64_t cc = (uint64_t)c.inter * c.dim / 2, sc = (uint64_t)c.inter * c.dim / 32;  // one matrix's codes, scales
+        w1 = 0, w2 = cc, w3 = 2 * cc, w1s = 3 * cc, w2s = 3 * cc + sc, w3s = 3 * cc + 2 * sc, bytes = 3 * (cc + sc);
     }
 };
 
@@ -111,17 +112,23 @@ struct Drafter::Impl {
     id<MTLLibrary> lib = nil;
     std::map<std::string, id<MTLComputePipelineState>> ps;
     size_t resident = 0;
+    // the linear module's kernels for every weight-heavy product (DSPARK_OWN=1: this module's own, for comparison)
+    linear::Linear lin;
+    bool own = false;
+    std::vector<id<MTLBuffer>> rids_b, rwts_b;  // each block's routing (linear's routed reads them from offset 0)
 
     std::vector<Block> B;
     Lin main_proj, head8;
     id<MTLBuffer> main_norm, norm_last, mk_embed, mk_head, embed;
+    size_t embed_off = 0;  // bytes (a shared table's place in its buffer)
+    bool embed_shared = false;
     std::vector<float> conf_w;
     std::unique_ptr<SlotLayout> slot;
 
     // activations (shared storage), [kMaxPos] rows
     id<MTLBuffer> h, res, t0, xn, xq, sub, pre_mix, pre_alt, post, comb, part;
     id<MTLBuffer> qa, qr, kvt, kvs, qq, o, low;
-    id<MTLBuffer> scores, rids, rwts, groups, xqm, gsh, ush, midsh, mid, eo, shout;
+    id<MTLBuffer> scores, rids, rwts, groups, ones, shscr, xqm, gsh, ush, midsh, mid, eo, shout;
     id<MTLBuffer> logits, mkcache, emb, top2, pick, toks, cs, cs_f, slots_f, mh, mx, ctxs, biases;
     int ctx = 0;
 
@@ -156,6 +163,11 @@ struct Drafter::Impl {
         lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:src.c_str()] options:opt error:&err];
         if (!lib) throw std::runtime_error(std::string("dspark: kernels: ") + [[err localizedDescription] UTF8String]);
         if (const char *v = getenv("DSPARK_RS"); v && v[0]) rs_fp8 = std::max(1, std::min(16, atoi(v)));
+        if (const char *v = getenv("DSPARK_OWN"); v && v[0]) own = atoi(v) != 0;
+        if (const char *v = getenv("DSPARK_HEAD_CFG"); v && v[0])
+            sscanf(v, "%d,%d,%d,%d", &head_cfg.g, &head_cfg.rs, &head_cfg.nsg, &head_cfg.mma);
+        std::string le;
+        if (!lin.init(dev, &le) || !lin.prepare(&le)) throw std::runtime_error("dspark: linear: " + le);
         if (const char *v = getenv("DSPARK_RS16"); v && v[0]) rs_bf16 = std::max(1, std::min(16, atoi(v)));
         for (const char *k : {"gemv_fp8", "gemv_bf16", "expert_gate_up", "expert_down", "route_topk", "moe_sum", "swiglu", "act_quant",
                               "rms_norm", "rope", "hc_dot", "hc_split", "hc_pre", "hc_post", "embed", "hc_mean", "scatter_rows", "attn",
@@ -182,6 +194,9 @@ struct Drafter::Impl {
         qa = fbuf(M * c.q_rank), qr = fbuf(M * c.q_rank), kvt = fbuf(M * c.head_dim), kvs = fbuf(M * c.head_dim), qq = fbuf(M * qd);
         o = fbuf(M * qd), low = fbuf(M * c.o_groups * c.o_rank);
         scores = fbuf((size_t)c.blocks * M * c.experts), rids = fbuf((size_t)c.blocks * M * c.topk), rwts = fbuf((size_t)c.blocks * M * c.topk);
+        ones = fbuf(M * c.topk), shscr = fbuf(M * 2 * c.inter);
+        for (size_t i = 0; i < M * c.topk; i++) ((int *)[ones contents])[i] = 1;
+        for (int b = 0; b < c.blocks; b++) rids_b.push_back(fbuf(M * c.topk)), rwts_b.push_back(fbuf(M * c.topk));
         groups = fbuf((size_t)c.blocks * kGroupInts), xqm = fbuf(M * D), gsh = fbuf(M * c.inter), ush = fbuf(M * c.inter), midsh = fbuf(M * c.inter);
         mid = fbuf(M * c.topk * c.inter), eo = fbuf(M * c.topk * D), shout = fbuf(M * D);
         logits = fbuf(M * (size_t)c.vocab), emb = fbuf(c.rank), top2 = fbuf(M * 2), pick = fbuf(M), toks = fbuf(M), cs = fbuf(M * c.rope);
@@ -234,6 +249,14 @@ struct Drafter::Impl {
     // y[j][r] (stride ys) = W x[j] (stride xs): the raw product (x already FP8-quantized for an FP8 weight)
     void gemv(id<MTLComputeCommandEncoder> e, const Lin &L, id<MTLBuffer> x, size_t xo, uint32_t xs, id<MTLBuffer> y, size_t yo, uint32_t ys,
               int n, bool round_out, uint32_t grp = 0) {
+        if (!own) {
+            linear::Matrix m;
+            m.fmt = L.type == 2 ? linear::Fmt::FP8 : linear::Fmt::BF16;
+            m.w = {L.w, 0}, m.s = {L.s, 0}, m.rows = L.R, m.k = L.K;
+            if (grp) lin.gemv_grouped(e, m, (int)grp, L.K, {x, xo * 4}, (int)xs, {y, yo * 4}, (int)ys, n, round_out);
+            else lin.gemv(e, m, {x, xo * 4}, (int)xs, {y, yo * 4}, (int)ys, n, round_out);
+            return;
+        }
         GemvArgs a{(uint32_t)L.R, (uint32_t)L.K, (uint32_t)n, xs, ys, grp, round_out ? 1u : 0u, 0};
         if (grp) a.K = (uint32_t)L.K;  // a group's columns: the weight's own (K) of the input row's grp-th part
         [e setBuffer:L.w offset:0 atIndex:0];
@@ -357,20 +380,38 @@ struct Drafter::Impl {
         const uint32_t a4[4] = {(uint32_t)c.experts, (uint32_t)c.topk, (uint32_t)n, 0};
         [e setBuffer:scores offset:so * 4 atIndex:0];
         [e setBuffer:b.gate_bias offset:0 atIndex:1];
-        [e setBuffer:rids offset:ro atIndex:2];
-        [e setBuffer:rwts offset:ro atIndex:3];
+        const int bi = (int)(&b - B.data());
+        [e setBuffer:rids_b[bi] offset:0 atIndex:2];
+        [e setBuffer:rwts_b[bi] offset:0 atIndex:3];
         [e setBytes:a4 length:16 atIndex:4];
         [e setBytes:&c.route_scale length:4 atIndex:5];
         const size_t go = (size_t)(&b - B.data()) * kGroupInts * 4;
         [e setBuffer:groups offset:go atIndex:6];
         grid_tg(e, P("route_topk"), MTLSizeMake(1, 1, 1), 32);
+        (void)ro;
+        if (!own) {
+            // linear's routed experts on the resident slots (slot = expert id; all hits): each distinct expert read once,
+            // gate + up + SwiGLU + weight + FP8 quant, then down, row j * topk + k of eo
+            linear::routed_encode(e, c.dim, c.inter, c.swiglu_limit, c.topk, b.experts, slot->bytes, c.topk, xn, eo, n, rwts_b[bi], ones,
+                                  rids_b[bi], 0);
+            // the shared expert: gate + up + SwiGLU + FP8 quant on the quantized input, then down
+            act_quant(e, xn, 0, xq, 0, (uint32_t)(n * c.dim));
+            act_quant(e, xn, 0, xqm, 0, (uint32_t)(n * c.dim));  // (kept for the tests: the experts' input)
+            auto mat = [](const Lin &L) {
+                linear::Matrix m;
+                m.fmt = linear::Fmt::FP8, m.w = {L.w, 0}, m.s = {L.s, 0}, m.rows = L.R, m.k = L.K;
+                return m;
+            };
+            lin.shared_gate_up(e, mat(b.sh1), mat(b.sh3), {xq, 0}, c.dim, {midsh, 0}, c.inter, n, c.swiglu_limit, {}, {}, {shscr, 0});
+            gemv(e, b.sh2, midsh, 0, c.inter, shout, 0, c.dim, n, true);
+        } else {
         act_quant(e, xn, 0, xqm, 0, (uint32_t)(n * c.dim));
         const uint32_t P_ = (uint32_t)(n * c.topk);
         ExpArgs ea{slot->bytes, slot->w1, slot->w1s, slot->w3, slot->w3s, slot->w2, slot->w2s, (uint32_t)c.dim, (uint32_t)c.inter,
                    (uint32_t)c.topk, P_, c.swiglu_limit, 0};
         [e setBuffer:b.experts offset:0 atIndex:0];
         [e setBuffer:groups offset:go atIndex:1];
-        [e setBuffer:rwts offset:ro atIndex:2];
+        [e setBuffer:rwts_b[bi] offset:0 atIndex:2];
         [e setBuffer:xqm offset:0 atIndex:3];
         [e setBuffer:mid offset:0 atIndex:4];
         [e setBytes:&ea length:sizeof(ea) atIndex:5];
@@ -393,6 +434,7 @@ struct Drafter::Impl {
         [e setBytes:&cnt length:4 atIndex:4];
         grid_th(e, P("swiglu"), MTLSizeMake(cnt, 1, 1));
         linear(e, b.sh2, midsh, 0, shout, 0, n);
+        }
         const uint32_t s4[4] = {(uint32_t)c.dim, (uint32_t)c.topk, 0, 0};
         [e setBuffer:eo offset:0 atIndex:0];
         [e setBuffer:shout offset:0 atIndex:1];
@@ -446,7 +488,7 @@ struct Drafter::Impl {
             for (int k = 0; k < c.hc; k++) pm[j * c.hc + k] = k == 0 ? 1.f : 0.f;
         rope_table(cs, r0, n);
         const uint32_t a2[2] = {(uint32_t)c.hc, (uint32_t)c.dim};
-        [e setBuffer:embed offset:0 atIndex:0];
+        [e setBuffer:embed offset:embed_off atIndex:0];
         [e setBuffer:toks offset:0 atIndex:1];
         [e setBuffer:h offset:0 atIndex:2];
         [e setBytes:a2 length:8 atIndex:3];
@@ -530,8 +572,15 @@ struct Drafter::Impl {
         [cb waitUntilCompleted];
         tm.picks_gpu_us += ([cb GPUEndTime] - [cb GPUStartTime]) * 1e6;
     }
+    linear::Cfg head_cfg;  // DSPARK_HEAD_CFG=g,rs,nsg,mma: the draft head's kernel configuration (default: linear's pick)
     void head(id<MTLComputeCommandEncoder> e, int n) {
         act_quant(e, xn, 0, xq, 0, (uint32_t)(n * c.dim));
+        if (!own) {
+            linear::Matrix m;
+            m.fmt = linear::Fmt::FP8, m.w = {head8.w, 0}, m.s = {head8.s, 0}, m.rows = head8.R, m.k = head8.K;
+            lin.gemv(e, m, {xq, 0}, c.dim, {logits, 0}, c.vocab, n, false, head_cfg);
+            return;
+        }
         gemv(e, head8, xq, 0, c.dim, logits, 0, c.vocab, n, false);
     }
     float confidence(int k, const float *ctxv) const {
@@ -765,7 +814,7 @@ std::unique_ptr<Drafter> Drafter::open(const std::string &dir, int ctx) {
 }
 
 std::unique_ptr<Drafter> Drafter::open(const TensorSource &source, const Config &cfg, int ctx, id<MTLDevice> dev, id<MTLCommandQueue> q,
-                                       const std::string &metal) {
+                                       const std::string &metal, id<MTLBuffer> embed, size_t embed_off) {
     std::unique_ptr<Drafter> d(new Drafter());
     Impl &I = *d->p_;
     I.c = cfg;
@@ -849,7 +898,10 @@ std::unique_ptr<Drafter> Drafter::open(const TensorSource &source, const Config 
             else I.conf_w[i] = bf16_to_f32((uint16_t)(raw[2 * i] | raw[2 * i + 1] << 8));
         }
     }
-    {
+    if (embed) {  // the block module's table
+        if ([embed length] < embed_off + (size_t)c.vocab * c.dim * 2) throw std::runtime_error("dspark: the shared embedding is too short");
+        I.embed = embed, I.embed_off = embed_off, I.embed_shared = true;
+    } else {
         const SrcTensor &em = f.need("embed.weight");
         if (em.dtype != "BF16" || em.nbytes != (uint64_t)c.vocab * c.dim * 2) throw std::runtime_error("dspark: unexpected embed.weight");
         I.embed = upload_raw(I, f, em);
@@ -902,10 +954,11 @@ std::unique_ptr<Drafter> Drafter::synthetic(uint64_t seed, int ctx, const Config
         uint8_t *base = (uint8_t *)[b.experts contents];
         const uint64_t bseed = ++id;
         parallel_for((size_t)c.experts * 6, [&](size_t t) {
-            const size_t e = t / 6, part = t % 6;
-            const uint64_t off[6] = {L.w1, L.w1s, L.w3, L.w3s, L.w2, L.w2s}, end[6] = {L.w1s, L.w3, L.w3s, L.w2, L.w2s, L.bytes};
+            const size_t e = t / 6, part = t % 6;  // codes w1, scales w1, codes w3, scales w3, codes w2, scales w2
+            const uint64_t cc = (uint64_t)c.inter * c.dim / 2, sc = cc / 16;
+            const uint64_t off[6] = {L.w1, L.w1s, L.w3, L.w3s, L.w2, L.w2s}, len[6] = {cc, sc, cc, sc, cc, sc};
             uint8_t *p = base + e * L.bytes + off[part];
-            const size_t n = end[part] - off[part];
+            const size_t n = len[part];
             Rng g{mix64(bseed * 7777 + t)};
             if (part % 2 == 0) {
                 for (size_t i = 0; i < n; i += 8) {
@@ -944,7 +997,12 @@ RuleSwitches &Drafter::switches() { return p_->sw; }
 const DraftTiming &Drafter::timing() const { return p_->tm; }
 int Drafter::pos() const { return p_->pos; }
 size_t Drafter::resident_bytes() const { return p_->resident; }
+bool Drafter::shares_embedding() const { return p_->embed_shared; }
 uint64_t Drafter::expert_slot_bytes() const { return p_->slot->bytes; }
+Drafter::ExpertOffsets Drafter::expert_offsets() const {
+    const SlotLayout &L = *p_->slot;
+    return {L.w1, L.w1s, L.w3, L.w3s, L.w2, L.w2s, L.bytes};
+}
 const float *Drafter::confidence_weights() const { return p_->conf_w.data(); }
 id<MTLDevice> Drafter::device() const { return p_->dev; }
 
@@ -1180,6 +1238,15 @@ std::vector<float> Drafter::debug(const std::string &b, size_t count) const {
                                                     {"sub", I.sub}, {"h", I.h}, {"scores", I.scores}, {"ids", I.rids}, {"wts", I.rwts},
                                                     {"mid", I.mid}, {"eo", I.eo}, {"shout", I.shout}, {"xq", I.xq}, {"xqm", I.xqm}, {"t0", I.t0},
                                                     {"xn", I.xn}, {"post", I.post}, {"comb", I.comb}, {"pre", I.pre_mix}, {"pre_alt", I.pre_alt}};
+    if (b == "ids" || b == "wts") {  // [blocks][kMaxPos][topk]
+        std::vector<float> out;
+        for (int k = 0; k < I.c.blocks; k++) {
+            const float *p = (const float *)[(b == "ids" ? I.rids_b[k] : I.rwts_b[k]) contents];
+            out.insert(out.end(), p, p + (size_t)kMaxPos * I.c.topk);
+        }
+        out.resize(std::min(count, out.size()));
+        return out;
+    }
     id<MTLBuffer> x = m.at(b);
     const float *p = (const float *)[x contents];
     return std::vector<float>(p, p + std::min(count, (size_t)[x length] / 4));
@@ -1197,7 +1264,7 @@ Drafter::Tensor Drafter::tensor(const std::string &name) const {
     };
     auto f32 = [&](id<MTLBuffer> b, int n) { t.data = [b contents], t.rows = 1, t.cols = n, t.type = 0; };
     if (name == "head8") return lin(I.head8), t;
-    if (name == "embed") return t.data = [I.embed contents], t.rows = I.c.vocab, t.cols = I.c.dim, t.type = 1, t;
+    if (name == "embed") return t.data = (const uint8_t *)[I.embed contents] + I.embed_off, t.rows = I.c.vocab, t.cols = I.c.dim, t.type = 1, t;
     if (name == "main_proj") return lin(I.main_proj), t;
     if (name == "main_norm") return f32(I.main_norm, I.c.dim), t;
     if (name == "norm") return f32(I.norm_last, I.c.dim), t;

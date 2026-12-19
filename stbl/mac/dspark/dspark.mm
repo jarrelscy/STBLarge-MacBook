@@ -16,6 +16,13 @@ struct StblMetalSource {
 };
 extern "C" const StblMetalSource stbl_mac_metal_sources[];
 
+// The block module's BF16 embedding table (docs/mac/engine.md asks block for `id<MTLBuffer> embedding(const Block *)`): a
+// weak default that says "none" until block defines it, so that the drafter shares the table from the build that has it on,
+// with no change here or in the engine; until then it loads its own copy.
+namespace stbl::mac::block {
+__attribute__((weak)) id<MTLBuffer> embedding(const Block *) { return nil; }
+}  // namespace stbl::mac::block
+
 namespace stbl::mac::dspark {
 
 namespace {
@@ -77,7 +84,9 @@ Dspark *load(const Modules &m, std::string &err) {
         } else {
             if (!m.ckpt) throw std::runtime_error("dspark: no checkpoint reader");
             CoreSource src(*m.ckpt);
-            x->d = Drafter::open(src, c, ctx, m.ctx->dev, m.ctx->queue, embedded_source());
+            id<MTLBuffer> emb = m.block ? block::embedding(m.block) : nil;
+            if (const char *v = getenv("DSPARK_OWN_EMBED"); v && v[0] && atoi(v)) emb = nil;
+            x->d = Drafter::open(src, c, ctx, m.ctx->dev, m.ctx->queue, embedded_source(), emb, 0);
         }
         // the rule's switches as the CUDA engine reads them (core/engine_load.cu): STBL_CONF_MARGIN (1), STBL_CONF_DYN_VER (1;
         // STBL_CONF_PRICE its older name)

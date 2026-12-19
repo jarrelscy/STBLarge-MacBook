@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "../../../stbl/mac/dspark/drafter.h"
+#include "../../../stbl/mac/dspark/st_reader.h"
 #include "npz.h"
 
 using namespace stbl::mac::dspark;
@@ -42,8 +43,22 @@ int main(int argc, char **argv) {
             return 0;
         }
         std::unique_ptr<Drafter> d;
+        id<MTLBuffer> shared_embed = nil;
         try {
-            d = Drafter::open(ckpt, 4096);
+            if (getenv("DSPARK_TEST_SHARED_EMBED")) {
+                // the main model's embedding table in a buffer of its own, at an offset (as the block module would share it)
+                StDir st(ckpt);
+                StDirSource src(st);
+                SrcTensor t;
+                if (!src.find("embed.weight", t)) throw std::runtime_error("no embed.weight");
+                id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+                shared_embed = [dev newBufferWithLength:t.nbytes + 16384 options:MTLResourceStorageModeShared];
+                src.read(t, 0, t.nbytes, (uint8_t *)[shared_embed contents] + 16384);
+                d = Drafter::open(src, Config::from_json(ckpt + "/config.json"), 4096, dev, nil, "", shared_embed, 16384);
+                printf("the embedding shared (an external buffer at offset 16384): resident %.2f GB\n", d->resident_bytes() / 1e9);
+            } else {
+                d = Drafter::open(ckpt, 4096);
+            }
         } catch (const std::exception &e) {
             printf("test_golden: SKIPPED (the drafter's shards: %s)\n", e.what());
             return 0;

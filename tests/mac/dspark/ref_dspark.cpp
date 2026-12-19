@@ -249,8 +249,8 @@ Out Ref::draft(int pos, int token, int n, bool with_head) const {
         Vec xq = x;
         for (int j = 0; j < n; j++) act_quant_fp8(xq.data() + (size_t)j * D, D);
         const Drafter::Tensor ex = d_.tensor(pre + "experts");
-        const uint64_t gc = (uint64_t)c.inter * D / 2, gs = (uint64_t)c.inter * D / 32;
-        const uint64_t w1 = 0, w1s = gc, w3 = gc + gs, w3s = 2 * gc + gs, w2 = 2 * (gc + gs), w2s = w2 + gc;
+        const Drafter::ExpertOffsets eo = d_.expert_offsets();
+        const uint64_t w1 = eo.w1, w1s = eo.w1s, w3 = eo.w3, w3s = eo.w3s, w2 = eo.w2, w2s = eo.w2s;
         Vec y((size_t)n * D, 0.f);
         for (int j = 0; j < n; j++) {
             std::vector<double> s(c.experts);
