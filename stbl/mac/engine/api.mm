@@ -173,7 +173,8 @@ void load(stbl_model *m, const char *path, int ctx, int expert_slots) {
     m->draft_ext = env_on("STBL_DRAFT_EXT", false);
     m->rwait.assign((size_t)m->cfg.layers * 4, 0);
     m->guess_top = (int)env_int("STBL_PREFETCH", 5);
-    m->spec_top = (int)std::max(0L, std::min(16L, env_int("STBL_MAC_SPEC", 8)));
+    // 7 (was 8): forced rounds, 512 tokens, 12 samples +0.4 to +2.0%, same tokens; 6 lost 6% on short tool calls, 4 and 12 lost
+    m->spec_top = (int)std::max(0L, std::min(16L, env_int("STBL_MAC_SPEC", 7)));
     m->commit_layers = (int)std::max(1L, env_int("STBL_MAC_COMMIT_LAYERS", 4));
     m->spin_ns = (uint64_t)std::max(0L, env_int("STBL_MAC_SPIN_US", 200)) * 1000;
     Modules &md = m->mods;
