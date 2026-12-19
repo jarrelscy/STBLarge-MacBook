@@ -144,9 +144,11 @@ struct Forward {
             [be endEncoding];
             block::spec_combine(md.block, k, il, a, g, n, r);
             block::use_spec(md.block, true);
-            if (engram::has(md.engram, t)) engram::apply(md.engram, k, t, g, n);
+            static const int skip = getenv("STBL_MAC_SPEC_SKIP") ? atoi(getenv("STBL_MAC_SPEC_SKIP")) : 0;  // debugging: 1 Engram, 2 attention
+            if (!(skip & 1) && engram::has(md.engram, t)) engram::apply(md.engram, k, t, g, n);
             block::attn_in(md.block, k, t, g, n);
-            attn_encode(attn::core(md.attn), step_encoder(k), t, pos0, n, g.xn, 0, g.sub, 0, block::spec_fp8_input(md.block), 0);
+            if (!(skip & 2))
+                attn_encode(attn::core(md.attn), step_encoder(k), t, pos0, n, g.xn, 0, g.sub, 0, block::spec_fp8_input(md.block), 0);
             block::attn_out(md.block, k, t, g, n);
             block::guess(md.block, k, t, g, n, m->sroute, m->spec_top);
             block::use_spec(md.block, false);
