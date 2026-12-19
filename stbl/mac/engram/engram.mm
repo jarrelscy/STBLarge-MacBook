@@ -176,6 +176,7 @@ void Runner::release(uint64_t t) {
 }
 
 int Runner::n_of(uint64_t t) const { return p_->r->n_of(p_->slot(t)); }
+int Runner::outstanding() const { return (int)p_->slot_of.size(); }
 RowReader &Runner::reader() { return *p_->r; }
 Kernels &Runner::kernels() { return *p_->k; }
 

@@ -309,4 +309,12 @@ void io_stats(const Store* x, uint64_t* bytes, double* wait_s, uint64_t* blockin
   *blocking = s.waits_blocked;
 }
 
+void idle(const Store* x, int64_t out[3]) {
+  int pinned = 0, reading = 0;
+  x->cache->pin_counts(&pinned, &reading);
+  int64_t leases = 0;
+  for (const Lease& l : x->leases) leases += l.valid();
+  out[0] = pinned, out[1] = reading, out[2] = leases;
+}
+
 }  // namespace stbl::mac::experts

@@ -587,6 +587,13 @@ CacheStats ExpertCache::stats() const {
   return st_;
 }
 
+void ExpertCache::pin_counts(int* pinned, int* reading) const {
+  std::lock_guard<std::mutex> g(mu_);
+  int p = 0, r = 0;
+  for (uint32_t s = 0; s < cfg_.slots; ++s) p += slots_[s].pins > 0, r += slots_[s].st == St::Reading;
+  *pinned = p, *reading = r;
+}
+
 void ExpertCache::reset_stats() {
   std::lock_guard<std::mutex> g(mu_);
   st_ = CacheStats{};
