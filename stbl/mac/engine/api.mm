@@ -10,6 +10,7 @@
 #include <stdexcept>
 
 #include "engine/engine.h"
+#include "engine/routed.h"
 #include "stbl.h"
 
 using namespace stbl::mac;
@@ -84,8 +85,23 @@ void free_all(stbl_model *m) {
     if (ctx) ctx_destroy(ctx);
 }
 
+// linear::routed builds its kernels on first use (tens of ms each, a few dozen configurations): each position count once
+// at load, both passes, on a route with no pair of pass 0 and every pair of pass 1 in slot 0 at weight 0 (its output is
+// overwritten by the first forward), so that no decode compiles (docs/mac/linear.md).
+void warm_routed(stbl_model *m) {
+    const Modules &md = m->mods;
+    if (!md.experts || experts::slots(md.experts) < 1) return;
+    Route &r = m->routes[0];
+    memset(buf_ptr(r.hit), 0, r.hit.length), memset(buf_ptr(r.slot), 0, r.slot.length), memset(buf_ptr(r.w), 0, r.w.length);
+    Step k = step_begin(md.ctx);
+    for (int n = 1; n <= kMaxPos; n++)
+        for (int pass = 0; pass < 2; pass++)
+            routed(k, m->cfg, experts::pool(md.experts), experts::expert_bytes(md.experts, 0), m->cfg.topk, m->acts, n, r, pass);
+    step_wait(k);
+}
+
 // The expert cache's bytes (docs/mac/engine.md, "Memory"). The engine's whole footprint stays under STBL_MEM_CAP_GIB
-// (default 100 GiB of the 128: the rest is macOS's and the apps'): the resident weights, the attention caches, the
+// (default 90 GiB of the 128: the rest is macOS's and the apps'): the resident weights, the attention caches, the
 // activations, Engram's rows and the drafter (fixed), the engine's host headroom (STBL_CACHE_HEADROOM_GIB, default 4 GiB +
 // 4 KiB per position of ctx, which run.py's --reserve raises) and STBL_CACHE_RESERVE_GIB (the sessions' host memory) come
 // off it, and the cache takes the rest; never more than the GPU's working set (recommendedMaxWorkingSetSize, which
@@ -122,13 +138,16 @@ void load(stbl_model *m, const char *path, int ctx, int expert_slots) {
     if (ctx < 16) throw std::runtime_error("ctx must be at least 16 positions");
     if (!read_config(path, m->cfg, e)) throw std::runtime_error(e);
     const std::string stubs = STBL_MAC_STUBS;
-    if (!stubs.empty() && !env_on("STBL_MAC_STUBS", false))
+    m->stubs_ok = env_on("STBL_MAC_STUBS", false);
+    if (!stubs.empty() && !m->stubs_ok)
         throw std::runtime_error("DeepSeek-V4.1 on Metal is not implemented yet in this build: the modules " + stubs +
                                  " are stubs (stbl/mac/<module>/module.mk missing; make -C stbl/mac modules). STBL_MAC_STUBS=1 "
                                  "opens it anyway, and each call that needs a missing module says which.");
     m->ctx = ctx;
     m->use_dspark = env_on("STBL_DSPARK", false) && m->cfg.ds_layers > 0;
     m->draft_lazy = env_on("STBL_DRAFT_LAZY", true);
+    m->draft_ext = env_on("STBL_DRAFT_EXT", false);
+    m->rwait.assign((size_t)m->cfg.layers * 4, 0);
     m->guess_top = (int)env_int("STBL_PREFETCH", 5);
     m->commit_layers = (int)std::max(1L, env_int("STBL_MAC_COMMIT_LAYERS", 4));
     m->spin_ns = (uint64_t)std::max(0L, env_int("STBL_MAC_SPIN_US", 200)) * 1000;
@@ -151,6 +170,11 @@ void load(stbl_model *m, const char *path, int ctx, int expert_slots) {
     if (!(m->ev = ev::make(md.ctx)) || !(m->ev_rows = ev::make(md.ctx))) throw std::runtime_error("Metal: no shared event");
     const int64_t cache = cache_bytes(m, ctx, expert_slots);
     if (!(md.experts = experts::open(md.ctx, md.ckpt, m->cfg, cache, e))) throw std::runtime_error("expert cache: " + e);
+    if (expert_slots <= 0 && cache > 0 && (double)experts::slots(md.experts) * experts::expert_bytes(md.experts, 0) < 0.98 * cache)
+        fprintf(stderr, "stbl: memory: the expert cache holds %d slots (%.1f GiB), one MTLBuffer's most (maxBufferLength %.2f GB)\n",
+                experts::slots(md.experts), experts::slots(md.experts) * (double)experts::expert_bytes(md.experts, 0) / kGiB,
+                md.ctx->dev.maxBufferLength / 1e9);
+    warm_routed(m);
     md.prefill = prefill::open(md, ctx, e);  // none: forwards of 8
     if (!md.prefill && !e.empty()) throw std::runtime_error("prefill: " + e);
     const long hs = env_int("STBL_HEAD_SCREEN", -1);
@@ -305,6 +329,7 @@ int stbl_rollback(stbl_model *m, int keep) {
         if (m->round_open) {  // a stbl_draft_auto round ends here: the drafter's online calibration
             if (m->mods.dspark) dspark::round_end(m->mods.dspark, m->round_drafts, keep - 1);
             m->round_open = false;
+            m->ext_next = m->mods.dspark && m->round_drafts >= dspark::block(m->mods.dspark) && keep > m->round_drafts;
         }
         rollback(m, keep);
         return 0;
@@ -317,6 +342,7 @@ void stbl_reset(stbl_model *m) {
     m->pos = 0;
     m->batch_n = 0;
     m->round_open = false;
+    m->ext_next = 0;
     Modules &md = m->mods;
     if (md.attn) attn::reset(md.attn);
     if (md.engram) engram::reset(md.engram);
@@ -425,7 +451,9 @@ int stbl_draft_auto(stbl_model *m, int token, int *ids, float *conf, double a, d
         if (token < 0 || token >= m->cfg.vocab) throw std::runtime_error("token out of range");
         const dspark::Rule rule{a, s, draft_s};
         std::string e;
-        const int r = dspark::draft(m->mods.dspark, token, m->pos, 0, &rule, ids, conf, e);
+        // STBL_DRAFT_EXT: the long block (7) after a round that kept its whole block, room permitting (core/engine_api.cu)
+        const int nb = m->draft_ext && m->ext_next && m->pos + 7 <= m->ctx ? 7 : 0;
+        const int r = dspark::draft(m->mods.dspark, token, m->pos, nb, &rule, ids, conf, e);
         if (r < 0) throw std::runtime_error(e);
         m->round_open = true, m->round_drafts = r;
         return r;
@@ -462,15 +490,31 @@ void stbl_prefetch(const stbl_model *m, uint64_t *out) {
     std::fill(out, out + 4, 0);
     if (m && m->mods.experts) experts::prefetch_stats(m->mods.experts, out);
 }
-int stbl_io_bytes(const stbl_model *, uint64_t *out, int n) {
-    std::fill(out, out + std::max(0, std::min(n, 8)), 0);
+// [0]: the expert store's bytes read (the demand and prefetch classes are not told apart here); the rest 0
+int stbl_io_bytes(const stbl_model *m, uint64_t *out, int n) {
+    uint64_t v[8] = {};
+    if (m && m->mods.experts) {
+        double w;
+        uint64_t b;
+        experts::io_stats(m->mods.experts, &v[0], &w, &b);
+    }
+    for (int i = 0; i < n && i < 8; i++) out[i] = v[i];
     return 8;
 }
 int stbl_read_wait(const stbl_model *m, uint64_t *out, int n) {
-    std::fill(out, out + std::max(0, n), 0);
-    return m ? m->cfg.layers : 0;
+    if (!m) return 0;
+    for (int i = 0; i < n && i < (int)m->rwait.size(); i++) out[i] = m->rwait[i];
+    return m->cfg.layers;
 }
-void stbl_blocking(const stbl_model *, uint64_t *out) { std::fill(out, out + 3, 0); }
+// {waits that blocked, 0, 0}: misses and promoted prefetches are not told apart here
+void stbl_blocking(const stbl_model *m, uint64_t *out) {
+    std::fill(out, out + 3, 0);
+    if (m && m->mods.experts) {
+        uint64_t b;
+        double w;
+        experts::io_stats(m->mods.experts, &b, &w, &out[0]);
+    }
+}
 int stbl_pf_disposition(const stbl_model *, uint64_t *out, int n) {
     std::fill(out, out + std::max(0, std::min(n, 10)), 0);
     return 10;

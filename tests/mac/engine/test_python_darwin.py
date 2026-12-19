@@ -116,15 +116,34 @@ class Darwin(unittest.TestCase):
 
     def test_stblarge_run_reaches_the_engine(self):
         import run as _run
+        import test_api
         if not os.path.isfile(_run.LIB):
             self.skipTest("the library is not built (make -C stbl/mac)")
         code, out = self._run({})
         self.assertNotEqual(code, 0)
-        self.assertIn("not implemented yet", out)  # stbl_open: which modules are stubs
-        code, out = self._run({"STBL_MAC_STUBS": "1"})
-        self.assertNotEqual(code, 0)
-        self.assertIn("not implemented yet", out)  # the prompt's first forward: the first stub it needs
         self.assertNotIn("Traceback", out)
+        if test_api.stubs():  # stbl_open names the stubs; with STBL_MAC_STUBS=1 the first forward the first stub it needs
+            self.assertIn("not implemented yet", out)
+            code, out = self._run({"STBL_MAC_STUBS": "1"})
+            self.assertNotEqual(code, 0)
+            self.assertIn("not implemented yet", out)
+            self.assertNotIn("Traceback", out)
+        else:  # every module in: the weightless directory fails at the first module's load, naming the tensor
+            self.assertIn("not in the checkpoint", out)
+
+    @unittest.skipUnless(os.environ.get("STBL_TEST_REAL") == "1", "STBL_TEST_REAL=1: the real checkpoint (about 16 GB of memory)")
+    def test_stblarge_run_answers(self):
+        """stblarge run MODEL -p Hello: tokens from the real checkpoint (no drafter, a 6 GiB expert cache)."""
+        env = {k: v for k, v in os.environ.items() if not k.startswith("STBL_")}
+        env.update(HF_HUB_OFFLINE="1", STBL_DSPARK="0", STBL_CACHE_MAX_GIB="6")
+        with tempfile.TemporaryDirectory() as state:
+            r = subprocess.run([sys.executable, os.path.join(STBL, "cli.py"), "run", CKPT, "-p", "Hello", "-n", "16", "--verbose",
+                                "--log", "--state-dir", state], capture_output=True, text=True, env=env, timeout=600,
+                               stdin=subprocess.DEVNULL)
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        self.assertRegex(out, r"stblarge: \d+ tokens", out)
+        self.assertIn("help", out.lower())  # "Hello! How can I help you today?"
 
 
 if __name__ == "__main__":

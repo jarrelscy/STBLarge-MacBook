@@ -21,6 +21,7 @@
 #include <stdexcept>
 
 #include "engine/engine.h"
+#include "engine/routed.h"
 
 namespace stbl::mac {
 namespace {
@@ -67,9 +68,9 @@ struct Forward {
         block::shared(md.block, k, il, a, n);
         id<MTLBuffer> pool = experts::pool(md.experts);
         const size_t eb = experts::expert_bytes(md.experts, il);
-        linear::routed(k, c, pool, eb, c.topk, a, n, r, 0);
+        routed(k, c, pool, eb, c.topk, a, n, r, 0);
         ev::wait_for(k, m->ev, S(il));
-        linear::routed(k, c, pool, eb, c.topk, a, n, r, 1);
+        routed(k, c, pool, eb, c.topk, a, n, r, 1);
         block::combine(md.block, k, il, a, n, r);
     }
 
@@ -122,12 +123,107 @@ int argmax(const float *row, int v) { return (int)(std::max_element(row, row + v
 
 }  // namespace
 
+// STBL_MAC_DUMP=DIR (a debugging aid): the forward stage by stage, each stage's command buffer waited for, its output
+// written to DIR/<pos0>.<key>.f32 (or .i32) with the golden files' keys (~/mk-ref/dsv41-1214/README.md), so that
+// tests/mac/engine/golden_stages.py finds the first stage that differs. The routing is served synchronously.
+namespace {
+void dump_buf(const std::string &dir, int pos0, const std::string &key, id<MTLBuffer> b, size_t bytes, bool ints = false) {
+    const std::string path = dir + "/" + std::to_string(pos0) + "." + key + (ints ? ".i32" : ".f32");
+    if (FILE *f = fopen(path.c_str(), "wb")) {
+        fwrite(buf_ptr(b), 1, bytes, f);
+        fclose(f);
+    }
+}
+}  // namespace
+
+void forward_dump(stbl_model *m, const char *dir, const int *tokens, int n) {
+    const ModelCfg &c = m->cfg;
+    Modules &md = m->mods;
+    const Acts &a = m->acts;
+    const size_t D = (size_t)c.dim * 4, H = (size_t)c.hc * D;
+    const int pos0 = m->pos;
+    auto run = [&](auto &&f) {
+        Step k = step_begin(md.ctx);
+        f(k);
+        step_wait(k);
+    };
+    char key[64];
+    auto K = [&](int il, const char *what) {
+        snprintf(key, sizeof key, "L%02d.%s", il, what);
+        return std::string(key);
+    };
+    if (!c.engram_layers.empty()) {
+        engram::begin(md.engram, tokens, n, pos0);
+        std::string e;
+        if (!engram::rows_ready(md.engram, m->timeout_ns, e)) throw std::runtime_error("Engram rows: " + e);
+    }
+    run([&](Step &k) { block::embed(md.block, k, a, n); });
+    dump_buf(dir, pos0, "embed.out", a.h, n * H);
+    for (int il = 0; il < c.layers; il++) {
+        Route &r = m->routes[il];
+        if (engram::has(md.engram, il)) {
+            dump_buf(dir, pos0, K(il, "engram.x_in"), a.h, n * H);
+            run([&](Step &k) { engram::apply(md.engram, k, il, a, n); });
+            dump_buf(dir, pos0, K(il, "engram.out"), a.h, n * H);
+        }
+        dump_buf(dir, pos0, K(il, "block.x_in"), a.h, n * H);
+        run([&](Step &k) { block::attn_in(md.block, k, il, a, n); });
+        dump_buf(dir, pos0, K(il, "attn.x_in"), a.xn, n * D);
+        run([&](Step &k) {
+            if (md.dspark && dspark::is_target(md.dspark, il)) dspark::capture(md.dspark, k, il, a, n);
+            attn::forward(md.attn, k, il, pos0, n, a);
+        });
+        dump_buf(dir, pos0, K(il, "attn.out"), a.sub, n * D);
+        run([&](Step &k) { block::attn_out(md.block, k, il, a, n); });
+        dump_buf(dir, pos0, K(il, "attn.stream_out"), a.res, n * H);
+        dump_buf(dir, pos0, K(il, "ffn.x_in"), a.xn, n * D);
+        run([&](Step &k) {
+            block::router(md.block, k, il, a, n, r);
+            experts::lookup(md.experts, k, n, r);
+            block::shared(md.block, k, il, a, n);
+        });
+        dump_buf(dir, pos0, K(il, "gate.indices"), r.ids, (size_t)kMaxPos * kMaxTopk * 4, true);
+        dump_buf(dir, pos0, K(il, "gate.weights"), r.w, (size_t)kMaxPos * kMaxTopk * 4);
+        dump_buf(dir, pos0, K(il, "shared.out"), a.shared, n * D);
+        if (experts::resolve(md.experts, n, r) > 0) {
+            std::string e;
+            if (!experts::wait(md.experts, il, m->timeout_ns, e)) throw std::runtime_error(e);
+        }
+        run([&](Step &k) {
+            routed(k, c, experts::pool(md.experts), experts::expert_bytes(md.experts, il), c.topk, a, n, r, 0);
+            routed(k, c, experts::pool(md.experts), experts::expert_bytes(md.experts, il), c.topk, a, n, r, 1);
+        });
+        dump_buf(dir, pos0, K(il, "routed"), a.routed, n * (size_t)kMaxTopk * D);
+        run([&](Step &k) { block::combine(md.block, k, il, a, n, r); });
+        experts::release(md.experts, il);
+        dump_buf(dir, pos0, K(il, "block.x_out"), a.h, n * H);
+    }
+    run([&](Step &k) {
+        block::final_norm(md.block, k, a, n);
+        block::head(md.block, k, a, n, true);
+    });
+    dump_buf(dir, pos0, "final.norm_out", a.xn, n * D);
+    dump_buf(dir, pos0, "final.logits", a.logits, n * (size_t)c.vocab * 4);
+}
+
 void forward(stbl_model *m, const int *tokens, int n, float *logits, int *next) {
     const ModelCfg &c = m->cfg;
     Modules &md = m->mods;
     if (n < 1 || n > kMaxPos) throw std::runtime_error("bad position count");
     if (m->pos + n > m->ctx) throw std::runtime_error("context full");
     const auto t0 = clk::now();
+    if (const char *dd = getenv("STBL_MAC_DUMP"); dd && *dd) {  // the debugging path: stage by stage, then the head as below
+        m->batch_pos0 = m->pos, m->batch_n = n;
+        memcpy(buf_ptr(m->acts.tokens), tokens, sizeof(int) * n);
+        forward_dump(m, dd, tokens, n);
+        const float *lg = buf_as<const float>(m->acts.logits);
+        if (logits) memcpy(logits, lg, sizeof(float) * (size_t)n * c.vocab);
+        for (int j = 0; j < n; j++) next[j] = argmax(lg + (size_t)j * c.vocab, c.vocab);
+        m->top1_n = -1;
+        if (md.dspark) dspark::forwarded(md.dspark, m->pos, n);
+        m->pos += n;
+        return;
+    }
     Forward f{m, n, m->pos};
     f.layers = c.layers;
     f.chunk = std::max(1, std::min(m->commit_layers, c.layers));

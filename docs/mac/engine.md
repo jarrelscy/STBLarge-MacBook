@@ -4,12 +4,12 @@ This is the integration contract of the Metal engine for DeepSeek-V4.1-Flash-121
 functions of `stbl/stbl.h` the Python front end calls and what each must do, how one decode step and one speculative
 round run on Metal, how memory is split, where the 45 ms per token goes, and what each other module must provide.
 
-Status (2026-12-19): `make -C stbl/mac` builds `stbl/libstbl.dylib` with core's published copy (Metal context,
-safetensors reader) and every other module as a stub. `stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1214` on this Mac
-loads the dylib, reads the checkpoint's config, tokenizes with the checkpoint's own chat encoding (unchanged), and stops
-with a clear "not implemented yet" that names the missing modules; with `STBL_MAC_STUBS=1` it opens the model (a Metal
-context, the 48 shards' headers, the activations, the memory line), and the prompt's first forward stops at the first
-stub it needs (`block::embed`). `make -C stbl/mac/engine test` passes (section 9).
+Status (2026-12-19, integration): every module is in (`make -C stbl/mac modules`: stubs none; core from its sources in
+the tree, which have no module.mk). `stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1214 -p Hello` answers "Hello! How can
+I help you today?" (without the drafter, `STBL_DSPARK=0`, and a 6 GiB expert cache: this agent's 20 GB memory budget;
+the drafter's path is built but not run end to end here). Against the official implementation's golden runs
+(`tests/mac/engine/golden.py`, section 9) the logits are within about the official implementation's own spread, and
+every generated position but two near ties picks the golden token.
 
 ## 1. The C interface the front end calls
 
@@ -118,7 +118,7 @@ command buffer (4 layers each; two committed ahead of the layer the host serves)
     linear::routed pass 0                      (the experts that were cached)
     wait ev >= S(il)
     linear::routed pass 1                      (the experts that were missing, now in their slots)
-    block::combine                             (shared + routed in rank order, hc_post -> h)
+    block::combine                             (shared + routed in ascending expert id, hc_post -> h)
   after layer 39: block::final_norm, block::head
 
 host, per forward:
@@ -140,7 +140,8 @@ Why it is exact and safe:
   slots are layer il's hit pass. `resolve` pins those; everything else may be evicted, and the slot table entries of later
   layers are read by their own `lookup`, which comes after the host has set S(il).
 - Bit-exact sums whatever hit or missed: each (position, rank) writes its own row `acts.routed[j][k]`, and `combine` sums
-  them in rank order; the hit/miss split changes only when a row is computed, not the arithmetic.
+  them in ascending expert id, the official `MoE.forward` order (block's default; `STBL_MAC_MOE_SUM=rank` gives the CUDA
+  engine's rank order); the hit/miss split changes only when a row is computed, not the arithmetic.
 - A failing forward sets both events past every value it uses, so everything committed runs out, then rethrows;
   the sequence is marked half written (`stbl_reset` or a state load before the next forward), as the CUDA engine does.
 
@@ -208,10 +209,12 @@ Options: `--mem-cap GIB` on `stblarge run` / `stblarge serve` / `run.py` (sets `
 total cap), and upstream's `--reserve`, `--headroom`, `--cache-max-gib` work unchanged. `stbl_open` prints one line with
 the cap, the fixed part, the headroom and the cache; `stblarge doctor` shows the cap against the machine's memory.
 
-Estimate at ctx 32,768 with the drafter: resident weights read per token 7.2 GiB (technical report, Appendix C: with the
-FP8 screening head) plus the BF16 head and the embedding 2.5 GiB, the drafter about 1 GiB, caches about 0.3 GiB, Engram's
-row cache about 1 GiB (the engram module sets it): fixed about 12 GiB; head 4.1 + 2; cache about 82 GiB, about 4,700
-experts of 17.9 MiB, 30% of the 15,360 (the Spark's 104 GiB held 39%).
+Measured at load (ctx 32,768): fixed 10.0 GiB without the drafter (block, attn, Engram's 0.36 GB, activations); the
+drafter adds 9.99 GB (its experts resident: it does not use the store) and keeps its own 1.32 GB copy of the embedding
+(request below). With the drafter: fixed about 19.3 GiB, head 4.1 + 2 (the chat's reserve), cache about 64.6 GiB =
+3,680 slots of 18,825,216 B (24% of the 15,360 experts). The store keeps its slots in one MTLBuffer, at most
+maxBufferLength (86.59 GB = 4,599 slots, 80.6 GiB); a larger cache is clamped and `stbl_open` says so (a cap of 100 GiB
+without the drafter would reach it).
 
 ## 4. Time budget: 45 ms per token (22.2 tok/s)
 
@@ -396,29 +399,73 @@ with the drafter's windows empty. The expert cache is not part of it.
   runs the macOS checks; the chat encoding gives the ids above; `stblarge run DIR -p ...` reaches the engine and stops
   with "not implemented yet" (with and without `STBL_MAC_STUBS`), no traceback.
 
-Output on 2026-12-19 (core from its shared copy; stubs: the seven other modules): `test_config: ok`; `test_api.py`: 5 tests OK;
-`test_python_darwin.py`: 6 tests OK (the tokenizer files from `STBL_TEST_TOKENIZER_DIR`, the checkpoint's download still
-running). `stbl/test_doctor.py`: 0 failed; `stbl/test_cli_errors.py`: 0 failed.
+- `test_python_darwin.py` with `STBL_TEST_REAL=1`: `stblarge run MODEL -p Hello -n 16` on the real checkpoint gives
+  tokens ("... help ...").
+- `golden.py` (not in `make test`: about 1 minute, 16 GB): the ref module's golden run (`~/mk-ref/dsv41-1214/<sample>/run.npz`)
+  fed through `stbl_step_n` (the prompt in forwards of 8, then the golden tokens one by one, teacher-forced), every
+  position's logits against the golden ones. `golden_stages.py`: with `STBL_MAC_DUMP=DIR` (engine/step.mm `forward_dump`)
+  each stage of the first 8 positions against the golden `call000-prefill.npz`, to find the first stage that differs.
+
+Output on 2026-12-19 (every module in): `test_config: ok`; `test_api.py`: 2 tests OK, 3 skipped (they need stubs);
+`test_python_darwin.py`: 7 tests OK (`STBL_TEST_REAL=1`). `stbl/test_doctor.py`: 0 failed; `stbl/test_cli_errors.py`: 0
+failed.
+
+`golden.py`, max |dlogit| per position (median / 90th percentile / max), against the official implementation's own
+spread when only its chunking changes (docs/mac/ref.md: 1.74 / 3.16 / 4.50):
+
+| Sample | positions | median | 90th | max | generated tokens equal (teacher-forced) | argmax differs at |
+|---|---|---|---|---|---|---|
+| chat | 43 | 1.71 | 3.15 | 4.45 | 15 of 16 | prompt 2, 14, 19 (margins 0.34, 0.04, 0.20); the first generated token, golden margin 0.014 |
+| c-hashtable | 52 | 1.93 | 3.31 | 6.79 | 16 of 16 | prompt 2, 11, 14, 15, 33 (margins 0.34, 0.07, 0.19, 0.20, 0.29) |
+| en-story | 45 | 1.97 | 3.31 | 5.61 | 15 of 16 | prompt 2, 28 (margins 0.34, 0.06); prompt 28 is the first generated token |
+
+So the first token that differs, in every sample, is a prompt position whose golden top-2 margin is under 0.35 (a prompt
+position's argmax is not used), and the first generated token of chat and en-story differ on golden near ties (0.014,
+0.058). The spread is near the official one (medians 1.7 to 2.0 against 1.74) but its tail is longer (max 6.8 against 4.5):
+the stage comparison shows errors of 1e-2 to 1e-1 (relative L2) entering at the attention of every layer, the size the
+attn module's notes give for an FP8 rounding flip of o or of a cached row; it is the same with one position per forward
+and with eight, and the first stage that differs from the golden one by more than 1e-3 is `L00.attn.out` at position 5
+(4e-3), with the routed experts and Engram matching once their inputs do.
+
+The bug found on the way: the expert store and linear's routed kernels disagreed on the slot layout (the store puts the
+scales 16 KiB after the codes, `experts/layout.h` `SlotOffsets::s1` = 17,711,104; `linear::routed` assumes them right
+after, 17,694,720). Every routed expert was computed from wrong scales (layer 0's output 70% off). The engine now
+encodes the same kernels with the store's offsets (`engine/routed.mm`) until the two modules agree (request below).
 
 ## 10. Not done, and requests
 
-- The step is written against the interfaces and compiles; it has not run a layer (every other module is a stub). The
-  first integration target: core + block + attn + linear + experts on synthetic weights, one layer, then 40.
-- The always-on counters `bench_suite.py` stores (`stbl_io_bytes`, `stbl_read_wait`, `stbl_blocking`, ...) are zeros; they
-  will come from the experts module's counters.
+- Not run here: the drafter end to end (`STBL_DSPARK=1`, serve's and `stblarge run`'s default: about 26 GB with even a
+  small cache, over this agent's 20 GB budget); speed (the 6 GiB cache misses nearly every expert: 4.3 tok/s, every
+  forward cold); the layer-wise prefill (prefill's `run` is not written: prompts go through forwards of 8, about 1.2 s
+  per 8 positions cold).
 - `stbl/test_cli_run.py` stops with an I/O error writing to its pseudo-terminal when run from this agent's shell (not looked
   into; it may need a real terminal).
 
-Requests to other modules:
+Requests to other modules (the engine does what it can in its own glue, said where):
 
-- core: a `module.mk` (`MAC_SRCS += $(D)/mac_ctx.mm $(D)/safetensors.cpp`, `MAC_FLAGS += -DSTBL_MAC_CORE_SRC_DIR=...`) so
-  the library builds core from the tree instead of the shared copy. The step ends the compute encoder at each event
-  (`step_cmdbuf`), so a layer is several compute passes; buffers are tracked (`ctx_alloc` default), which orders them.
-- experts: `lookup` on the GPU against a device slot table; `resolve` must never evict a slot pinned by the current
-  layer's hit pass; the counters behind `stbl_io_bytes` / `stbl_read_wait` / `stbl_blocking`.
-- block: the router's top-k on the GPU must order ties as the CUDA engine (`top_k`: ties to the lower index); `guess`
-  interleaved by rank as `interleave_topk`.
-- linear: `routed` writing each (position, rank) to its own row, the weight in the SwiGLU (`WeightAt::kInAct`).
-- dspark: the rule of `core/spec.cu` `draft` inside `draft`, and its MoE through the store (groups 40 to 42) with the same
-  handshake.
-- ref: `bench_suite.py --lib` default on macOS.
+- experts and linear: one slot layout. Either the store drops the 16 KiB gap before the scales (`SlotOffsets::s1` =
+  3 x 5,898,240), or `linear::routed` takes the store's offsets (an `ExpertLayout` argument, or `experts::layout()`).
+  Until then the engine calls `engine/routed.mm` (linear's `routed_encode`, copied, with the store's `SlotOffsets`).
+- block: expose the BF16 embedding table (`id<MTLBuffer> embedding(const Block *)`), and dspark: take it in `load`
+  (through `Modules`, or a setter) instead of its own 1.32 GB copy. The engine cannot share it in glue: dspark reads
+  `embed.weight` itself in `dspark.mm`.
+- block, attn, dspark: the linear module's faster projections (docs/mac/linear.md maps each shape: attention 15.3 ->
+  9.4 ms per decode, 33 -> 11.4 ms at 8 rows; the head 6.2 -> 2.7 ms at 16 rows), `gemv_multi` for wq_a + wkv and the
+  compressor's pair, `gemv_grouped` for wo_a. These are inside those modules; the engine has no seam for them.
+- linear / attn: `block::fp8_input(b)` after `attn_in` / `attn_out` is `act_quant(xn)`; the routed experts and the
+  attention quantize `xn` again. Re-quantizing an FP8-quantized row is not exactly idempotent (the block scale can drop a
+  power of two when the max rounds down), so a reuse must take `fp8_input` instead of quantizing, not on top of it.
+- engram: per-layer readiness (`ev_rows` waits for both layers' rows before layer 1); the engine would take one event
+  per Engram layer (`runner(e)`'s) to start layer 1 0.1 to 0.2 ms earlier. The engine calls `experts::hold(true)` before
+  `engram::begin` and `hold(false)` after `rows_ready`, as experts and engram asked.
+- prefill: `run` (and its `capture_rows` / `forwarded` calls for the drafter, as dspark asks); until then forwards of 8,
+  each followed by `dspark::forwarded`.
+- core: a `module.mk` (the library builds core's sources from the tree meanwhile).
+- ref: `bench_suite.py --lib` default on macOS (`ref/mac/bench_mac.py` does it).
+
+Done for the other modules' requests: experts' `hold` and `io_stats` (`stbl_io_bytes` [0] = bytes read,
+`stbl_blocking` [0] = waits that blocked; `stbl_read_wait` from the engine's own per-layer timing); dspark's `forwarded`
+after every forward (plain steps, verify forwards, each forward of 8 of a prompt), n = 7 with `STBL_DRAFT_EXT` after a
+round that kept its whole block, its 9.99 GB in the cache sizing; attn's rules (a serial encoder, layers 0 .. 39 in
+order every forward, `rollback` only with keep below the last forward's rows); block's ascending-expert-id sum kept;
+linear's kernels built at load (`warm_routed`: every position count, both passes) so that no decode compiles.
