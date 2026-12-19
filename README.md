@@ -51,8 +51,10 @@ commit `01c9d55`, under the default 90 GiB memory cap. Spark figures are upstrea
 - Long document 2 (a 22,435-token prompt) decodes at 18.6 tokens per second.
 - Prefill of the two long prompts is 118 tokens per second, against the Spark's 277.
 - What limits decode is reading routed experts from the SSD. The expert cache is 75.6 GiB under the 90 GiB cap,
-  against about 104 GiB on the Spark. A higher cap (`STBL_MEM_CAP_GIB=100`) gives a bigger cache, but macOS
-  can start to swap when other apps are open.
+  against about 104 GiB on the Spark.
+- Under a 100 GiB cap (`STBL_MEM_CAP_GIB=100`) the average is 22.9, above the Spark's 22.5 (Code, C 31.4; Airline
+  support 22.1; Long document 2 20.0). The cache is then 80.6 GiB: it is one Metal buffer, and that is the largest
+  this GPU allows. macOS can start to swap at this cap when other large apps are open.
 - The speed went from 19.4 to 21.9 in these changes:
   - The expert store guesses only one layer ahead (`STBL_MAC_LOOKAHEAD`, default 1, was 3).
   - The drafter's routed experts go through the expert store, as the model's own do. This took 6.7 GiB of
