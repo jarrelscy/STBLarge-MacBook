@@ -287,6 +287,13 @@ int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits) {
                 std::string e;
                 r = prefill::run(md.prefill, m->pos, tokens, n, logits, e);
                 if (r < 0) throw std::runtime_error(e);
+                // stbl_top1 after a layer-wise prefill: the last position's top logit (its head ran in full, so the
+                // logits are in acts.logits), as the forwards of 8 leave it for a screened caller (stbl.h, bench_suite)
+                {
+                    const float *lg = buf_as<const float>(md.acts->logits);
+                    m->top1[0] = lg[r];
+                    m->top1_n = 1;
+                }
                 m->batch_pos0 = m->pos;  // the prompt's positions are in the caches (prefill.h)
                 m->pos += n;
                 return;
