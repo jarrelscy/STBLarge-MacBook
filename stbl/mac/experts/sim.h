@@ -51,7 +51,8 @@ struct SimConfig {
   double accepted = 1;      // tokens produced per step on average
   double gpu_ms_step = -1;  // GPU time per step outside the expert stream; <0: estimate from bytes / bandwidth
   double gpu_gbps = 550 * 0.7;
-  double dense_bytes = 7.9e9;  // non-routed weights read per step (attention, shared experts, head; FP8/BF16)
+  double dense_bytes = 8.5e9;  // non-routed weights read per step: attention 5.15 GB, shared experts 1.42, head 1.32,
+                               // norms/routers/hc 0.63 (summed from the checkpoint headers)
   double guess_cover = 0;   // fraction of each layer's misses whose reads start `guess_lead_ms` early
   double guess_lead_ms = 1.0;
   double guess_waste = 0;   // extra reads per step of guesses not used, as a fraction of misses

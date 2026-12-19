@@ -177,18 +177,23 @@ int main(int argc, char** argv) {
     struct Size { const char* name; size_t bytes; };
     // The checkpoint's extents for one routed expert: w1|w2|w3 weights contiguous (17,694,720 B), and
     // w1|w2|w3 scales contiguous (1,105,920 B); one FP4 tensor 5,898,240 B; one scale tensor 368,640 B;
-    // a packed expert 18,800,640 B.
+    // a packed expert 18,800,640 B; and the pieces the cache may split reads into (2 and 4 MiB).
     std::vector<Size> sizes = {{"expert", 18800640}, {"weights3", 17694720}, {"tensor", 5898240},
-                               {"scales3", 1105920}, {"scale", 368640},     {"4MiB", 4194304}};
-    // Uncached (F_NOCACHE) runs first; buffered runs last, since they fill the buffer cache with the file.
-    for (int nc : {1, 0})
+                               {"scales3", 1105920}, {"scale", 368640},     {"4MiB", 4194304}, {"2MiB", 2097152}};
+    // Order matters: only F_NOCACHE reads at 4 KiB-aligned offsets into aligned memory bypass the buffer cache.
+    // Misaligned (randu) and buffered reads leave the file's pages cached, and later runs would read memory; so
+    // the aligned uncached runs come first, then randu, then buffered. The `cached` column checks it.
+    for (int phase = 0; phase < 3; ++phase)
       for (auto& s : sizes)
-        for (int thr : {1, 4, 8, 16})
-          for (const char* pat : {"rand", "randu", "seq"}) {
-            if (std::string(pat) == "seq" && thr != 1 && thr != 8) continue;
-            if (std::string(pat) == "randu" && nc == 0) continue;
-            if (nc == 0 && (thr == 16 || (s.bytes != 18800640 && s.bytes != 1105920))) continue;
-            show(s.bytes, thr, pat, nc, std::string(pat) == "seq", secs, s.name);
+        for (int thr : {1, 2, 4, 8, 16})
+          for (const char* pat : {"rand", "seq", "randu"}) {
+            std::string ps = pat;
+            if (phase == 0 && ps == "randu") continue;
+            if (phase == 1 && ps != "randu") continue;
+            if (phase == 2 && (ps != "rand" || (s.bytes != 18800640 && s.bytes != 4194304))) continue;
+            if (ps == "seq" && thr != 1 && thr != 8) continue;
+            if (phase == 1 && thr != 1 && thr != 8) continue;
+            show(s.bytes, thr, pat, phase != 2, ps == "seq", secs, s.name);
           }
   }
   return 0;

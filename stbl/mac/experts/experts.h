@@ -1,197 +1,55 @@
-// The SSD expert stream of DeepSeek-V4.1-Flash-1214 on Apple silicon: routed experts read with pread from the
-// checkpoint's shards into slots of a few shared MTLBuffers, cached across steps, prefetched from guesses.
+// stbl/mac/experts/experts.h: the expert store the engine uses (docs/mac/engine.md, docs/mac/experts.md).
+// Objective-C++ (ARC). The engine's protocol for one routed layer (engine/step.mm): the GPU routes (block::router), looks
+// its experts up in the device slot table (lookup) and signals; the host reads the route from shared memory (resolve:
+// hits pinned, misses given slots and their reads started, the next group's guesses prefetched), waits for the misses
+// only when there are any (wait), and signals the GPU on, which meanwhile computed the shared expert and the hits.
 //
-// Use, per MoE layer of a step (all calls from one engine thread; reader threads are internal):
-//
-//   cache.begin_step(position);                       // once per step: the clock of the eviction heat
-//   cache.prefetch(layer + 1, guesses, n);            // optional: experts the next layer will probably route to
-//   Lease l = cache.acquire(layer, ids, n);           // pins the experts, starts demand reads of the misses
-//   cache.wait(l);                                    // blocks until every expert of the lease is in its slot
-//   cache.slot_refs(l, refs);                         // (buffer, byte offset) per expert for the kernels
-//   ... encode the expert kernels, commit ...
-//   cache.release(l);                                 // after the GPU has finished reading the slots
-//
-// The design follows the CUDA engine (stbl/core/expert_store.cu, evict_scan.cu, moe_sched.cu, guess_front.cu):
-//   - eviction: among the coldest `tail_frac` of evictable slots by last use, the one with the lowest decayed
-//     routing count, count += exp((position - pos0) / half_life), half_life 128 positions;
-//   - a guess that its layer then routes to is a hit if landed, else its unread pieces move to the demand queue;
-//     a guess its layer does not route to is demoted to the cold end if landed, abandoned (slot freed once its
-//     in-flight pieces land) if reading, cancelled if not started;
-//   - demand pieces are read before guessed pieces; a piece already being read is never cancelled.
-// See docs/mac/experts.md.
+// Underneath: ExpertCache (cache.h): slots in one shared MTLBuffer (the pool), reader threads doing F_NOCACHE pread of
+// 4 KiB-aligned ranges of the checkpoint's shards, eviction by decayed routing count among the coldest half (as
+// stbl/core/expert_store.cu), guesses settled as the CUDA engine does. A slot holds one expert at the fixed offsets of
+// SlotOffsets (layout.h): w1 | w2 | w3 (FP4, [rows][cols/2]), then 16 KiB on, s1 | s2 | s3 (UE8M0, [rows][cols/32]).
 #pragma once
-#include "layout.h"
-
-#include <atomic>
-#include <condition_variable>
 #include <cstdint>
-#include <deque>
-#include <memory>
-#include <mutex>
 #include <string>
-#include <thread>
-#include <vector>
+
+#include "engine/types.h"
 
 namespace stbl::mac::experts {
 
-struct CacheConfig {
-  uint32_t slots = 256;                    // number of expert slots (kSlotBytes each)
-  uint64_t max_buffer_bytes = 16ull << 30;  // slots are spread over MTLBuffers of at most this size
-  int readers = 4;                         // reader threads
-  uint64_t piece_bytes = 4ull << 20;       // reads are split into pieces of at most this size
-  bool nocache = true;                     // F_NOCACHE on the shard files (no second copy in the buffer cache)
-  bool aligned_reads = true;               // read 4 KiB-aligned ranges and move into place (see layout.h)
-  int max_layers = kLayers + 3;            // backbone + the mtp (DSpark) layers
-  int max_experts = kExperts;
-  double half_life = 128;                  // positions, for the decayed routing count
-  double tail_frac = 0.5;                  // fraction of evictable slots (coldest by last use) scanned for a victim
-  bool allocate_metal = true;              // false: plain page-aligned host memory (simulation / tests without GPU)
-  void* metal_device = nullptr;            // (__bridge void*) id<MTLDevice>, e.g. the core module's Ctx::dev;
-                                           // null: MTLCreateSystemDefaultDevice() (the same device on this Mac)
-};
+struct Store;
 
-struct SlotRef {
-  uint32_t buffer;  // index into buffers()
-  uint64_t offset;  // byte offset of the slot in that buffer; tensors at SlotOffsets:: from here
-};
+// groups: the main model's layers (0 .. layers - 1), then the drafter's (layers .. layers + ds_layers - 1).
+// cache_bytes >= 0: the slots may take that many bytes; < 0: -cache_bytes slots. Either is clamped to one MTLBuffer
+// (the device's maxBufferLength: 86.59 GB on the M5 Max = 4,599 slots of 18,825,216 bytes, 80.6 GiB).
+Store *open(Ctx *c, st::Model *k, const ModelCfg &cfg, int64_t cache_bytes, std::string &err);
+void close(Store *x);
+int slots(const Store *x);
+int free_slots(const Store *x);
+size_t expert_bytes(const Store *x, int group);  // the slot stride: slot s starts at s * expert_bytes in pool()
+id<MTLBuffer> pool(const Store *x);
 
-struct Lease {
-  int layer = -1;
-  std::vector<int> experts;  // as given to acquire
-  std::vector<int> slots;    // slot per expert
-  bool valid() const { return layer >= 0; }
-};
+// GPU: for the n positions, r.ids -> r.slot (the slot, or -1) and r.hit (1/0) through the device slot table, and
+// r.miss = {count, distinct missing ids by position then rank}. One thread; encodes into step_encoder(s).
+void lookup(Store *x, Step &s, int n, const Route &r);
 
-struct CacheStats {
-  uint64_t lookups = 0, hits = 0, misses = 0;       // demand lookups by acquire
-  uint64_t guess_hits = 0;                          // misses avoided by a landed guess (also counted in hits)
-  uint64_t guess_late = 0;                          // routed guesses still reading at acquire (counted in misses)
-  uint64_t guesses = 0, guess_cancelled = 0, guess_abandoned = 0, guess_demoted = 0;
-  uint64_t evictions = 0;
-  uint64_t bytes_read = 0, pieces_read = 0, read_errors = 0;
-  double move_seconds = 0;                          // time spent moving aligned reads into place (reader threads)
-  double wait_seconds = 0;                          // time blocked in wait()
-  uint64_t waits = 0, waits_blocked = 0;
-  std::string str() const;
-};
+// Host, after the layer's routed event: pins the route's experts (the hits the GPU's pass 0 reads among them), gives
+// each miss a slot (evicting only unpinned landed slots) and starts its read, writes every entry's slot into r.slot,
+// and starts reads of r.guess for group + 1 (within the main layers, or within the drafter's). Returns how many of the
+// route's experts are still being read (0: no need to wait).
+int resolve(Store *x, int n, const Route &r);
+// Until the group's reads have landed and the slot table has them. false with err on a failed read or a timeout
+// (timeout_ns 0: none).
+bool wait(Store *x, int group, uint64_t timeout_ns, std::string &err);
+// The GPU is past the group's experts: its pins go.
+void release(Store *x, int group);
 
-// A source of expert bytes: by default the shard files of a CheckpointMap; tests may substitute their own.
-class ExpertSource {
- public:
-  virtual ~ExpertSource() = default;
-  // The reads that fill the slot for (layer, expert); empty if the expert is unknown.
-  virtual std::vector<Extent> extents(int layer, int expert) const = 0;
-  virtual int fd(int file) const = 0;
-};
-
-class ShardSource : public ExpertSource {
- public:
-  ShardSource(const CheckpointMap& map, bool nocache);
-  ~ShardSource() override;
-  std::vector<Extent> extents(int layer, int expert) const override;
-  int fd(int file) const override { return fds_[file]; }
-
- private:
-  const CheckpointMap& map_;
-  std::vector<int> fds_;
-};
-
-class ExpertCache {
- public:
-  // Returns null and sets *err on failure (no Metal device, allocation failure, bad config).
-  static std::unique_ptr<ExpertCache> create(const CacheConfig& cfg, const ExpertSource* src, std::string* err);
-  ~ExpertCache();
-
-  void begin_step(int64_t position);
-  // Starts reads (low priority) of the experts not cached; never evicts pinned or reading slots; returns how many
-  // reads it issued. A second prefetch for the same layer replaces the first's not-yet-routed guesses.
-  int prefetch(int layer, const int* experts, int n);
-  // Pins the experts (duplicates allowed), starts demand reads of the misses. Throws nothing; returns an invalid
-  // lease if no slot can be freed (every slot pinned).
-  Lease acquire(int layer, const int* experts, int n);
-  // Blocks until the lease's slots hold their experts. False if a read failed.
-  bool wait(const Lease& l);
-  void slot_refs(const Lease& l, SlotRef* out) const;  // one per expert of the lease
-  void release(Lease& l);
-
-  // Metal: the buffers the slots live in (id<MTLBuffer> as void*, bridged), and their CPU addresses.
-  int buffer_count() const { return (int)bufs_.size(); }
-  void* metal_buffer(int i) const { return bufs_[i].mtl; }
-  uint8_t* buffer_contents(int i) const { return bufs_[i].base; }
-  uint8_t* slot_data(int slot) const;
-  SlotRef slot_ref(int slot) const;
-
-  bool cached(int layer, int expert) const;  // landed (ready) in a slot
-  CacheStats stats() const;
-  void reset_stats();
-  const CacheConfig& config() const { return cfg_; }
-
- private:
-  enum class St : uint8_t { Free, Reading, Ready, Failed };
-  struct Piece {
-    Extent e;       // the read: 4 KiB-aligned file range and slot destination (unless the expert is split)
-    uint64_t need;  // bytes of it that must come back (the aligned range may run past the end of the file)
-    std::atomic<uint8_t> claimed{0};
-  };
-  struct Fixup {  // after the reads: move `len` bytes from `from` to `to` inside the slot
-    uint64_t from, to, len;
-  };
-  struct Slot {
-    int key = -1;
-    St st = St::Free;
-    int pins = 0;
-    bool guess = false;       // filled by prefetch and not yet routed to
-    bool abandoned = false;   // its expert was dropped while reading; free when the reads finish
-    bool demand = false;      // its pieces are on the demand queue
-    uint32_t gen = 0;
-    uint64_t last_use = 0;
-    std::unique_ptr<Piece[]> pieces;
-    int n_pieces = 0;
-    std::vector<Fixup> fixups;
-    std::atomic<int> pending{0};
-    std::atomic<bool> failed{false};
-  };
-  struct Job {
-    int slot;
-    uint32_t gen;
-    int piece;
-  };
-  struct Buf {
-    void* mtl = nullptr;
-    uint8_t* base = nullptr;
-    uint64_t bytes = 0;
-    bool host = false;
-  };
-
-  ExpertCache(const CacheConfig& cfg, const ExpertSource* src);
-  int key(int layer, int expert) const { return layer * cfg_.max_experts + expert; }
-  int take_slot_locked();
-  bool start_read_locked(int slot, int key, bool demand);
-  void promote_locked(int slot);
-  void drop_guess_locked(int slot);
-  void finish_slot_locked(int slot);
-  void note_route_locked(int key);
-  void reader_main();
-
-  CacheConfig cfg_;
-  const ExpertSource* src_;
-  std::vector<Buf> bufs_;
-  uint32_t slots_per_buf_ = 0;
-  std::unique_ptr<Slot[]> slots_;
-  std::vector<int> where_;           // key -> slot or -1
-  std::vector<double> heat_;         // key -> decayed routing count
-  std::vector<int> guessed_;         // slots holding guesses (any layer), unrouted
-  uint32_t next_unused_ = 0;
-  std::vector<int> free_;
-  uint64_t tick_ = 0;
-  int64_t position_ = 0, pos0_ = 0;
-
-  mutable std::mutex mu_;
-  std::condition_variable cv_readers_, cv_done_;
-  std::deque<Job> demand_q_, guess_q_;
-  bool stop_ = false;
-  std::vector<std::thread> readers_;
-  CacheStats st_;
-};
+void stats(const Store *x, uint64_t *hits, uint64_t *misses);
+int keys(const Store *x, uint64_t *keys, int cap);  // layer << 32 | expert, the most used first
+int warm(Store *x, const uint64_t *keys, int n);    // reads listed experts into free slots (never evicts)
+// {guesses read, guesses routed and landed in time, guesses routed but still reading, guesses not routed}
+void prefetch_stats(const Store *x, uint64_t out[4]);
+// For stbl_io_bytes / stbl_read_wait / stbl_blocking: bytes read from the SSD, seconds blocked in wait, waits that
+// blocked. (Not in the engine's expected header yet: docs/mac/experts.md, requests.)
+void io_stats(const Store *x, uint64_t *bytes, double *wait_s, uint64_t *blocking);
 
 }  // namespace stbl::mac::experts

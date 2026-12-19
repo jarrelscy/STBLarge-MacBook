@@ -98,10 +98,12 @@ double SsdModel::read_ms(int n, int readers) const {
 }
 
 SsdModel SsdModel::measured_m5max() {
-  // F_NOCACHE pread of 18.8 MB experts at random offsets of a 96 GiB file on this Mac's internal SSD, aggregate
-  // GB/s with 1, 2, 4, 8, 16 threads (docs/mac/experts.md, "SSD"); entries between are interpolated.
+  // This Mac's internal SSD (M5 Max, 4 TB), F_NOCACHE pread at 4 KiB-aligned random offsets into a shared
+  // MTLBuffer, 0% of the file in the buffer cache (docs/mac/experts.md, "SSD"). The cache reads an expert as ~5
+  // pieces of 4 MiB on its reader threads, so one expert alone already has several reads in flight: 4 MiB pieces
+  // gave 13.1 GB/s with 2 in flight, 13.7 with 4, 13.8 with 8, 13.9 with 16.
   SsdModel m;
-  m.gbps = {11.1, 11.4, 11.6, 11.7, 11.7, 11.7, 11.7, 11.8, 11.8, 11.8, 11.8, 11.8, 11.8, 11.8, 11.8, 11.8};
+  m.gbps = {13.1, 13.6, 13.7, 13.8};
   return m;
 }
 

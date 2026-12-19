@@ -2,7 +2,7 @@
 // real checkpoint when its shards are present, then a Metal kernel reading slots through slot_refs.
 #import <Metal/Metal.h>
 
-#include "../../../stbl/mac/experts/experts.h"
+#include "../../../stbl/mac/experts/cache.h"
 #include "../../../stbl/mac/experts/sim.h"
 
 #include <chrono>

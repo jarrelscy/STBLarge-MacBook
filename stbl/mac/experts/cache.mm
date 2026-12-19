@@ -1,7 +1,7 @@
 // The expert cache: see experts.h for the contract and docs/mac/experts.md for the design and measurements.
 #import <Metal/Metal.h>
 
-#include "experts.h"
+#include "cache.h"
 
 #include <algorithm>
 #include <chrono>
@@ -168,6 +168,7 @@ int ExpertCache::take_slot_locked() {
   }
   Slot& v = slots_[best];
   if (v.key >= 0 && where_[v.key] == best) where_[v.key] = -1;
+  if (v.key >= 0 && cfg_.device_table && cfg_.device_table[v.key] == best) cfg_.device_table[v.key] = -1;
   if (v.guess) {
     v.guess = false;
     guessed_.erase(std::find(guessed_.begin(), guessed_.end(), best));
@@ -278,6 +279,8 @@ void ExpertCache::finish_slot_locked(int s) {
     }
   } else {
     x.st = St::Ready;
+    // The bytes are in place (written by this process's reader threads, ordered before this store by the lock).
+    if (cfg_.device_table) __atomic_store_n(&cfg_.device_table[x.key], s, __ATOMIC_RELEASE);
   }
   cv_done_.notify_all();
 }
@@ -442,6 +445,80 @@ bool ExpertCache::wait(const Lease& l) {
     st_.wait_seconds += now_s() - t0;
   }
   return ok;
+}
+
+bool ExpertCache::wait_for(const Lease& l, uint64_t timeout_ns, std::string* err) {
+  if (!l.valid()) { *err = "invalid lease"; return false; }
+  std::unique_lock<std::mutex> lk(mu_);
+  double t0 = now_s();
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(timeout_ns);
+  bool blocked = false, ok = true;
+  for (;;) {
+    bool all = true;
+    for (int s : l.slots) {
+      if (slots_[s].st == St::Failed) ok = false;
+      all = all && slots_[s].st != St::Reading;
+    }
+    if (all) break;
+    blocked = true;
+    if (timeout_ns == 0) cv_done_.wait(lk);
+    else if (cv_done_.wait_until(lk, deadline) == std::cv_status::timeout) {
+      *err = "expert read timed out after " + std::to_string(timeout_ns / 1000000) + " ms";
+      ok = false;
+      break;
+    }
+  }
+  ++st_.waits;
+  if (blocked) {
+    ++st_.waits_blocked;
+    st_.wait_seconds += now_s() - t0;
+  }
+  if (!ok && err->empty()) *err = "an expert read failed";
+  return ok;
+}
+
+int ExpertCache::pending(const Lease& l) const {
+  std::lock_guard<std::mutex> g(mu_);
+  std::vector<int> seen;
+  for (int s : l.slots)
+    if (slots_[s].st == St::Reading && std::find(seen.begin(), seen.end(), s) == seen.end()) seen.push_back(s);
+  return (int)seen.size();
+}
+
+int ExpertCache::free_slots() const {
+  std::lock_guard<std::mutex> g(mu_);
+  return (int)(cfg_.slots - next_unused_ + free_.size());
+}
+
+int ExpertCache::warm(const int* layers, const int* experts, int n) {
+  std::lock_guard<std::mutex> g(mu_);
+  int started = 0;
+  for (int i = 0; i < n; ++i) {
+    if (layers[i] < 0 || layers[i] >= cfg_.max_layers || experts[i] < 0 || experts[i] >= cfg_.max_experts) continue;
+    int k = key(layers[i], experts[i]);
+    if (where_[k] >= 0) continue;
+    int s;
+    if (!free_.empty()) { s = free_.back(); free_.pop_back(); }
+    else if (next_unused_ < cfg_.slots) s = (int)next_unused_++;
+    else break;
+    if (!start_read_locked(s, k, false)) { free_.push_back(s); continue; }
+    slots_[s].guess = false;  // not a guess: kept like a routed expert
+    slots_[s].last_use = tick_;
+    ++started;
+  }
+  return started;
+}
+
+int ExpertCache::keys(uint64_t* out, int cap) const {
+  std::lock_guard<std::mutex> g(mu_);
+  std::vector<std::pair<double, int>> v;
+  for (uint32_t s = 0; s < cfg_.slots; ++s)
+    if (slots_[s].st == St::Ready && slots_[s].key >= 0) v.push_back({-heat_[slots_[s].key], slots_[s].key});
+  std::sort(v.begin(), v.end());
+  int n = std::min<int>(cap, (int)v.size());
+  for (int i = 0; i < n; ++i)
+    out[i] = ((uint64_t)(v[i].second / cfg_.max_experts) << 32) | (uint64_t)(v[i].second % cfg_.max_experts);
+  return n;
 }
 
 void ExpertCache::slot_refs(const Lease& l, SlotRef* out) const {

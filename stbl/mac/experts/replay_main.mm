@@ -8,7 +8,7 @@
 // Memory: slots x 18.8 MB of shared MTLBuffer (keep slots <= 1000 for < 20 GB).
 #import <Metal/Metal.h>
 
-#include "experts.h"
+#include "cache.h"
 #include "sim.h"
 
 #include <chrono>
