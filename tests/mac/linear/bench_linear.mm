@@ -323,6 +323,11 @@ int main(int argc, char **argv) {
                             if (rs * Linear::cols_instance(nc) > 32) continue;
                             cand.push_back({g, rs, nsg, 0});
                         }
+                if (nc >= 3 && fmt == Fmt::FP4)
+                    for (int bm : {16, 32})
+                        for (int n : {4, 8})
+                            for (int bk : {64, 128})
+                                if (nc <= bm && 64 * bk / 32 % (32 * n) == 0) cand.push_back({bk, bm, n, 2});
                 if (nc >= 2)
                     for (int rs : {1, 2, 4})
                         for (int n : {1, 2, 4, 8}) {
@@ -332,8 +337,8 @@ int main(int argc, char **argv) {
                 std::vector<std::pair<double, Cfg>> res;
                 for (const Cfg &cfg : cand) {
                     std::string err;
-                    const char *kind = cfg.mma ? (gu ? "gumma" : "mma") : (gu ? "gate_up" : "gemv");
-                    if (!d.lin.pipeline(kind, fmt, cfg.g, cfg.rs, cfg.mma ? (nc > 8 ? 2 : 1) : Linear::cols_instance(nc), &err)) {
+                    const char *kind = cfg.mma == 2 ? (gu ? "tcgu" : "tcdn") : cfg.mma ? (gu ? "gumma" : "mma") : (gu ? "gate_up" : "gemv");
+                    if (!d.lin.pipeline(kind, fmt, cfg.g, cfg.rs, cfg.mma == 2 ? cfg.nsg : cfg.mma ? (nc > 8 ? 2 : 1) : Linear::cols_instance(nc), &err)) {
                         fprintf(stderr, "%s\n", err.c_str());
                         continue;
                     }
@@ -348,7 +353,8 @@ int main(int argc, char **argv) {
                        100 * c.bytes / tdef / 1e9 / g_peak);
                 for (size_t i = 0; i < std::min<size_t>(4, res.size()); i++) {
                     const Cfg &q = res[i].second;
-                    if (q.mma) printf("  mma r%d s%d %.1f (%3.0f%%)", q.rs, q.nsg, res[i].first * 1e6, 100 * c.bytes / res[i].first / 1e9 / g_peak);
+                    if (q.mma == 2) printf("  tc m%d s%d k%d %.1f (%3.0f%%)", q.rs, q.nsg, q.g, res[i].first * 1e6, 100 * c.bytes / res[i].first / 1e9 / g_peak);
+                    else if (q.mma) printf("  mma r%d s%d %.1f (%3.0f%%)", q.rs, q.nsg, res[i].first * 1e6, 100 * c.bytes / res[i].first / 1e9 / g_peak);
                     else printf("  g%d r%d s%d %.1f (%3.0f%%)", q.g, q.rs, q.nsg, res[i].first * 1e6, 100 * c.bytes / res[i].first / 1e9 / g_peak);
                 }
                 printf("\n");

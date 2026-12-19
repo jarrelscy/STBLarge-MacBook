@@ -100,7 +100,7 @@ bool Linear::init(id<MTLDevice> dev, std::string *err) {
     }
     MTLCompileOptions *o = [MTLCompileOptions new];
     o.mathMode = MTLMathModeSafe;
-    o.languageVersion = MTLLanguageVersion3_2;
+    o.languageVersion = MTLLanguageVersion4_0;
     NSError *e = nil;
     id<MTLLibrary> lib = [dev newLibraryWithSource:@(impl_->source.c_str()) options:o error:&e];
     if (!lib) return fail(err, e ? e.localizedDescription.UTF8String : "linear.metal: compile failed"), false;
@@ -129,14 +129,18 @@ int Linear::cols_instance(int ncol) {
 
 id<MTLComputePipelineState> Linear::pipeline(const char *kind, Fmt fmt, int g, int rs, int nc, std::string *err) {
     char name[96];
+    const bool tc = strcmp(kind, "tcgu") == 0 || strcmp(kind, "tcdn") == 0;
     const bool mma = strcmp(kind, "mma") == 0 || strcmp(kind, "gumma") == 0;
-    if (mma) snprintf(name, sizeof name, "lin_%s_%s_r%d_t%d", kind, fmt_name(fmt), rs, nc);
+    if (tc) snprintf(name, sizeof name, "lin_%s_m%d_s%d_k%d", kind, rs, nc, g ? g : 64);
+    else if (mma) snprintf(name, sizeof name, "lin_%s_%s_r%d_t%d", kind, fmt_name(fmt), rs, nc);
     else snprintf(name, sizeof name, "lin_%s_%s_g%d_r%d_c%d", kind, fmt_name(fmt), g, rs, nc);
     std::lock_guard<std::mutex> lk(impl_->mu);
     auto it = impl_->pipes.find(name);
     if (it != impl_->pipes.end()) return it->second;
     char inst[160];
-    if (mma)
+    if (tc)
+        snprintf(inst, sizeof inst, "\nLIN_TC(%d, %d, %d)\n", rs, nc, g ? g : 64);
+    else if (mma)
         snprintf(inst, sizeof inst, "\n%s(%s, %s, %d, %d)\n", strcmp(kind, "mma") == 0 ? "LIN_MMA" : "LIN_GU_MMA",
                  fmt_enum(fmt), fmt_name(fmt), rs, nc);
     else snprintf(inst, sizeof inst, "\n%s(%s, %s, %d, %d, %d)\n", strcmp(kind, "gemv") == 0 ? "LIN_GEMV" : "LIN_GU",
@@ -144,7 +148,7 @@ id<MTLComputePipelineState> Linear::pipeline(const char *kind, Fmt fmt, int g, i
     std::string src = impl_->source + inst;
     MTLCompileOptions *o = [MTLCompileOptions new];
     o.mathMode = MTLMathModeSafe;
-    o.languageVersion = MTLLanguageVersion3_2;
+    o.languageVersion = MTLLanguageVersion4_0;
     NSError *e = nil;
     id<MTLLibrary> lib = [dev_ newLibraryWithSource:[NSString stringWithUTF8String:src.c_str()] options:o error:&e];
     id<MTLFunction> f = lib ? [lib newFunctionWithName:@(name)] : nil;
@@ -170,6 +174,10 @@ Cfg Linear::pick(Fmt fmt, int rows, int k, int ncol, int njobs) {
     const int nblk = k / 32;
     Cfg c;
     const bool mma = mma_ok(fmt, k) && (ncol >= 3 || (ncol == 2 && fmt == Fmt::BF16));
+    if (mma && fmt == Fmt::FP4 && ncol > 8 && k % 128 == 0) {  // FP4 at 9-16 columns: matmul2d (faster only there)
+        c.mma = 2, c.g = 128, c.rs = 16, c.nsg = 8;
+        return c;
+    }
     if (mma) {
         c.mma = 1;
         c.rs = ncol > 8 && (long)rows * njobs >= 2048 ? (fmt == Fmt::FP4 ? 2 : 4) : 1;
@@ -191,6 +199,10 @@ Cfg Linear::pick(Fmt fmt, int rows, int k, int ncol, int njobs) {
 
 Cfg Linear::pick_gate_up(Fmt fmt, int ncol) {
     Cfg c;
+    if (ncol > 8 && fmt == Fmt::FP4) {  // matmul2d: BM 16 columns, 8 simdgroups, k steps of 128 (faster only here)
+        c.mma = 2, c.g = 128, c.rs = 16, c.nsg = 8;
+        return c;
+    }
     if (ncol >= 3) {  // simdgroup-matrix: R tiles per simdgroup, NSG = (8 / R) x the k split (4)
         c.mma = 1, c.rs = ncol > 8 ? (fmt == Fmt::FP4 ? 2 : 4) : 1;
         c.nsg = 8 / c.rs * (fmt == Fmt::FP4 ? 2 : 4);  // the k split: 2 (FP4) or 4 ways
@@ -220,7 +232,7 @@ Cfg Linear::resolve(Fmt fmt, int rows, int k, int max_ncol, int njobs, Cfg cfg) 
     if (cfg.mma < 0) cfg.mma = d.mma;
     if (cfg.mma && !mma_ok(fmt, k)) throw std::invalid_argument("linear::gemv: no simdgroup-matrix kernel for the shape");
     if (cfg.mma != d.mma) {  // the other kernel's defaults
-        const Cfg o = cfg.mma ? Cfg{0, 1, 4, 1} : Cfg{1, 1, 2, 0};
+        const Cfg o = cfg.mma == 2 ? Cfg{128, 16, 8, 2} : cfg.mma ? Cfg{0, 1, 4, 1} : Cfg{1, 1, 2, 0};
         if (!cfg.g) cfg.g = o.g;
         if (!cfg.rs) cfg.rs = o.rs;
         if (!cfg.nsg) cfg.nsg = o.nsg;
@@ -231,7 +243,7 @@ Cfg Linear::resolve(Fmt fmt, int rows, int k, int max_ncol, int njobs, Cfg cfg) 
     return cfg;
 }
 
-int Linear::rows_per_threadgroup(const Cfg &c) { return c.mma ? 8 * c.rs : c.nsg * c.g * c.rs; }
+int Linear::rows_per_threadgroup(const Cfg &c) { return c.mma == 2 ? 64 : c.mma ? 8 * c.rs : c.nsg * c.g * c.rs; }
 
 void Linear::encode_gemv(id<MTLComputeCommandEncoder> enc, Fmt fmt, int rows, int k, Buf wbuf, uint64_t w_base,
                          Buf sbuf, uint64_t s_base, Buf jobs, const void *inline_jobs, int njobs, int max_ncol, Buf x,
@@ -242,7 +254,11 @@ void Linear::encode_gemv(id<MTLComputeCommandEncoder> enc, Fmt fmt, int rows, in
     std::string err;
     id<MTLComputePipelineState> p;
     int per_tg;
-    if (cfg.mma) {
+    if (cfg.mma == 2) {  // FP4 on the matrix units: BM = rs columns, 64 rows a threadgroup
+        if (fmt != Fmt::FP4 || k % 64 || max_ncol > cfg.rs) throw std::invalid_argument("linear::gemv: matmul2d config");
+        p = pipeline("tcdn", fmt, cfg.g, cfg.rs, cfg.nsg, &err);
+        per_tg = 64;
+    } else if (cfg.mma) {
         if (cfg.nsg > 8 || cfg.rs > 4) throw std::invalid_argument("linear::gemv: simdgroup-matrix config");
         p = pipeline("mma", fmt, 0, cfg.rs, max_ncol > 8 ? 2 : 1, &err);
         per_tg = 8 * cfg.rs;
@@ -338,13 +354,16 @@ void encode_gate_up(Linear &L, id<MTLComputeCommandEncoder> enc, Fmt fmt, Buf w1
     const int nc = Linear::cols_instance(max_ncol);
     Cfg d = Linear::pick_gate_up(fmt, max_ncol);
     if (cfg.mma < 0) cfg.mma = d.mma;
-    if (cfg.mma != d.mma) d = cfg.mma ? Cfg{0, 2, 8, 1} : Cfg{2, 1, 32, 0};
+    if (cfg.mma != d.mma) d = cfg.mma == 2 ? Cfg{128, 16, 8, 2} : cfg.mma ? Cfg{0, 2, 8, 1} : Cfg{2, 1, 32, 0};
     if (!cfg.g) cfg.g = d.g;
     if (!cfg.rs) cfg.rs = d.rs;
     if (!cfg.nsg) cfg.nsg = d.nsg;
     std::string err;
     id<MTLComputePipelineState> p;
-    if (cfg.mma) {
+    if (cfg.mma == 2) {
+        if (fmt != Fmt::FP4 || a.k % 64 || max_ncol > cfg.rs) throw std::invalid_argument("linear: gate_up matmul2d config");
+        p = L.pipeline("tcgu", fmt, cfg.g, cfg.rs, cfg.nsg, &err);
+    } else if (cfg.mma) {
         const int nt = 8 / cfg.rs;
         if (cfg.rs > 4 || 8 % cfg.rs || cfg.nsg % nt || cfg.nsg / nt > 4 || !Linear::mma_ok(fmt, a.k))
             throw std::invalid_argument("linear: gate_up simdgroup-matrix config");
@@ -481,13 +500,16 @@ bool Linear::prepare(std::string *err) {
     for (int nc : {1, 2, 3, 4, 6, 8, 12, 16}) {
         for (auto &s : ks) {
             const Cfg c = pick((Fmt)s[0], s[1], s[2], nc, s[0] == (int)Fmt::FP4 ? 6 : 1);
-            if (c.mma ? !pipeline("mma", (Fmt)s[0], 0, c.rs, nc > 8 ? 2 : 1, err)
-                      : !pipeline("gemv", (Fmt)s[0], c.g, c.rs, nc, err))
+            if (c.mma == 2 ? !pipeline("tcdn", (Fmt)s[0], c.g, c.rs, c.nsg, err)
+                : c.mma    ? !pipeline("mma", (Fmt)s[0], 0, c.rs, nc > 8 ? 2 : 1, err)
+                           : !pipeline("gemv", (Fmt)s[0], c.g, c.rs, nc, err))
                 return false;
         }
         for (Fmt f : {Fmt::FP4, Fmt::FP8}) {
             const Cfg c = pick_gate_up(f, nc);
-            if (c.mma ? !pipeline("gumma", f, 0, c.rs, nc > 8 ? 2 : 1, err) : !pipeline("gate_up", f, c.g, c.rs, nc, err))
+            if (c.mma == 2 ? !pipeline("tcgu", f, c.g, c.rs, c.nsg, err)
+                : c.mma    ? !pipeline("gumma", f, 0, c.rs, nc > 8 ? 2 : 1, err)
+                           : !pipeline("gate_up", f, c.g, c.rs, nc, err))
                 return false;
         }
     }

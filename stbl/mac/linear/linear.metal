@@ -13,7 +13,10 @@
 // blocks (values i, i+4, .. of a 32-block in chain i % 4 ... see linear.md), adds them pairwise, then the lanes sharing a
 // row are added by an xor butterfly. Outputs are FP32, optionally rounded to BF16 (the official GEMMs output BF16).
 #include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
+using namespace mpp::tensor_ops;
 
 #ifndef LIN_MMA_BULK
 #define LIN_MMA_BULK 1  // simdgroup-matrix kernels: decode a thread's weights once per chunk (0: two per step)
@@ -643,6 +646,128 @@ kernel void lin_route_prep(device const float *w [[buffer(0)]], device const int
     jb.weight[col] = w[j * a.kt + k];
 }
 
+// ---- FP4 experts on the matrix units (matmul2d), 3 to 16 columns a job ------------------------------------------------
+// The simdgroup-matrix kernels are compute-bound for FP4 at 3+ columns (FP32 MMA, about 7.5 TMAC/s). Here each k step of
+// 64 decodes the 64 weight rows' FP4 codes times their scales into BF16 in threadgroup memory (exact: 2 significant bits
+// and a power of two), and gathers the job's columns' inputs into a BF16 tile [BM][64] (exact: the inputs are
+// FP8-quantized values), then matmul2d multiply-accumulates into FP32 (as prefill's pf_exp_*). MODE 0, gate/up: 64 rows
+// = 32 gate (w1) + 32 up (w3) rows of intermediate rows m0 .. m0 + 31, then the SwiGLU + quant epilogue of lin_gate_up.
+// MODE 1, down: 64 rows of w2, y[yrow[c]][row] = bf16(sum). Grid (rows / 64, jobs); NSG simdgroups.
+inline uint fp4_bf16(uint c, uint s) {  // an E2M1 code (low 4 bits) times 2^(s - 127), as BF16 bits; s = 0 gives 0
+    const uint e = (c >> 1) & 3u, m = c & 1u, sg = (c & 8u) << 12;
+    const uint mag = s == 0u ? 0u : e ? (((e + s - 1u) << 7) | (m << 6)) : (m ? ((s - 1u) << 7) : 0u);
+    return sg | mag;
+}
+
+template <int MODE, int BM, int NSG, int BK>
+inline void fp4_tc(device const uchar *W1, device const uchar *S1, device const uchar *W3, device const uchar *S3,
+                   device const float *X, device const LinJob &j, uint ncol, uint xstride, bool by_yrow, uint K,
+                   uint n0, threadgroup bfloat *ws, threadgroup bfloat *xs, uint tid, threadgroup float (*part)[BM]) {
+    constexpr int BN = 64, NT = NSG * 32;
+    constexpr int NL = BN * BK / 32 / NT;  // 16-byte loads (32 values) per thread and step
+    static_assert(NL >= 1 && BN * BK / 32 % NT == 0, "tile / threads");
+    constexpr auto desc = matmul2d_descriptor(BM, BN, BK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<NSG>> op;
+    tensor<threadgroup bfloat, extents<int32_t, BK, BM>, tensor_inline> XT(xs, extents<int32_t, BK, BM>());
+    tensor<threadgroup bfloat, extents<int32_t, BK, BN>, tensor_inline> WT(ws, extents<int32_t, BK, BN>());
+    auto cT = op.template get_destination_cooperative_tensor<decltype(XT), decltype(WT), float>();
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i)
+        if (cT.is_valid_element(i)) cT[i] = 0.f;
+    const uint kb = K / 2u, ks = K / 32u;
+    // load l of this thread: tile row r = (tid + l NT) / H, part h = (tid + l NT) % H (32 values each, H = BK / 32)
+    constexpr uint H = BK / 32;
+    device const uchar *wp[NL];
+    device const uchar *sp[NL];
+    for (int l = 0; l < NL; l++) {
+        const uint q = tid + uint(l) * NT, r = q / H, h = q % H;
+        const bool up = MODE == 0 && r >= 32u;
+        const uint row = MODE == 0 ? n0 + (r & 31u) : n0 + r;
+        wp[l] = (up ? W3 : W1) + (ulong)row * kb + h * 16u;
+        sp[l] = (up ? S3 : S1) + (ulong)row * ks + h;
+    }
+    uint4 raw[NL];
+    uint sc[NL];
+    for (int l = 0; l < NL; l++) raw[l] = *(device const uint4 *)wp[l], sc[l] = sp[l][0];
+    for (uint k0 = 0; k0 < K; k0 += BK) {
+        for (int l = 0; l < NL; l++) {  // decode this step's weights into the tile
+            const uint q = tid + uint(l) * NT, r = q / H, c = (q % H) * 32u;
+            const uint w4[4] = {raw[l].x, raw[l].y, raw[l].z, raw[l].w};
+            for (int i = 0; i < 4; i++) {
+                const uint v = w4[i], s = sc[l];
+                *(threadgroup uint4 *)(ws + r * BK + c + uint(i) * 8u) =
+                    uint4(fp4_bf16(v, s) | (fp4_bf16(v >> 4, s) << 16), fp4_bf16(v >> 8, s) | (fp4_bf16(v >> 12, s) << 16),
+                          fp4_bf16(v >> 16, s) | (fp4_bf16(v >> 20, s) << 16), fp4_bf16(v >> 24, s) | (fp4_bf16(v >> 28, s) << 16));
+            }
+        }
+        for (uint i = tid; i < BM * BK / 4; i += NT) {  // the columns' inputs, 4 a step
+            const uint m = i / (BK / 4), c = (i % (BK / 4)) * 4, mm = m < ncol ? m : 0u;
+            const float4 v = *(device const float4 *)(X + (ulong)(by_yrow ? j.yrow[mm] : j.xrow[mm]) * xstride + j.xoff + k0 + c);
+            *(threadgroup packed_bfloat4 *)(xs + m * BK + c) = packed_bfloat4(bfloat4(v));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (k0 + BK < K)  // the next step's weights in flight during the product
+            for (int l = 0; l < NL; l++) {
+                raw[l] = *(device const uint4 *)(wp[l] + (k0 + BK) / 2u);
+                sc[l] = sp[l][(k0 + BK) >> 5];
+            }
+        op.run(XT, WT, cT);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (!cT.is_valid_element(i)) continue;
+        const auto idx = cT.get_multidimensional_index(i);  // [0] weight row (n), [1] column (m)
+        part[idx[0]][idx[1]] = cT[i];
+    }
+}
+
+// threadgroup memory: the weight tile 64 x 64 BF16 (8 KB), aliased afterwards by part [64][BM] floats; the input tile
+template <int BM, int NSG, int BK>
+kernel void lin_gate_up_tc(device const uchar *Wb [[buffer(0)]], device const uchar *Sb [[buffer(1)]],
+                           device const float *X [[buffer(2)]], device float *MID [[buffer(3)]],
+                           constant GateUpArgs &a [[buffer(4)]], device const LinJob *jobs [[buffer(5)]],
+                           device float *GU [[buffer(6)]], device const uchar *W3b [[buffer(7)]],
+                           device const uchar *S3b [[buffer(8)]],
+                           uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float shm[(64 * BK / 2 > 64 * BM ? 64 * BK / 2 : 64 * BM)];
+    threadgroup bfloat xs[BM * BK];
+    threadgroup bfloat *ws = (threadgroup bfloat *)shm;
+    threadgroup float (*part)[BM] = (threadgroup float (*)[BM])shm;
+    device const LinJob &j = jobs[tg.y];
+    const uint ncol = j.ncol;
+    if (ncol == 0) return;
+    const uint m0 = tg.x * 32u;
+    fp4_tc<0, BM, NSG, BK>(Wb + a.w1 + j.woff, Sb + a.s1 + j.soff, W3b + a.w3 + j.woff, S3b + a.s3 + j.soff, X, j, ncol,
+                       a.x_stride, false, a.k, m0, ws, xs, tid, part);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    swiglu_quant<BM>(*(threadgroup float (*)[64][BM])shm, j, a, MID, GU, m0, ncol, sg, NSG, lane);
+}
+
+template <int BM, int NSG, int BK>
+kernel void lin_down_tc(device const uchar *Wb [[buffer(0)]], device const uchar *Sb [[buffer(1)]],
+                        device const float *X [[buffer(2)]], device float *Y [[buffer(3)]],
+                        constant GemvArgs &a [[buffer(4)]], device const LinJob *jobs [[buffer(5)]],
+                        uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float shm[(64 * BK / 2 > 64 * BM ? 64 * BK / 2 : 64 * BM)];
+    threadgroup bfloat xs[BM * BK];
+    threadgroup bfloat *ws = (threadgroup bfloat *)shm;
+    threadgroup float (*part)[BM] = (threadgroup float (*)[BM])shm;
+    device const LinJob &j = jobs[tg.y];
+    const uint ncol = j.ncol;
+    if (ncol == 0) return;
+    const uint rows = j.rows ? j.rows : a.rows, n0 = tg.x * 64u;
+    device const uchar *w = Wb + a.w_base + j.woff, *s = Sb + a.s_base + j.soff;
+    fp4_tc<1, BM, NSG, BK>(w, s, w, s, X, j, ncol, a.x_stride, a.x_by_yrow != 0u, a.k, n0, ws, xs, tid, part);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < 64u * ncol; i += NSG * 32u) {
+        const uint r = i % 64u, c = i / 64u, row = n0 + r;
+        if (row < rows) {
+            const float v = part[r][c];
+            Y[(ulong)j.yrow[c] * a.y_stride + j.yoff + row] = a.round_out ? bf16r(v) : v;
+        }
+    }
+}
+
 // ---- act_quant_fp8: per 32 values, s = 2^ceil(log2(max(amax, 1e-4) / 448)), v -> bf16(e4m3(v / s) * s) ------------
 kernel void lin_act_quant_fp8(device const float *src [[buffer(0)]], device float *dst [[buffer(1)]],
                               constant uint &n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
@@ -714,4 +839,12 @@ kernel void lin_bw_read4(device const uint4 *src [[buffer(0)]], device uint *sin
         device const uchar *, device const uchar *, device const float *, device float *, constant GateUpArgs &,      \
         device const LinJob *, device float *, device const uchar *, device const uchar *, uint2, uint, uint, uint);
 
-// linear.mm appends the LIN_GEMV / LIN_GU / LIN_MMA / LIN_GU_MMA lines of the instances it uses
+#define LIN_TC(BM, NSG, BK)                                                                                             \
+    template [[host_name("lin_tcgu_m" #BM "_s" #NSG "_k" #BK)]] kernel void lin_gate_up_tc<BM, NSG, BK>(              \
+        device const uchar *, device const uchar *, device const float *, device float *, constant GateUpArgs &,      \
+        device const LinJob *, device float *, device const uchar *, device const uchar *, uint2, uint, uint, uint);  \
+    template [[host_name("lin_tcdn_m" #BM "_s" #NSG "_k" #BK)]] kernel void lin_down_tc<BM, NSG, BK>(                 \
+        device const uchar *, device const uchar *, device const float *, device float *, constant GemvArgs &,        \
+        device const LinJob *, uint2, uint);
+
+// linear.mm appends the LIN_GEMV / LIN_GU / LIN_MMA / LIN_GU_MMA / LIN_TC lines of the instances it uses
