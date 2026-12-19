@@ -14,6 +14,7 @@ struct Attn {
     std::vector<id<MTLBuffer>> wbuf;  // one per layer: its tensors, 256-byte aligned
     size_t wbytes = 0;
     int last_pos0 = 0, last_n = 0;
+    id<MTLBuffer> xq = nil;  // block's fp8_input
 };
 
 AttnConfig config_of(const ModelCfg &c) {
@@ -148,7 +149,7 @@ AttnModule *core(Attn *a) { return a->m; }
 size_t cache_bytes(const Attn *a) { return attn_resident_bytes(a->m); }
 
 void forward(Attn *a, Step &s, int il, int pos0, int n, const Acts &acts) {
-    attn_encode(a->m, step_encoder(s), il, pos0, n, acts.xn, 0, acts.sub, 0);
+    attn_encode(a->m, step_encoder(s), il, pos0, n, acts.xn, 0, acts.sub, 0, a->xq, 0);
     a->last_pos0 = pos0, a->last_n = n;
 }
 
@@ -157,6 +158,8 @@ void rollback(Attn *a, Step &, int keep) {
     attn_rollback(a->m, a->last_pos0 + keep);
     a->last_n = keep;
 }
+
+void set_fp8_input(Attn *a, id<MTLBuffer> xq) { a->xq = xq; }
 
 void reset(Attn *a) {
     attn_set_filled(a->m, 0);

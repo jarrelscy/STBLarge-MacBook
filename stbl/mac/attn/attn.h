@@ -32,6 +32,9 @@ void forward(Attn *a, Step &s, int il, int pos0, int n, const Acts &acts);
 // are simply written again by the next forward, and none of them is read before that.
 void rollback(Attn *a, Step &s, int keep);
 void reset(Attn *a);  // position 0: nothing kept
+// block's fp8_input (act_quant(acts.xn) per 32, written by block::attn_in): wq_a and wkv read it instead of quantizing
+// acts.xn again. nil (the default): attn quantizes acts.xn itself, the same values.
+void set_fp8_input(Attn *a, id<MTLBuffer> xq);
 
 // The sequence's attention state at pos positions (what positions >= pos need): its size, and its bytes. The GPU must
 // be idle (no forward in flight). Layout: docs/mac/attn.md, "State".

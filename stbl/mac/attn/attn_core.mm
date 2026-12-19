@@ -1,6 +1,7 @@
 // stbl/mac/attn: the kernels' host side (attn_core.h). See docs/mac/attn.md.
 #include "attn_core.h"
 #include "attn_internal.h"
+#include "linear/linear.h"
 
 #include <algorithm>
 #include <cmath>
@@ -30,11 +31,6 @@ struct NormArgs {
     float eps;
     int32_t wbf16, pos0, ratio, fp8;
 };
-struct LinArgs {
-    uint32_t rows, k, xstride, ystride, n;
-    int32_t round_out;
-    uint32_t group_rows, total_rows;
-};
 struct CompArgs {
     uint32_t width;
     int32_t pos0, ratio;
@@ -48,6 +44,7 @@ struct IdxArgs {
     int32_t pos0, ratio;
     uint32_t sstride;
     float wscale;
+    uint32_t steps;
 };
 struct TkArgs {
     int32_t pos0, ratio;
@@ -117,7 +114,9 @@ struct AttnModule {
     std::vector<AttnLayerState> L;
     std::vector<int> owner;  // the kv source whose caches layer il reads (-1: none)
     // scratch [max_rows][...]
-    id<MTLBuffer> xq, qa, qr, qrq, q, kvs, ck, cg, lat, ik, iq, iw, iscore, picks, keep, asc, o, low, lowq;
+    id<MTLBuffer> xq, qkv, qr, qrq, q, ckg, lat, ik, iq, iw, iscore, picks, keep, asc, o, low, lowq;
+    size_t kv_off = 0, cg_off = 0;  // kvs after qa in qkv; cg after ck in ckg (one output buffer for gemv_multi)
+    stbl::mac::linear::Linear lin;
     id<MTLBuffer> tk_hist, tk_sel, tk_cnt;
     id<MTLBuffer> apart, aden;  // attention: [rows][4][heads][head_dim] partial sums, [rows][heads] denominators  // top-k: [rows][65536] histogram (kept zero), [rows][2] threshold, chunk counts
     size_t sstride, kstride, lmax, cstride;
@@ -153,7 +152,7 @@ AttnModule *attn_create(id<MTLDevice> dev, const AttnConfig &c, int max_ctx) {
     if ((int)c.ratio.size() < c.layers) throw std::runtime_error("attn: compress ratios shorter than the layers");
     if (c.max_rows > 16 || c.max_rows < 1 || c.window + c.max_rows > kRing) throw std::runtime_error("attn: rows");
     if (c.window + c.index_topk > kMaxList) throw std::runtime_error("attn: window + index_topk > 640");
-    if (c.head_dim != 512 || c.heads % 8 || c.idx_heads != 32 || c.idx_dim % 32 || c.idx_heads * c.idx_dim > 4096)
+    if (c.head_dim != 512 || c.heads != 64 || c.idx_heads != 32 || c.idx_dim != 128)
         throw std::runtime_error("attn: shapes the kernels do not take");
     auto *m = new AttnModule();
     m->dev = dev;
@@ -176,8 +175,6 @@ AttnModule *attn_create(id<MTLDevice> dev, const AttnConfig &c, int max_ctx) {
     std::vector<std::string> names = {"k_act_quant_fp8", "k_rope_quant", "k_rms_norm", "k_comp_finish",
                                       "k_index_score", "k_tk_hist", "k_tk_select", "k_tk_count", "k_tk_emit",
                                       "k_attn_scores", "k_attn_soft", "k_attn_pv", "k_attn_comb"};
-    for (const char *d : {"fp8", "bf16", "f32"})
-        for (int n = 1; n <= 16; n++) names.push_back(std::string("k_lin_") + d + "_" + std::to_string(n));
     for (const std::string &ks : names) {
         const char *k = ks.c_str();
         id<MTLFunction> f = [lib newFunctionWithName:[NSString stringWithUTF8String:k]];
@@ -185,6 +182,10 @@ AttnModule *attn_create(id<MTLDevice> dev, const AttnConfig &c, int max_ctx) {
         id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:f error:&err];
         if (!p) throw std::runtime_error(std::string("attn: pipeline ") + k);
         m->ps[k] = p;
+    }
+    {  // the projections' kernels (built now, so that a decode never compiles)
+        std::string e;
+        if (!m->lin.init(dev, &e) || !m->lin.prepare(&e)) throw std::runtime_error("attn: linear: " + e);
     }
     // rope tables
     const auto tp = rope_table(c.rope, max_ctx, 0, c.rope_theta, 1, 0, 0);
@@ -220,9 +221,11 @@ AttnModule *attn_create(id<MTLDevice> dev, const AttnConfig &c, int max_ctx) {
     // scratch
     const size_t R = c.max_rows, qd = (size_t)c.heads * c.head_dim;
     m->xq = mk(m, R * c.hidden * 4);
-    m->qa = mk(m, R * c.q_rank * 4), m->qr = mk(m, R * c.q_rank * 4), m->qrq = mk(m, R * c.q_rank * 4);
+    m->kv_off = R * c.q_rank * 4;
+    m->qkv = mk(m, 2 * m->kv_off), m->qr = mk(m, R * c.q_rank * 4), m->qrq = mk(m, R * c.q_rank * 4);
     m->q = mk(m, R * qd * 4), m->o = mk(m, R * qd * 4);
-    m->kvs = mk(m, R * c.head_dim * 4), m->ck = mk(m, R * c.head_dim * 4), m->cg = mk(m, R * c.head_dim * 4);
+    m->cg_off = R * c.head_dim * 4;
+    m->ckg = mk(m, 2 * m->cg_off);
     m->lat = mk(m, R * c.head_dim * 4), m->ik = mk(m, R * c.idx_dim * 4);
     m->iq = mk(m, R * c.idx_heads * c.idx_dim * 4), m->iw = mk(m, R * c.idx_heads * 4);
     m->sstride = (size_t)max_ctx + 8;
@@ -233,9 +236,9 @@ AttnModule *attn_create(id<MTLDevice> dev, const AttnConfig &c, int max_ctx) {
     m->tk_hist = mk(m, R * 65536 * 4), m->tk_sel = mk(m, R * 2 * 4);
     m->cstride = (size_t)max_ctx / 1024 + 2;
     m->tk_cnt = mk(m, R * m->cstride * 2 * 4);
-    m->lmax = (size_t)c.window + c.index_topk;
+    m->lmax = ((size_t)c.window + c.index_topk + 63) / 64 * 64;  // k_attn_pv reads blocks of 64
     m->asc = mk(m, R * c.heads * m->lmax * 4);
-    m->apart = mk(m, R * 4 * qd * 4), m->aden = mk(m, R * c.heads * 4);
+    m->apart = mk(m, R * 10 * qd * 4), m->aden = mk(m, R * c.heads * 4);
     m->low = mk(m, R * c.o_groups * c.o_rank * 4), m->lowq = mk(m, R * c.o_groups * c.o_rank * 4);
     return m;
 }
@@ -282,30 +285,54 @@ void attn_act_quant_fp8(AttnModule *m, id<MTLComputeCommandEncoder> e, AttnBuf s
     [e dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
+static stbl::mac::linear::Matrix matrix(const AttnTensor &w, const AttnTensor &s, int rows, int k) {
+    namespace L = stbl::mac::linear;
+    L::Matrix mx;
+    mx.fmt = w.dt == ATTN_FP8 ? L::Fmt::FP8 : w.dt == ATTN_BF16 ? L::Fmt::BF16 : w.dt == ATTN_F32 ? L::Fmt::F32 : (L::Fmt)-1;
+    if ((int)mx.fmt < 0 || !w.buf) throw std::runtime_error("attn: linear weight missing or of an unknown type");
+    if (w.dt == ATTN_FP8 && !s.buf) throw std::runtime_error("attn: FP8 weight without scales");
+    mx.w = L::Buf{w.buf, w.off};
+    if (s.buf) mx.s = L::Buf{s.buf, s.off};
+    mx.rows = rows, mx.k = k;
+    return mx;
+}
+
+// The projections: the linear module's GEMVs (docs/mac/linear.md), FP8 inputs already quantized.
 void attn_linear(AttnModule *m, id<MTLComputeCommandEncoder> e, const AttnTensor &w, const AttnTensor &s, int rows, int k,
                  int groups, AttnBuf x, size_t xstride, AttnBuf y, size_t ystride, int n, bool round_out) {
-    const char *dn = w.dt == ATTN_FP8 ? "fp8" : w.dt == ATTN_BF16 ? "bf16" : w.dt == ATTN_F32 ? "f32" : nullptr;
-    if (!dn || !w.buf) throw std::runtime_error("attn: linear weight missing or of an unknown type");
-    if (w.dt == ATTN_FP8 && !s.buf) throw std::runtime_error("attn: FP8 weight without scales");
-    if (n < 1 || n > 16 || k % 32 || (w.off & 7) || (x.off & 15) || (xstride & 3)) throw std::runtime_error("attn: linear shape");
-    set_ps(m, e, (std::string("k_lin_") + dn + "_" + std::to_string(n)).c_str());
-    LinArgs a{(uint32_t)rows, (uint32_t)k, (uint32_t)xstride, (uint32_t)ystride, (uint32_t)n, round_out ? 1 : 0,
-              groups > 1 ? (uint32_t)(rows / groups) : 0u, (uint32_t)rows};
-    if (groups > 1) a.rows = rows / groups;
-    [e setBuffer:w.buf offset:w.off atIndex:0];
-    [e setBuffer:(s.buf ? s.buf : w.buf) offset:(s.buf ? s.off : w.off) atIndex:1];
-    [e setBuffer:x.buf offset:x.off atIndex:2];
-    [e setBuffer:y.buf offset:y.off atIndex:3];
-    [e setBytes:&a length:sizeof a atIndex:4];
-    [e dispatchThreadgroups:MTLSizeMake((rows + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    namespace L = stbl::mac::linear;
+    if (n < 1 || n > 16 || k % 32) throw std::runtime_error("attn: linear shape");
+    const L::Matrix mx = matrix(w, s, rows, k);
+    if (groups > 1)
+        m->lin.gemv_grouped(e, mx, rows / groups, k, L::Buf{x.buf, x.off}, (int)xstride, L::Buf{y.buf, y.off}, (int)ystride, n,
+                            round_out);
+    else
+        m->lin.gemv(e, mx, L::Buf{x.buf, x.off}, (int)xstride, L::Buf{y.buf, y.off}, (int)ystride, n, round_out);
+}
+
+// Two matrices on the same input (wq_a + wkv; compressor wkv + wgate): one dispatch when they share a weight buffer,
+// a scale buffer and the output buffer (the checkpoint loader puts a layer's tensors in one buffer), else two.
+void attn_linear2(AttnModule *m, id<MTLComputeCommandEncoder> e, const AttnTensor &w1, const AttnTensor &s1, int rows1,
+                  const AttnTensor &w2, const AttnTensor &s2, int rows2, int k, AttnBuf x, size_t xstride, AttnBuf y1,
+                  size_t ys1, AttnBuf y2, size_t ys2, int n, bool round_out) {
+    namespace L = stbl::mac::linear;
+    if (w1.buf == w2.buf && s1.buf == s2.buf && w1.dt == w2.dt && y1.buf == y2.buf) {
+        const L::Matrix mx[2] = {matrix(w1, s1, rows1, k), matrix(w2, s2, rows2, k)};
+        const L::Buf yb[2] = {L::Buf{y1.buf, y1.off}, L::Buf{y2.buf, y2.off}};
+        const int ys[2] = {(int)ys1, (int)ys2};
+        m->lin.gemv_multi(e, mx, yb, ys, 2, L::Buf{x.buf, x.off}, (int)xstride, n, round_out);
+        return;
+    }
+    attn_linear(m, e, w1, s1, rows1, k, 1, x, xstride, y1, ys1, n, round_out);
+    attn_linear(m, e, w2, s2, rows2, k, 1, x, xstride, y2, ys2, n, round_out);
 }
 
 void attn_rms_norm(AttnModule *m, id<MTLComputeCommandEncoder> e, id<MTLBuffer> x, id<MTLBuffer> y, const AttnTensor &w,
-                   int dim, int n, int pos0, int ratio_gate, id<MTLBuffer> yq) {
+                   int dim, int n, int pos0, int ratio_gate, id<MTLBuffer> yq, size_t xoff, int xstride) {
     if (yq && dim % 256) throw std::runtime_error("attn: rms_norm with FP8 output needs dim % 256 == 0");
     set_ps(m, e, "k_rms_norm");
-    NormArgs a{(uint32_t)dim, (uint32_t)dim, (uint32_t)dim, m->c.eps, w.dt == ATTN_BF16 ? 1 : 0, pos0, ratio_gate, yq ? 1 : 0};
-    [e setBuffer:x offset:0 atIndex:0];
+    NormArgs a{(uint32_t)dim, (uint32_t)(xstride ? xstride : dim), (uint32_t)dim, m->c.eps, w.dt == ATTN_BF16 ? 1 : 0, pos0, ratio_gate, yq ? 1 : 0};
+    [e setBuffer:x offset:xoff atIndex:0];
     [e setBuffer:y offset:0 atIndex:1];
     [e setBuffer:w.buf offset:w.off atIndex:2];
     [e setBytes:&a length:sizeof a atIndex:3];
@@ -315,18 +342,19 @@ void attn_rms_norm(AttnModule *m, id<MTLComputeCommandEncoder> e, id<MTLBuffer> 
 
 void attn_rope_quant(AttnModule *m, id<MTLComputeCommandEncoder> e, id<MTLBuffer> x, int ratio_table, int heads, int width,
                      int pos0, int pos_shift, int inverse, int qmode, int smode, id<MTLBuffer> cache, int cache_ratio,
-                     uint32_t cstride, int n, const AttnTensor *norm, bool write_back) {
+                     uint32_t cstride, int n, const AttnTensor *norm, bool write_back, size_t xoff, int xstride) {
     if (norm && heads != 1) throw std::runtime_error("attn: rope_quant with a norm takes one row per position");
     set_ps(m, e, "k_rope_quant");
-    RopeQuantArgs a{(uint32_t)heads, (uint32_t)width, (uint32_t)m->c.rope, (uint32_t)(heads * width), pos0, pos_shift, inverse,
+    RopeQuantArgs a{(uint32_t)heads, (uint32_t)width, (uint32_t)m->c.rope, (uint32_t)(xstride ? xstride : heads * width), pos0,
+                    pos_shift, inverse,
                     qmode, smode, (uint32_t)kRing, cache_ratio, cstride, norm ? 1 : 0, m->c.eps,
                     norm && norm->dt == ATTN_BF16 ? 1 : 0, write_back ? 1 : 0};
-    [e setBuffer:x offset:0 atIndex:0];
+    [e setBuffer:x offset:xoff atIndex:0];
     [e setBuffer:(ratio_table ? m->rope_comp : m->rope_plain) offset:0 atIndex:1];
-    [e setBuffer:(cache ? cache : x) offset:0 atIndex:2];
+    [e setBuffer:(cache ? cache : x) offset:(cache ? 0 : xoff) atIndex:2];
     [e setBytes:&a length:sizeof a atIndex:3];
     if (norm) [e setBuffer:norm->buf offset:norm->off atIndex:4];
-    else [e setBuffer:x offset:0 atIndex:4];
+    else [e setBuffer:x offset:xoff atIndex:4];
     [e dispatchThreadgroups:MTLSizeMake(heads, n, 1) threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
 }
 
@@ -337,15 +365,17 @@ void attn_index_score(AttnModule *m, id<MTLComputeCommandEncoder> e, id<MTLBuffe
     const AttnConfig &c = m->c;
     const int maxn = (pos0 + n) / ratio;
     if (maxn <= 0) return;
+    // 16-key steps per threadgroup: enough threadgroups to fill the GPU (about 320), each reading q once
+    const int steps = std::max(1, std::min(8, maxn / (16 * 320)));
     IdxArgs ia{(uint32_t)c.idx_heads, (uint32_t)c.idx_dim, pos0, ratio, (uint32_t)sstride,
-               (float)(1.0 / sqrt((double)c.idx_dim) / sqrt((double)c.idx_heads))};
+               (float)(1.0 / sqrt((double)c.idx_dim) / sqrt((double)c.idx_heads)), (uint32_t)steps};
     set_ps(m, e, "k_index_score");
     [e setBuffer:q offset:0 atIndex:0];
     [e setBuffer:keys offset:0 atIndex:1];
     [e setBuffer:w offset:0 atIndex:2];
     [e setBuffer:score offset:0 atIndex:3];
     [e setBytes:&ia length:sizeof ia atIndex:4];
-    [e dispatchThreadgroups:MTLSizeMake((maxn + 63) / 64, n, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    [e dispatchThreadgroups:MTLSizeMake((maxn + 16 * steps - 1) / (16 * steps), n, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 }
 
 // The four top-k dispatches (attn.metal, "top-k") for rows j at positions pos0 + j: picks (mode 0) or keep flags (1).
@@ -416,7 +446,7 @@ void attn_sparse(AttnModule *m, id<MTLComputeCommandEncoder> e, id<MTLBuffer> q,
     [e setBuffer:picks offset:0 atIndex:3];
     [e setBuffer:m->asc offset:0 atIndex:4];
     [e setBytes:&aa length:sizeof aa atIndex:5];
-    [e dispatchThreadgroups:MTLSizeMake((cnt + 31) / 32, c.heads / 8, n) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [e dispatchThreadgroups:MTLSizeMake((cnt + 7) / 8, 1, n) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     set_ps(m, e, "k_attn_soft");
     [e setBuffer:m->asc offset:0 atIndex:0];
     [e setBuffer:sinks.buf offset:sinks.off atIndex:1];
@@ -430,7 +460,7 @@ void attn_sparse(AttnModule *m, id<MTLComputeCommandEncoder> e, id<MTLBuffer> q,
     [e setBuffer:picks offset:0 atIndex:3];
     [e setBuffer:m->apart offset:0 atIndex:4];
     [e setBytes:&aa length:sizeof aa atIndex:5];
-    [e dispatchThreadgroups:MTLSizeMake(hd / 128, c.heads / 4, 4 * n) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [e dispatchThreadgroups:MTLSizeMake(hd / 64, (cnt + 63) / 64, n) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     set_ps(m, e, "k_attn_comb");
     [e setBuffer:m->apart offset:0 atIndex:0];
     [e setBuffer:m->aden offset:0 atIndex:1];
@@ -443,7 +473,7 @@ void attn_sparse(AttnModule *m, id<MTLComputeCommandEncoder> e, id<MTLBuffer> q,
 // ---- one layer -------------------------------------------------------------------------------------------------------
 
 void attn_encode(AttnModule *m, id<MTLComputeCommandEncoder> e, int il, int pos, int n, id<MTLBuffer> x, size_t x_off,
-                 id<MTLBuffer> out, size_t out_off) {
+                 id<MTLBuffer> out, size_t out_off, id<MTLBuffer> xq_in, size_t xq_off) {
     const AttnConfig &c = m->c;
     AttnLayerState &l = m->L.at(il);
     const AttnLayerWeights &w = l.w;
@@ -457,25 +487,33 @@ void attn_encode(AttnModule *m, id<MTLComputeCommandEncoder> e, int il, int pos,
     AttnLayerState &own = ratio ? m->L[m->owner[il]] : l;
 
     // q and the window KV (official Attention.forward, _window_kv)
-    attn_act_quant_fp8(m, e, B(x, x_off), B(m->xq), n * c.hidden);
-    attn_linear(m, e, w.wq_a, w.wq_a_s, c.q_rank, c.hidden, 1, B(m->xq), c.hidden, B(m->qa), c.q_rank, n, true);
-    attn_rms_norm(m, e, m->qa, m->qr, w.q_norm, c.q_rank, n, pos, 0, m->qrq);  // qr, and its FP8 copy for wq_b
-    attn_linear(m, e, w.wkv, w.wkv_s, hd, c.hidden, 1, B(m->xq), c.hidden, B(m->kvs), hd, n, true);
-    attn_rope_quant(m, e, m->kvs, ratio, 1, hd, pos, 0, 0, QM_FP8, ST_RING, l.win, 0, hd, n, &w.kv_norm, false);
+    AttnBuf xq{xq_in, xq_off};  // act_quant(x): the caller's (block's fp8_input) or here
+    if (!xq_in) {
+        attn_act_quant_fp8(m, e, B(x, x_off), B(m->xq), n * c.hidden);
+        xq = B(m->xq);
+    }
+    // qa and kvs in one buffer, rows of q_rank floats each (gemv_multi's one output stride)
+    attn_linear2(m, e, w.wq_a, w.wq_a_s, c.q_rank, w.wkv, w.wkv_s, hd, c.hidden, xq, c.hidden, B(m->qkv), c.q_rank,
+                 B(m->qkv, m->kv_off), c.q_rank, n, true);
+    attn_rms_norm(m, e, m->qkv, m->qr, w.q_norm, c.q_rank, n, pos, 0, m->qrq);  // qr, and its FP8 copy for wq_b
+    attn_rope_quant(m, e, m->qkv, ratio, 1, hd, pos, 0, 0, QM_FP8, ST_RING, l.win, 0, hd, n, &w.kv_norm, false, m->kv_off,
+                    c.q_rank);
     attn_linear(m, e, w.wq_b, w.wq_b_s, (int)qd, c.q_rank, 1, B(m->qrq), c.q_rank, B(m->q), qd, n, true);
     attn_rope_quant(m, e, m->q, ratio, c.heads, hd, pos, 0, 0, QM_NONE, ST_INPLACE, nil, 0, 0, n, nullptr, false);
 
     if (ratio) {
         if (kv_src) {  // Compressor: the latent of every completed group, before RoPE, in lat; RoPE + FP4 into the cache
-            attn_linear(m, e, w.c_wkv, AttnTensor{}, hd, c.hidden, 1, B(x, x_off), c.hidden, B(m->ck), hd, n, ratio == 1);
             if (ratio > 1)
-                attn_linear(m, e, w.c_wgate, AttnTensor{}, hd, c.hidden, 1, B(x, x_off), c.hidden, B(m->cg), hd, n, false);
+                attn_linear2(m, e, w.c_wkv, AttnTensor{}, hd, w.c_wgate, AttnTensor{}, hd, c.hidden, B(x, x_off), c.hidden,
+                             B(m->ckg), hd, B(m->ckg, m->cg_off), hd, n, false);
+            else
+                attn_linear(m, e, w.c_wkv, AttnTensor{}, hd, c.hidden, 1, B(x, x_off), c.hidden, B(m->ckg), hd, n, true);
             CompArgs ca{(uint32_t)hd, pos, ratio, (uint32_t)kRing, c.eps, w.c_norm.dt == ATTN_BF16 ? 1 : 0, (uint32_t)c.rope};
             set_ps(m, e, "k_comp_finish");
-            [e setBuffer:m->ck offset:0 atIndex:0];
-            [e setBuffer:m->cg offset:0 atIndex:1];
-            [e setBuffer:(l.skv ? l.skv : m->ck) offset:0 atIndex:2];
-            [e setBuffer:(l.ssc ? l.ssc : m->cg) offset:0 atIndex:3];
+            [e setBuffer:m->ckg offset:0 atIndex:0];
+            [e setBuffer:m->ckg offset:m->cg_off atIndex:1];
+            [e setBuffer:(l.skv ? l.skv : m->ckg) offset:0 atIndex:2];
+            [e setBuffer:(l.ssc ? l.ssc : m->ckg) offset:0 atIndex:3];
             [e setBuffer:m->lat offset:0 atIndex:4];
             [e setBuffer:l.comp offset:0 atIndex:5];
             [e setBuffer:w.c_norm.buf offset:w.c_norm.off atIndex:6];

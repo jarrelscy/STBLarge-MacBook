@@ -1,11 +1,10 @@
 # stbl/mac/attn: the attention module's tests (the library build takes module.mk). `make test` runs the tests
 # (tests/mac/attn), `make bench` the timings (wants the GPU to itself).
 CXX ?= clang++
-# core and the engine's types: stbl/mac/core and stbl/mac/engine when they are in this tree, else their shared copies
-SHARED ?= $(HOME)/src/external/mac-dsv41-shared
+# core, the engine's types and linear from this tree (stbl/mac)
 MAC := ..
-CORE_SRC := $(if $(wildcard $(MAC)/core/mac_ctx.mm),$(MAC)/core,$(SHARED)/core)
-INC := -I$(MAC) -I$(SHARED) -I. -I../../../tests/mac/attn
+CORE_SRC := $(MAC)/core
+INC := -I$(MAC) -I. -I../../../tests/mac/attn
 CXXFLAGS := -O2 -std=c++20 -ffp-contract=off -Wall -Wextra -Wno-unused-parameter $(INC) \
             -DSTBL_MAC_CORE_SRC_DIR='"$(abspath $(CORE_SRC))"'
 OBJCXXFLAGS := $(CXXFLAGS) -fobjc-arc
@@ -13,23 +12,26 @@ LDFLAGS := -framework Metal -framework Foundation -pthread
 TESTS := ../../../tests/mac/attn
 B := build
 
-OBJS := $(B)/attn.o $(B)/attn_core.o $(B)/metal_sources.o $(B)/mac_ctx.o $(B)/safetensors.o
+OBJS := $(B)/attn.o $(B)/attn_core.o $(B)/linear.o $(B)/metal_sources.o $(B)/mac_ctx.o $(B)/safetensors.o
 TEST_BIN := $(B)/test_attn
 
 .PHONY: all test test-unit test-layers test-real test-api bench pieces clean
 all: $(TEST_BIN)
 
-$(B)/metal_sources.cpp: attn.metal embed_test.py
+$(B)/metal_sources.cpp: attn.metal $(MAC)/linear/linear.metal embed_test.py
 	@mkdir -p $(B)
-	python3 embed_test.py attn.metal $@
+	python3 embed_test.py $@ attn/attn.metal=attn.metal linear/linear.metal=$(MAC)/linear/linear.metal
 $(B)/metal_sources.o: $(B)/metal_sources.cpp
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 $(B)/attn.o: attn.mm attn.h attn_core.h
 	@mkdir -p $(B)
 	$(CXX) $(OBJCXXFLAGS) -c attn.mm -o $@
-$(B)/attn_core.o: attn_core.mm attn_core.h attn_internal.h
+$(B)/attn_core.o: attn_core.mm attn_core.h attn_internal.h $(MAC)/linear/linear.h
 	@mkdir -p $(B)
 	$(CXX) $(OBJCXXFLAGS) -c attn_core.mm -o $@
+$(B)/linear.o: $(MAC)/linear/linear.mm $(MAC)/linear/linear.h
+	@mkdir -p $(B)
+	$(CXX) $(OBJCXXFLAGS) -c $< -o $@
 $(B)/mac_ctx.o: $(CORE_SRC)/mac_ctx.mm
 	@mkdir -p $(B)
 	$(CXX) $(OBJCXXFLAGS) -I$(CORE_SRC) -c $< -o $@
