@@ -15,6 +15,10 @@
 #include <metal_stdlib>
 using namespace metal;
 
+#ifndef LIN_MMA_BULK
+#define LIN_MMA_BULK 1  // simdgroup-matrix kernels: decode a thread's weights once per chunk (0: two per step)
+#endif
+
 // ---- helpers ------------------------------------------------------------------------------------------------------
 
 inline float bf16r(float x) {  // round to nearest even BF16, returned as FP32
@@ -270,6 +274,9 @@ template <> struct Mma<F_FP8> {
         o.sc = e8m0f(s[(r >> 5) * nblk + ch * 2u + fn / 4u]) * 256.0f;
         return o;
     }
+    static inline void decode(thread const Raw &o, thread float4 (&v)[4]) {  // the 16 values, times the scale
+        v[0] = fp8x4(o.w.x) * o.sc, v[1] = fp8x4(o.w.y) * o.sc, v[2] = fp8x4(o.w.z) * o.sc, v[3] = fp8x4(o.w.w) * o.sc;
+    }
     static inline float2 pair(thread const Raw &o, int st) {  // values st, 8 + st of the 16 bytes
         const uint a = (st < 4 ? o.w.x : o.w.y) >> (8 * (st & 3)), b = (st < 4 ? o.w.z : o.w.w) >> (8 * (st & 3));
         const uint h = ((a & 0x7fu) << 7) | ((a & 0x80u) << 8) | ((b & 0x7fu) << 23) | ((b & 0x80u) << 24);
@@ -285,6 +292,13 @@ template <> struct Mma<F_FP4> {
         o.sc = e8m0f(s[r * nblk + ch * 4u + fn / 2u]) * 16384.0f;
         return o;
     }
+    static inline void decode(thread const Raw &o, thread float4 (&v)[8]) {  // the 32 values, times the scale
+        fp4x8(o.w.x, v[0], v[1]);
+        fp4x8(o.w.y, v[2], v[3]);
+        fp4x8(o.w.z, v[4], v[5]);
+        fp4x8(o.w.w, v[6], v[7]);
+        for (int i = 0; i < 8; i++) v[i] *= o.sc;
+    }
     static inline float2 pair(thread const Raw &o, int st) {  // nibbles st, 16 + st of the 16 bytes
         const uint a = (st < 8 ? o.w.x : o.w.y) >> (4 * (st & 7)), b = (st < 8 ? o.w.z : o.w.w) >> (4 * (st & 7));
         const uint h = ((a & 7u) << 9) | ((a & 8u) << 12) | ((b & 7u) << 25) | ((b & 8u) << 28);
@@ -299,6 +313,10 @@ template <> struct Mma<F_BF16> {
         device const uint4 *p = (device const uint4 *)(row + ch * 128u + fn * 16u);
         o.a = p[0], o.b = p[1], o.sc = 1.0f;
         return o;
+    }
+    static inline void decode(thread const Raw &o, thread float4 (&v)[4]) {  // the 16 values
+        v[0] = bf16x2x2(o.a.x, o.a.y), v[1] = bf16x2x2(o.a.z, o.a.w), v[2] = bf16x2x2(o.b.x, o.b.y),
+        v[3] = bf16x2x2(o.b.z, o.b.w);
     }
     static inline float2 pair(thread const Raw &o, int st) {  // elements st, 8 + st of the 16
         const uint wa = (st < 2 ? o.a.x : st < 4 ? o.a.y : st < 6 ? o.a.z : o.a.w);
@@ -331,6 +349,10 @@ inline void rows_mma(device const uchar *wbase, device const uchar *sbase, uint 
     for (uint ch = ch0; ch < nch; ch += cstep) {
         typename M::Raw raw[R];
         for (int r = 0; r < R; r++) raw[r] = M::load(wr[r], ch, fn, sbase, rr[r], nblk);
+#if LIN_MMA_BULK
+        float4 dv[R][S / 2];  // the thread's 2 S weights of each row tile, decoded once per chunk
+        for (int r = 0; r < R; r++) M::decode(raw[r], dv[r]);
+#endif
         for (int h = 0; h < S / 8; h++) {  // 8 steps at a time: the inputs of 8 steps in registers
             float4 xv[2 * CT][2];
             for (int c = 0; c < 2 * CT; c++) {
@@ -347,7 +369,12 @@ inline void rows_mma(device const uchar *wbase, device const uchar *sbase, uint 
                 }
                 for (int r = 0; r < R; r++) {
                     simdgroup_float8x8 a;
+#if LIN_MMA_BULK
+                    const int i0 = h * 8 + st, i1 = S + h * 8 + st;
+                    const float2 w = float2(dv[r][i0 / 4][i0 % 4], dv[r][i1 / 4][i1 % 4]);
+#else
                     const float2 w = M::pair(raw[r], h * 8 + st);
+#endif
                     a.thread_elements()[0] = w.x;
                     a.thread_elements()[1] = w.y;
                     for (int t = 0; t < CT; t++) simdgroup_multiply_accumulate(acc[r][t], a, b[t], acc[r][t]);
@@ -514,6 +541,106 @@ kernel void lin_gate_up_mma(device const uchar *Wb [[buffer(0)]], device const u
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     swiglu_quant<8 * CT>(part, j, a, MID, GU, m0, ncol, sg, nsg, lane);
+}
+
+// ---- SwiGLU + FP8 act quant on its own: gu [col][2][inter] (gate then up sums) -> mid [col][mid_stride] ---------------
+// The epilogue of the gate/up kernels for gate / up computed elsewhere (the shared expert through gemv_multi). Grid
+// (inter, ncol), 32-aligned simdgroups along inter. weight: 1.
+kernel void lin_swiglu_quant(device const float *GU [[buffer(0)]], device float *MID [[buffer(1)]],
+                             constant uint4 &a [[buffer(2)]],  // inter, mid_stride, -, limit bits
+                             uint2 i [[thread_position_in_grid]]) {
+    const uint inter = a.x, c = i.y, m = i.x;
+    const float limit = as_type<float>(a.w);
+    float gv = bf16r(GU[(ulong)c * 2u * inter + m]), uv = bf16r(GU[(ulong)c * 2u * inter + inter + m]);
+    if (limit > 0.0f) {
+        uv = min(max(uv, -limit), limit);
+        gv = min(gv, limit);
+    }
+    const float h = bf16r(gv / (1.0f + precise::exp(-gv)) * uv * 1.0f);
+    const float amax = max(simd_max(fabs(h)), 1e-4f);
+    const float s = pow2_ceil(amax * (1.0f / 448.0f));
+    MID[(ulong)c * a.y + m] = bf16r(e4m3_round(min(max(h / s, -448.0f), 448.0f)) * s);
+}
+
+// ---- the routed experts' job tables, built on the GPU from a layer's routing ------------------------------------------
+// Pairs (position j < n, rank k < topk) of ids / w / hit / slot ([.][kt] int32 / float). Pass 0 takes the pairs with
+// hit != 0, pass 1 the others. The pairs of one slot make one job (an expert read once), its columns in pair order:
+// column c = (j, k) reads x row j and writes row j kt + k (mid and output). Jobs with at least big_min columns (big_min >
+// 0) go to the second table (the simdgroup-matrix kernels), the others to the first; within a table jobs are numbered
+// in the order of their first pair. ind: 4 x MTLDispatchThreadgroupsIndirectArguments: (gu_x, small jobs, 1), (dn_small,
+// small jobs, 1), (gu_x, big jobs, 1), (dn_big, big jobs, 1). Threadgroup 0 (256 threads, n topk <= 256) builds; the
+// others (quant != 0) write xq = act_quant_fp8(x) of the n rows of dim values, 256 values each.
+struct PrepArgs {
+    ulong expert_bytes;
+    uint n, topk, kt, pass;
+    uint dim, quant, big_min, pad;
+    uint gu_x, dn_small, dn_big, pad2;
+};
+
+kernel void lin_route_prep(device const float *w [[buffer(0)]], device const int *hit [[buffer(1)]],
+                           device const int *slot [[buffer(2)]], device LinJob *jsmall [[buffer(3)]],
+                           device LinJob *jbig [[buffer(4)]], device uint *ind [[buffer(5)]],
+                           device const float *X [[buffer(6)]], device float *XQ [[buffer(7)]],
+                           constant PrepArgs &a [[buffer(8)]], uint tg [[threadgroup_position_in_grid]],
+                           uint t [[thread_index_in_threadgroup]]) {
+    if (tg > 0) {
+        const uint i = (tg - 1u) * 256u + t;
+        const bool in = i < a.n * a.dim;  // n dim % 32 == 0: whole simdgroups in or out
+        const float v = in ? X[i] : 0.0f;
+        const float amax = max(simd_max(fabs(v)), 1e-4f);
+        const float s = pow2_ceil(amax * (1.0f / 448.0f));
+        if (in) XQ[i] = bf16r(e4m3_round(min(max(v / s, -448.0f), 448.0f)) * s);
+        return;
+    }
+    threadgroup int ssl[256];
+    threadgroup uint ssel[256], slead[256], sbig[256], sfirst[256];
+    const uint np = a.n * a.topk;
+    const uint j = t / max(a.topk, 1u), k = t % max(a.topk, 1u);
+    bool sel = false;
+    int sl = -1;
+    if (t < np) {
+        sel = (hit[j * a.kt + k] != 0) == (a.pass == 0u);
+        sl = slot[j * a.kt + k];
+    }
+    ssel[t] = sel, ssl[t] = sl;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint col = 0, cnt = 0, first = t;
+    if (sel)
+        for (uint q = 0; q < np; q++)
+            if (ssel[q] && ssl[q] == sl) {
+                if (q < t) {
+                    if (col == 0) first = q;
+                    col++;
+                }
+                cnt++;
+            }
+    const bool big = a.big_min > 0u && cnt >= a.big_min;
+    slead[t] = sel && col == 0, sbig[t] = big, sfirst[t] = first;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t == 0) {
+        uint ns = 0, nb = 0;
+        for (uint q = 0; q < np; q++)
+            if (slead[q]) {
+                if (sbig[q]) nb++;
+                else ns++;
+            }
+        ind[0] = a.gu_x, ind[1] = ns, ind[2] = 1u;
+        ind[3] = a.dn_small, ind[4] = ns, ind[5] = 1u;
+        ind[6] = a.gu_x, ind[7] = nb, ind[8] = 1u;
+        ind[9] = a.dn_big, ind[10] = nb, ind[11] = 1u;
+    }
+    if (!sel) return;
+    uint ji = 0;  // the job's number: leaders of the same table before the group's first pair
+    for (uint q = 0; q < first; q++)
+        if (slead[q] && sbig[q] == uint(big)) ji++;
+    device LinJob &jb = big ? jbig[ji] : jsmall[ji];
+    if (col == 0) {
+        jb.woff = jb.soff = (ulong)sl * a.expert_bytes;
+        jb.ncol = cnt, jb.yoff = 0u, jb.xoff = 0u, jb.rows = 0u;
+    }
+    jb.xrow[col] = j;
+    jb.yrow[col] = j * a.kt + k;
+    jb.weight[col] = w[j * a.kt + k];
 }
 
 // ---- act_quant_fp8: per 32 values, s = 2^ceil(log2(max(amax, 1e-4) / 448)), v -> bf16(e4m3(v / s) * s) ------------

@@ -515,6 +515,22 @@ static void test_shared(Dev &d, Rng &r) {
         d.run([&](id<MTLComputeCommandEncoder> e) {
             d.lin.shared_gate_up(e, as_matrix(w1), as_matrix(w3), x, D, mid, I, ncol, 10.f, gu);
         });
+        // the scratch path (gemv_multi + swiglu_quant): the same mid as the fused kernel's, from its own BF16 sums
+        Buf w13 = d.buf((size_t)2 * I * D), s13 = d.buf((size_t)2 * (I / 32) * (D / 32)), mid2 = d.buf((size_t)ncol * I * 4),
+            scr = d.buf((size_t)ncol * 2 * I * 4);
+        memcpy(d.ptr<uint8_t>(w13), d.ptr<uint8_t>(w1.w), (size_t)I * D);
+        memcpy(d.ptr<uint8_t>(w13) + (size_t)I * D, d.ptr<uint8_t>(w3.w), (size_t)I * D);
+        memcpy(d.ptr<uint8_t>(s13), d.ptr<uint8_t>(w1.s), (size_t)(I / 32) * (D / 32));
+        memcpy(d.ptr<uint8_t>(s13) + (I / 32) * (D / 32), d.ptr<uint8_t>(w3.s), (size_t)(I / 32) * (D / 32));
+        Matrix m1 = as_matrix(w1), m3 = as_matrix(w3);
+        m1.w = Buf{w13.buf, 0}, m3.w = Buf{w13.buf, (uint64_t)I * D}, m1.s = Buf{s13.buf, 0}, m3.s = Buf{s13.buf, (uint64_t)(I / 32) * (D / 32)};
+        d.run([&](id<MTLComputeCommandEncoder> e) {
+            d.lin.shared_gate_up(e, m1, m3, x, D, mid2, I, ncol, 10.f, {}, {}, scr);
+        });
+        int badm2 = 0, close2 = 0;
+        if (ncol >= 3)
+            for (int c = 0; c < ncol; c++)
+                badm2 += check_mid(d.ptr<float>(scr) + (size_t)c * 2 * I, d.ptr<float>(mid2) + (size_t)c * I, I, 1.f, 10.f, close2);
         const double gam = gamma_gu(D, Linear::pick_gate_up(Fmt::FP8, ncol));
         std::atomic<int> bad{0}, badm{0}, close{0};
         for (int c = 0; c < ncol; c++) {
@@ -535,6 +551,11 @@ static void test_shared(Dev &d, Rng &r) {
         snprintf(det, sizeof det, "sums %d outside bound; swiglu+quant %d of %d differ (%d within one FP8 step)", bad.load(),
                  badm.load(), ncol * I, close.load());
         report(t, bad == 0 && badm.load() <= ncol * I / 1000 && close.load() == badm.load(), det);
+        if (ncol >= 3) {
+            snprintf(t, sizeof t, "shared expert gate+up fp8 x %d col, scratch path", ncol);
+            snprintf(det, sizeof det, "swiglu+quant %d of %d differ from its BF16 sums (%d within one FP8 step)", badm2, ncol * I, close2);
+            report(t, badm2 <= ncol * I / 1000 && close2 == badm2, det);
+        }
     }
 }
 

@@ -14,6 +14,15 @@
 #import <Metal/Metal.h>
 #endif
 
+// The engine's types (Step, ModelCfg, Acts, Route) when the engine module is on the include path (the library build;
+// linear's own tests may build without it): then routed(), the call the engine makes, is declared.
+#if defined(__OBJC__) && __has_include("engine/types.h")
+#include "engine/types.h"
+#define LINEAR_HAS_ENGINE 1
+#else
+#define LINEAR_HAS_ENGINE 0
+#endif
+
 namespace stbl::mac::linear {
 
 enum class Fmt : int { FP8 = 0, FP4 = 1, BF16 = 2, F32 = 3 };
@@ -63,8 +72,8 @@ struct Buf {
 };
 
 // A weight matrix as stored: codes w ([rows][k] FP8 / BF16 / F32, [rows][k / 2] FP4) and scales s (FP8:
-// [ceil(rows / 32)][k / 32]; FP4: [rows][k / 32]; none for BF16 / F32). k % 32 == 0; w, s 16-byte aligned (FP8 / FP4
-// scales: any alignment).
+// [ceil(rows / 32)][k / 32]; FP4: [rows][k / 32]; none for BF16 / F32). k % 32 == 0; w at least 8-byte aligned (so a
+// shard's mmap can be read in place: test_linear checks that an 8-byte aligned matrix gives the same bits), s any.
 struct Matrix {
     Fmt fmt = Fmt::FP8;
     Buf w, s;
@@ -102,16 +111,37 @@ public:
     // column c: mid[yrow[c]][0 .. inter) = act_quant_fp8(bf16(silu(min(bf16(w1 x), limit)) *
     // clamp(bf16(w3 x), -limit, limit) * weight[c])), x row xrow[c] of x (stride dim). debug_gu (optional): the
     // unrounded w1 x, w3 x sums at [yrow][2][inter].
+    // indirect (optional): the threadgroup grid from a buffer (MTLDispatchThreadgroupsIndirectArguments: inter / 32,
+    // the jobs, 1), so that a job table built on the GPU sets its own count.
     void expert_gate_up(id<MTLComputeCommandEncoder> enc, const ExpertLayout &lay, Buf slots, Buf jobs, int njobs,
-                        int max_ncol, Buf x, Buf mid, float limit, Buf debug_gu = {}, Cfg cfg = {});
-    // Routed experts, down: y[yrow[c]][0 .. dim) = bf16(w2 mid[yrow[c]]) (mid stride inter, y stride dim).
+                        int max_ncol, Buf x, Buf mid, float limit, Buf debug_gu = {}, Cfg cfg = {}, Buf indirect = {});
+    // Routed experts, down: y[yrow[c]][0 .. dim) = bf16(w2 mid[yrow[c]]) (mid stride inter, y stride dim). indirect:
+    // as above, x = ceil(dim / rows_per_threadgroup(resolve(FP4, dim, inter, max_ncol, njobs, cfg))).
     void expert_down(id<MTLComputeCommandEncoder> enc, const ExpertLayout &lay, Buf slots, Buf jobs, int njobs,
-                     int max_ncol, Buf mid, Buf y, Cfg cfg = {});
+                     int max_ncol, Buf mid, Buf y, Cfg cfg = {}, Buf indirect = {});
+
+    // The job tables of a layer's routed experts, built on the GPU from its routing (one dispatch): pairs (j < n, k <
+    // topk) of w / hit / slot ([.][kt] float / int32 / int32); pass 0 the pairs with hit != 0, pass 1 the others; the
+    // pairs of one slot are one job (the expert read once), column (j, k) reading xq row j and writing row j kt + k.
+    // Jobs of big_min or more columns (big_min > 0) go to jobs_big, the others to jobs_small (each n topk jobs of room);
+    // ind (48 bytes) gets the indirect grids for expert_gate_up / expert_down of the two tables: offsets 0 / 12
+    // (small), 24 / 36 (big), with dn_small / dn_big the down kernels' x. quant: also xq = act_quant_fp8(x), n rows of
+    // dim. n topk <= 256.
+    void expert_jobs(id<MTLComputeCommandEncoder> enc, Buf w, Buf hit, Buf slot, int n, int topk, int kt, int pass,
+                     uint64_t expert_bytes, int big_min, Buf jobs_small, Buf jobs_big, Buf ind, int gu_x, int dn_small,
+                     int dn_big, Buf x, Buf xq, int dim, bool quant);
 
     // The shared expert (FP8 w1 / w3 [inter][dim], w2 [dim][inter]) on ncol input rows: mid as expert_gate_up with
-    // weight 1 (then gemv(w2, mid, round_bf16 = true) gives its output).
+    // weight 1 (then gemv(w2, mid, round_bf16 = true) gives its output). scratch (ncol * 2 * inter floats, optional):
+    // from 3 rows, gate and up go through gemv_multi into it (BF16-rounded) and a SwiGLU + quant dispatch follows, which
+    // fills the GPU better than the fused kernel's inter / 32 threadgroups; the values are the same. debug_gu: the fused
+    // kernel's unrounded sums (ignored on the scratch path, whose scratch holds the rounded ones).
     void shared_gate_up(id<MTLComputeCommandEncoder> enc, const Matrix &w1, const Matrix &w3, Buf x, int x_stride,
-                        Buf mid, int mid_stride, int ncol, float limit, Buf debug_gu = {}, Cfg cfg = {});
+                        Buf mid, int mid_stride, int ncol, float limit, Buf debug_gu = {}, Cfg cfg = {},
+                        Buf scratch = {});
+
+    // SwiGLU + FP8 act quant of gate / up sums gu [ncol][2][inter] (weight 1): the gate/up kernels' epilogue alone.
+    void swiglu_quant(id<MTLComputeCommandEncoder> enc, Buf gu, int inter, Buf mid, int mid_stride, int ncol, float limit);
 
     // act_quant(x, 32, ue8m0) quantize-dequantize as the official kernel (in place when src == dst): per 32 values
     // s = 2^ceil(log2(max(amax, 1e-4) / 448)), v -> bf16(e4m3(v / s) * s). n % 32 == 0.
@@ -126,8 +156,11 @@ public:
     // The configuration gemv picks for a shape.
     static Cfg pick(Fmt fmt, int rows, int k, int ncol, int njobs = 1);
     static Cfg pick_gate_up(Fmt fmt, int ncol);
-    static int cols_instance(int ncol);
-    static bool mma_ok(Fmt fmt, int k);  // whether the simdgroup-matrix kernel takes the shape  // the kernel's compiled column count for ncol (1, 2, 3, 4, 6, 8, 12, 16)
+    // cfg with its zero fields filled as gemv / gemv_jobs fill them, and the output rows one threadgroup covers.
+    static Cfg resolve(Fmt fmt, int rows, int k, int max_ncol, int njobs, Cfg cfg);
+    static int rows_per_threadgroup(const Cfg &c);
+    static int cols_instance(int ncol);  // the row-dot kernel's compiled column count: 1, 2, 3, 4, 6, 8, 12, 16
+    static bool mma_ok(Fmt fmt, int k);  // whether the simdgroup-matrix kernel takes the shape (k % 64; FP4 k % 128)
 
     // A pipeline by kernel kind ("gemv" / "gate_up": G, RS, NC; "mma": RS, NC = column tiles), format (compiled on
     // first use; nil on error).
@@ -136,12 +169,31 @@ public:
 private:
     void encode_gemv(id<MTLComputeCommandEncoder> enc, Fmt fmt, int rows, int k, Buf wbuf, uint64_t w_base, Buf sbuf,
                      uint64_t s_base, Buf jobs, const void *inline_jobs, int njobs, int max_ncol, Buf x, int x_stride,
-                     Buf y, int y_stride, bool round_bf16, bool x_by_yrow, Cfg cfg);
+                     Buf y, int y_stride, bool round_bf16, bool x_by_yrow, Cfg cfg, Buf indirect = {});
     id<MTLDevice> dev_ = nil;
-    id<MTLComputePipelineState> act_quant_ = nil, bw_ = nil, bw4_ = nil, bw8_ = nil;
+    id<MTLComputePipelineState> act_quant_ = nil, swiglu_ = nil, prep_ = nil, bw_ = nil, bw4_ = nil, bw8_ = nil;
     struct Impl;
     Impl *impl_ = nullptr;
 };
+
+// ---- the routed experts as the engine calls them (docs/mac/engine.md) ----------------------------------------------------
+// One layer's routed experts for n <= 16 positions, from the cache's slots (pool, expert_bytes apart; each slot the
+// checkpoint's order: w1, w2, w3 codes then w1, w2, w3 scales, as two preads give it): for every (j, k) with k < topk
+// whose pair belongs to this pass (pass 0: hit != 0; pass 1: the others, their slot written by then),
+// out row j kt + k = bf16(w2 act_quant_fp8(bf16(silu(min(bf16(w1 xq_j), limit)) * clamp(bf16(w3 xq_j), +-limit) *
+// w[j][k]))), xq_j = act_quant_fp8(xn row j); w / hit / slot are [.][kt] (float / int32 / int32). Each expert is read
+// once per pass (its positions are one job). Four dispatches (n <= 2) or six: the job tables (built on the GPU), then
+// gate/up and down for the jobs of 1-2 positions and for those of 3+.
+ExpertLayout expert_layout(int dim, int inter, size_t expert_bytes);
+void routed_encode(id<MTLComputeCommandEncoder> e, int dim, int inter, float limit, int kt, id<MTLBuffer> pool,
+                   size_t expert_bytes, int topk, id<MTLBuffer> xn, id<MTLBuffer> out, int n, id<MTLBuffer> w,
+                   id<MTLBuffer> hit, id<MTLBuffer> slot, int pass);
+#if LINEAR_HAS_ENGINE
+// The engine's call: routed_encode on step_encoder(s) with cfg's dim, inter, swiglu_limit, kt = kMaxTopk, xn = acts.xn,
+// out = acts.routed, w / hit / slot = r's.
+void routed(Step &s, const ModelCfg &cfg, id<MTLBuffer> pool, size_t expert_bytes, int topk, const Acts &acts, int n,
+            const Route &r, int pass);
+#endif
 #endif
 
 }  // namespace stbl::mac::linear

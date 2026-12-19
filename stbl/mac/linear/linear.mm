@@ -14,9 +14,38 @@ namespace stbl::mac::linear {
 
 namespace {
 
-const char *kSource =
+// linear.metal's text: (1) the library's embedded Metal sources (stbl/mac/Makefile, MAC_METAL: a {name, text} table
+// ending with {nullptr, nullptr}), (2) the copy linear's own Makefile embeds, (3) the file beside this source.
+struct MetalSource {
+    const char *name, *text;
+};
+}  // namespace
+}  // namespace stbl::mac::linear
+// a weak empty table: the library's own (strong) definition replaces it when it links one
+extern "C" __attribute__((weak)) const stbl::mac::linear::MetalSource stbl_mac_metal_sources[] = {{nullptr, nullptr}};
+namespace stbl::mac::linear {
+namespace {
+
+#if __has_include("linear_src.inc")
+const char *kEmbedded =
 #include "linear_src.inc"
     ;
+#else
+const char *kEmbedded = nullptr;
+#endif
+
+std::string load_source() {
+    for (const MetalSource *m = stbl_mac_metal_sources; m->name; m++) {
+        const size_t n = strlen(m->name);
+        if (n >= 12 && strcmp(m->name + n - 12, "linear.metal") == 0) return m->text;
+    }
+    if (kEmbedded) return kEmbedded;
+    std::string path = __FILE__;
+    path = path.substr(0, path.find_last_of('/') + 1) + "linear.metal";
+    NSString *t = [NSString stringWithContentsOfFile:@(path.c_str()) encoding:NSUTF8StringEncoding error:nil];
+    if (!t) throw std::runtime_error("linear: no Metal source (" + path + ")");
+    return t.UTF8String;
+}
 
 const char *fmt_name(Fmt f) {
     switch (f) {
@@ -56,6 +85,7 @@ void fail(std::string *err, const std::string &m) {
 }  // namespace
 
 struct Linear::Impl {
+    std::string source;
     std::mutex mu;
     std::map<std::string, id<MTLComputePipelineState>> pipes;
 };
@@ -63,11 +93,16 @@ struct Linear::Impl {
 bool Linear::init(id<MTLDevice> dev, std::string *err) {
     dev_ = dev;
     if (!impl_) impl_ = new Impl;
+    try {
+        impl_->source = load_source();
+    } catch (std::exception &x) {
+        return fail(err, x.what()), false;
+    }
     MTLCompileOptions *o = [MTLCompileOptions new];
     o.mathMode = MTLMathModeSafe;
     o.languageVersion = MTLLanguageVersion3_2;
     NSError *e = nil;
-    id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kSource] options:o error:&e];
+    id<MTLLibrary> lib = [dev newLibraryWithSource:@(impl_->source.c_str()) options:o error:&e];
     if (!lib) return fail(err, e ? e.localizedDescription.UTF8String : "linear.metal: compile failed"), false;
     auto make = [&](const char *name) -> id<MTLComputePipelineState> {
         id<MTLFunction> f = [lib newFunctionWithName:@(name)];
@@ -79,7 +114,9 @@ bool Linear::init(id<MTLDevice> dev, std::string *err) {
     bw_ = make("lin_bw_read");
     bw4_ = make("lin_bw_read4");
     bw8_ = make("lin_bw_read8");
-    if (!act_quant_ || !bw_ || !bw4_ || !bw8_) return false;
+    swiglu_ = make("lin_swiglu_quant");
+    prep_ = make("lin_route_prep");
+    if (!act_quant_ || !bw_ || !bw4_ || !bw8_ || !swiglu_ || !prep_) return false;
     return true;
 }
 
@@ -104,7 +141,7 @@ id<MTLComputePipelineState> Linear::pipeline(const char *kind, Fmt fmt, int g, i
                  fmt_enum(fmt), fmt_name(fmt), rs, nc);
     else snprintf(inst, sizeof inst, "\n%s(%s, %s, %d, %d, %d)\n", strcmp(kind, "gemv") == 0 ? "LIN_GEMV" : "LIN_GU",
                   fmt_enum(fmt), fmt_name(fmt), g, rs, nc);
-    std::string src = std::string(kSource) + inst;
+    std::string src = impl_->source + inst;
     MTLCompileOptions *o = [MTLCompileOptions new];
     o.mathMode = MTLMathModeSafe;
     o.languageVersion = MTLLanguageVersion3_2;
@@ -174,17 +211,12 @@ void set_inline_jobs(id<MTLComputeCommandEncoder> enc, const std::vector<Job> &j
 }
 }  // namespace
 
-void Linear::encode_gemv(id<MTLComputeCommandEncoder> enc, Fmt fmt, int rows, int k, Buf wbuf, uint64_t w_base,
-                         Buf sbuf, uint64_t s_base, Buf jobs, const void *inline_jobs, int njobs, int max_ncol, Buf x,
-                         int x_stride, Buf y, int y_stride, bool round_bf16, bool x_by_yrow, Cfg cfg) {
-    if (k % 32 || rows <= 0 || njobs <= 0 || max_ncol < 1 || max_ncol > kMaxCols)
-        throw std::invalid_argument("linear::gemv: bad shape");
+Cfg Linear::resolve(Fmt fmt, int rows, int k, int max_ncol, int njobs, Cfg cfg) {
     const Cfg d = pick(fmt, rows, k, max_ncol, njobs);
     if (cfg.mma < 0) cfg.mma = d.mma;
     if (cfg.mma && !mma_ok(fmt, k)) throw std::invalid_argument("linear::gemv: no simdgroup-matrix kernel for the shape");
     if (cfg.mma != d.mma) {  // the other kernel's defaults
-        Cfg o = cfg.mma ? Cfg{} : Cfg{};
-        o = cfg.mma ? Cfg{0, 2, 4, 1} : Cfg{4, 1, 4, 0};
+        const Cfg o = cfg.mma ? Cfg{0, 1, 4, 1} : Cfg{1, 1, 2, 0};
         if (!cfg.g) cfg.g = o.g;
         if (!cfg.rs) cfg.rs = o.rs;
         if (!cfg.nsg) cfg.nsg = o.nsg;
@@ -192,6 +224,17 @@ void Linear::encode_gemv(id<MTLComputeCommandEncoder> enc, Fmt fmt, int rows, in
     if (!cfg.g) cfg.g = d.g;
     if (!cfg.rs) cfg.rs = d.rs;
     if (!cfg.nsg) cfg.nsg = d.nsg;
+    return cfg;
+}
+
+int Linear::rows_per_threadgroup(const Cfg &c) { return c.mma ? 8 * c.rs : c.nsg * c.g * c.rs; }
+
+void Linear::encode_gemv(id<MTLComputeCommandEncoder> enc, Fmt fmt, int rows, int k, Buf wbuf, uint64_t w_base,
+                         Buf sbuf, uint64_t s_base, Buf jobs, const void *inline_jobs, int njobs, int max_ncol, Buf x,
+                         int x_stride, Buf y, int y_stride, bool round_bf16, bool x_by_yrow, Cfg cfg, Buf indirect) {
+    if (k % 32 || rows <= 0 || njobs <= 0 || max_ncol < 1 || max_ncol > kMaxCols)
+        throw std::invalid_argument("linear::gemv: bad shape");
+    cfg = resolve(fmt, rows, k, max_ncol, njobs, cfg);
     std::string err;
     id<MTLComputePipelineState> p;
     int per_tg;
@@ -216,8 +259,12 @@ void Linear::encode_gemv(id<MTLComputeCommandEncoder> enc, Fmt fmt, int rows, in
     [enc setBytes:&a length:sizeof a atIndex:4];
     if (inline_jobs) [enc setBytes:inline_jobs length:njobs * sizeof(Job) atIndex:5];
     else [enc setBuffer:jobs.buf offset:jobs.off atIndex:5];
-    [enc dispatchThreadgroups:MTLSizeMake((rows + per_tg - 1) / per_tg, njobs, 1)
-        threadsPerThreadgroup:MTLSizeMake(32 * cfg.nsg, 1, 1)];
+    if (indirect.buf)
+        [enc dispatchThreadgroupsWithIndirectBuffer:indirect.buf indirectBufferOffset:indirect.off
+                              threadsPerThreadgroup:MTLSizeMake(32 * cfg.nsg, 1, 1)];
+    else
+        [enc dispatchThreadgroups:MTLSizeMake((rows + per_tg - 1) / per_tg, njobs, 1)
+            threadsPerThreadgroup:MTLSizeMake(32 * cfg.nsg, 1, 1)];
 }
 
 void Linear::gemv_jobs(id<MTLComputeCommandEncoder> enc, Fmt fmt, int rows, int k, Buf wbuf, uint64_t w_base, Buf sbuf,
@@ -283,7 +330,7 @@ void Linear::gemv_multi(id<MTLComputeCommandEncoder> enc, const Matrix *m, const
 namespace {
 void encode_gate_up(Linear &L, id<MTLComputeCommandEncoder> enc, Fmt fmt, Buf w1b, Buf s1b, Buf w3b, Buf s3b,
                     const GateUpArgs &a, Buf jobs, const std::vector<Job> *inline_jobs, int njobs, int max_ncol, Buf x,
-                    Buf mid, Buf gu, Cfg cfg) {
+                    Buf mid, Buf gu, Cfg cfg, Buf indirect = {}) {
     const int nc = Linear::cols_instance(max_ncol);
     Cfg d = Linear::pick_gate_up(fmt, max_ncol);
     if (cfg.mma < 0) cfg.mma = d.mma;
@@ -315,12 +362,16 @@ void encode_gate_up(Linear &L, id<MTLComputeCommandEncoder> enc, Fmt fmt, Buf w1
     [enc setBuffer:(gu.buf ? gu.buf : mid.buf) offset:(gu.buf ? gu.off : mid.off) atIndex:6];
     [enc setBuffer:w3b.buf offset:w3b.off atIndex:7];
     [enc setBuffer:s3b.buf offset:s3b.off atIndex:8];
-    [enc dispatchThreadgroups:MTLSizeMake(a.inter / 32, njobs, 1) threadsPerThreadgroup:MTLSizeMake(32 * cfg.nsg, 1, 1)];
+    if (indirect.buf)
+        [enc dispatchThreadgroupsWithIndirectBuffer:indirect.buf indirectBufferOffset:indirect.off
+                              threadsPerThreadgroup:MTLSizeMake(32 * cfg.nsg, 1, 1)];
+    else
+        [enc dispatchThreadgroups:MTLSizeMake(a.inter / 32, njobs, 1) threadsPerThreadgroup:MTLSizeMake(32 * cfg.nsg, 1, 1)];
 }
 }  // namespace
 
 void Linear::expert_gate_up(id<MTLComputeCommandEncoder> enc, const ExpertLayout &lay, Buf slots, Buf jobs, int njobs,
-                            int max_ncol, Buf x, Buf mid, float limit, Buf debug_gu, Cfg cfg) {
+                            int max_ncol, Buf x, Buf mid, float limit, Buf debug_gu, Cfg cfg, Buf indirect) {
     if (lay.inter % 32 || lay.dim % 32 || max_ncol < 1 || max_ncol > kMaxCols)
         throw std::invalid_argument("linear::expert_gate_up: bad shape");
     GateUpArgs a = {};
@@ -328,20 +379,42 @@ void Linear::expert_gate_up(id<MTLComputeCommandEncoder> enc, const ExpertLayout
     a.inter = lay.inter, a.k = lay.dim, a.nblk = lay.dim / 32, a.x_stride = lay.dim, a.mid_stride = lay.inter;
     a.srow_stride = lay.dim / 32, a.limit = limit, a.debug = debug_gu.buf != nil;
     encode_gate_up(*this, enc, Fmt::FP4, slots, slots, slots, slots, a, jobs, nullptr, njobs, max_ncol, x, mid,
-                   debug_gu, cfg);
+                   debug_gu, cfg, indirect);
 }
 
 void Linear::expert_down(id<MTLComputeCommandEncoder> enc, const ExpertLayout &lay, Buf slots, Buf jobs, int njobs,
-                         int max_ncol, Buf mid, Buf y, Cfg cfg) {
-    gemv_jobs(enc, Fmt::FP4, lay.dim, lay.inter, slots, lay.w2, slots, lay.s2, jobs, njobs, max_ncol, mid, lay.inter, y,
-              lay.dim, true, cfg, true);
+                         int max_ncol, Buf mid, Buf y, Cfg cfg, Buf indirect) {
+    encode_gemv(enc, Fmt::FP4, lay.dim, lay.inter, slots, lay.w2, slots, lay.s2, jobs, nullptr, njobs, max_ncol, mid,
+                lay.inter, y, lay.dim, true, true, cfg, indirect);
+}
+
+void Linear::swiglu_quant(id<MTLComputeCommandEncoder> enc, Buf gu, int inter, Buf mid, int mid_stride, int ncol,
+                          float limit) {
+    if (inter % 32 || ncol < 1) throw std::invalid_argument("linear::swiglu_quant: bad shape");
+    uint32_t a[4] = {(uint32_t)inter, (uint32_t)mid_stride, 0, 0};
+    memcpy(&a[3], &limit, 4);
+    [enc setComputePipelineState:swiglu_];
+    [enc setBuffer:gu.buf offset:gu.off atIndex:0];
+    [enc setBuffer:mid.buf offset:mid.off atIndex:1];
+    [enc setBytes:a length:sizeof a atIndex:2];
+    [enc dispatchThreads:MTLSizeMake(inter, ncol, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
 void Linear::shared_gate_up(id<MTLComputeCommandEncoder> enc, const Matrix &w1, const Matrix &w3, Buf x, int x_stride,
-                            Buf mid, int mid_stride, int ncol, float limit, Buf debug_gu, Cfg cfg) {
+                            Buf mid, int mid_stride, int ncol, float limit, Buf debug_gu, Cfg cfg, Buf scratch) {
     if (w1.fmt != Fmt::FP8 || w3.fmt != Fmt::FP8 || w1.rows != w3.rows || w1.k != w3.k || w1.rows % 32 ||
         ncol < 1 || ncol > kMaxCols)
         throw std::invalid_argument("linear::shared_gate_up: bad shape");
+    if (scratch.buf && ncol >= 3 && w1.w.buf == w3.w.buf && (w1.s.buf == w3.s.buf)) {
+        const int inter = w1.rows;
+        const Matrix m[2] = {w1, w3};
+        const Buf y[2] = {scratch, Buf{scratch.buf, scratch.off + (uint64_t)inter * 4}};
+        const int ys[2] = {2 * inter, 2 * inter};
+        gemv_multi(enc, m, y, ys, 2, x, x_stride, ncol, true);
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        swiglu_quant(enc, scratch, inter, mid, mid_stride, ncol, limit);
+        return;
+    }
     GateUpArgs a = {};
     a.inter = w1.rows, a.k = w1.k, a.nblk = w1.k / 32, a.x_stride = x_stride, a.mid_stride = mid_stride;
     a.srow_stride = w1.k / 32, a.limit = limit, a.debug = debug_gu.buf != nil;
@@ -349,6 +422,30 @@ void Linear::shared_gate_up(id<MTLComputeCommandEncoder> enc, const Matrix &w1, 
     jobs[0].ncol = ncol;
     for (int c = 0; c < ncol; c++) jobs[0].xrow[c] = c, jobs[0].yrow[c] = c, jobs[0].weight[c] = 1.f;
     encode_gate_up(*this, enc, Fmt::FP8, w1.w, w1.s, w3.w, w3.s, a, {}, &jobs, 1, ncol, x, mid, debug_gu, cfg);
+}
+
+void Linear::expert_jobs(id<MTLComputeCommandEncoder> enc, Buf w, Buf hit, Buf slot, int n, int topk, int kt, int pass,
+                         uint64_t expert_bytes, int big_min, Buf jobs_small, Buf jobs_big, Buf ind, int gu_x,
+                         int dn_small, int dn_big, Buf x, Buf xq, int dim, bool quant) {
+    if (n < 1 || topk < 1 || n * topk > 256 || topk > kt || dim % 32) throw std::invalid_argument("linear::expert_jobs");
+    struct {
+        uint64_t expert_bytes;
+        uint32_t n, topk, kt, pass, dim, quant, big_min, pad, gu_x, dn_small, dn_big, pad2;
+    } a = {expert_bytes, (uint32_t)n, (uint32_t)topk, (uint32_t)kt, (uint32_t)pass, (uint32_t)dim, quant ? 1u : 0u,
+           (uint32_t)big_min, 0, (uint32_t)gu_x, (uint32_t)dn_small, (uint32_t)dn_big, 0};
+    [enc setComputePipelineState:prep_];
+    [enc setBuffer:w.buf offset:w.off atIndex:0];
+    [enc setBuffer:hit.buf offset:hit.off atIndex:1];
+    [enc setBuffer:slot.buf offset:slot.off atIndex:2];
+    [enc setBuffer:jobs_small.buf offset:jobs_small.off atIndex:3];
+    [enc setBuffer:(jobs_big.buf ? jobs_big.buf : jobs_small.buf) offset:(jobs_big.buf ? jobs_big.off : jobs_small.off)
+            atIndex:4];
+    [enc setBuffer:ind.buf offset:ind.off atIndex:5];
+    [enc setBuffer:(x.buf ? x.buf : ind.buf) offset:(x.buf ? x.off : 0) atIndex:6];
+    [enc setBuffer:(xq.buf ? xq.buf : ind.buf) offset:(xq.buf ? xq.off : 0) atIndex:7];
+    [enc setBytes:&a length:sizeof a atIndex:8];
+    const int qtg = quant ? (n * dim + 255) / 256 : 0;
+    [enc dispatchThreadgroups:MTLSizeMake(1 + qtg, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
 void Linear::act_quant_fp8(id<MTLComputeCommandEncoder> enc, Buf src, Buf dst, int n) {
