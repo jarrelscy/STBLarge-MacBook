@@ -6,7 +6,9 @@
 // Conventions (docs/mac/PLAN.md "Interfaces"):
 // - Every encode function records dispatches into the compute encoder it is handed; it never commits or waits. A function
 //   with several dependent dispatches puts a buffer barrier between them when the encoder is concurrent (a serial encoder
-//   orders them itself). The caller orders its own dispatches against ours the same way.
+//   orders them itself). Its first dispatch gets none: in a concurrent encoder the caller puts a barrier
+//   (memoryBarrierWithScope:MTLBarrierScopeBuffers) before a call that reads what earlier work wrote, and may leave it out
+//   between independent calls (the router and the shared expert both read only xn / xq: they can overlap).
 // - Activations are FP32 [n][...] row-major. Like the official implementation (whose activations are BF16) and the CUDA
 //   engine, the values stored at BF16 points are BF16-rounded floats: the stream h, hc_pre's output, the norms' outputs,
 //   the shared expert's projections and SwiGLU, the MoE output.

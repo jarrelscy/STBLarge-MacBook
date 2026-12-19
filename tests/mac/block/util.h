@@ -63,11 +63,12 @@ inline void run(const Env &e, const std::function<void(id<MTLComputeCommandEncod
     }
 }
 // GPU microseconds per call: reps calls in one encoder (one command buffer), best of `trials` command buffers (15: other jobs on the GPU or memory make single runs noisy)
-inline double time_us(const Env &e, int reps, const std::function<void(id<MTLComputeCommandEncoder>)> &f, int trials = 15) {
+inline double time_us(const Env &e, int reps, const std::function<void(id<MTLComputeCommandEncoder>)> &f, int trials = 15,
+                      MTLDispatchType type = MTLDispatchTypeSerial) {
     double best = 1e30;
     for (int t = 0; t < trials + 1; t++) {
         id<MTLCommandBuffer> cb = [e.q commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:type];
         for (int r = 0; r < reps; r++) f(enc);
         [enc endEncoding];
         [cb commit];

@@ -191,7 +191,21 @@ int main() {
                 blk_shared_expert(E.k, enc, B(xn), W1s[ci % NS], W3s[ci % NS], W2s[ci % NS], B(sho), B(shs), n);
                 blk_moe_combine_post(E.k, enc, B(routed), B(ids), K, B(sho), B(res), B(post), B(comb), B(out), BlkBuf{}, n);
             });
-            printf("one layer's block work, n=%2d: fused %.1f us (x 40 = %.2f ms per step); unfused %.1f us\n", n, fused, fused * 40 / 1e3, plain);
+            // the fused sequence in a concurrent encoder: barriers only where a call reads the previous one's output; the
+            // router and the shared expert overlap
+            const double conc = time_us(E, 40, [&](id<MTLComputeCommandEncoder> enc) {
+                auto bar = [&] { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
+                ci++;
+                bar(), blk_hc_front(E.k, enc, B(h), B(pre), B(fn()), B(hsc), B(hb), B(nw), B(pre2), B(post2), B(comb2), B(xn2), BlkBuf{}, BlkBuf{}, B(fscr), n);
+                bar(), blk_hc_post(E.k, enc, B(sub), B(h), B(post), B(comb), B(res), n);
+                ci++;
+                bar(), blk_hc_front(E.k, enc, B(res), B(pre), B(fn()), B(hsc), B(hb), B(nw), B(pre2), B(post2), B(comb2), B(xn2), BlkBuf{}, B(xq), B(fscr), n);
+                bar(), blk_router(E.k, enc, B(xn), B(gw()), B(gb), B(sc), B(ids2), B(wts), n);
+                blk_shared_expert(E.k, enc, B(xn), W1s[ci % NS], W3s[ci % NS], W2s[ci % NS], B(sho), B(shs), n, B(xq));
+                bar(), blk_moe_combine_post(E.k, enc, B(routed), B(ids), K, B(sho), B(res), B(post), B(comb), B(out), BlkBuf{}, n);
+            }, 15, MTLDispatchTypeConcurrent);
+            printf("one layer's block work, n=%2d: fused %.1f us (x 40 = %.2f ms per step); unfused %.1f us; concurrent %.1f us\n", n, fused,
+                   fused * 40 / 1e3, plain, conc);
         }
         return 0;
     }
