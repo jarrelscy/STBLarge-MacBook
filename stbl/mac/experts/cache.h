@@ -135,6 +135,12 @@ class ExpertCache {
   // While on, readers start no guessed pieces and keep at most hold_inflight demand pieces in flight, so that small
   // latency-critical reads of others (Engram rows) are not queued behind the expert stream in the SSD.
   void hold_guesses(bool on);
+  // A prompt pass: each expert's routing count beyond the one its acquire noted (weight = tokens - 1), so that the
+  // decayed counts rank experts by how much the prompt used them.
+  void add_heat(int layer, const int* experts, const float* weight, int n);
+  // While on, eviction scans every evictable slot for the lowest decayed count (not only the coldest tail by last use):
+  // a layer-wise prompt pass then keeps each layer's most used experts instead of only the last layers'.
+  void set_scan_all(bool on);
   // Reads the given (layer, expert) into free slots only (never evicts); returns how many reads it started.
   int warm(const int* layers, const int* experts, int n);
   // The cached experts, most used (decayed routing count) first: layer << 32 | expert.
@@ -187,7 +193,8 @@ class ExpertCache {
   void promote_locked(int slot);
   void drop_guess_locked(int slot);
   void finish_slot_locked(int slot);
-  void note_route_locked(int key);
+  void note_route_locked(int key, double weight = 1);
+  bool scan_all_ = false;  // set_scan_all
   void reader_main();
 
   CacheConfig cfg_;

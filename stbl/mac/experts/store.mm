@@ -124,6 +124,8 @@ Store* open(Ctx* c, st::Model* k, const ModelCfg& cfg, int64_t cache_bytes, std:
   cc.max_layers = x->groups;
   cc.max_experts = kExperts;
   cc.readers = 4;  // 4 x 4 MiB in flight reach the SSD's 13.7 GB/s; more only queues deeper (and delays Engram's rows)
+  if (const char* v = getenv("STBL_MAC_READERS"); v && *v) cc.readers = std::max(1, std::min(16, atoi(v)));
+  if (const char* v = getenv("STBL_MAC_PIECE_KIB"); v && *v) cc.piece_bytes = (uint64_t)std::max(256, std::min(16384, atoi(v))) << 10;
   cc.metal_device = (__bridge void*)c->dev;
   x->table = ctx_alloc(c, sizeof(int32_t) * x->groups * kExperts, "experts slot table");
   std::fill_n(buf_as<int32_t>(x->table), x->groups * kExperts, -1);
@@ -246,6 +248,17 @@ void prefetch(Store* x, int group, const int32_t* ids, int n) {
 void release(Store* x, int group) {
   if (group < 0 || group >= x->groups) return;
   x->cache->release(x->leases[group]);
+}
+
+void prompt(Store* x, bool on) {
+  if (x) x->cache->set_scan_all(on);
+}
+
+void prompt_counts(Store* x, int group, const int* experts, const int* counts, int n) {
+  if (!x || n <= 0) return;
+  std::vector<float> w(n);
+  for (int i = 0; i < n; ++i) w[i] = (float)std::max(0, counts[i] - 1);  // acquire noted one
+  x->cache->add_heat(group, experts, w.data(), n);
 }
 
 void stats(const Store* x, uint64_t* hits, uint64_t* misses) {

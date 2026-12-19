@@ -274,6 +274,13 @@ Bufs make_bufs(Prefill *p, int P, int qcap, bool engram) {
 
 int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::string &err) {
     const auto t_run = clk::now();
+    // the cache keeps each layer's most used experts of the prompt (STBL_PROMPT_KEEP=0: the plain eviction rule)
+    static const bool keep_hot = !getenv("STBL_PROMPT_KEEP") || atoi(getenv("STBL_PROMPT_KEEP")) != 0;
+    struct PromptMode {
+        experts::Store *x;
+        PromptMode(experts::Store *s, bool on) : x(on ? s : nullptr) { if (x) experts::prompt(x, true); }
+        ~PromptMode() { if (x) experts::prompt(x, false); }
+    } prompt_mode(p->md.experts, keep_hot);
     try {
         const ModelCfg &c = p->cfg;
         Modules &md = p->md;
@@ -489,6 +496,7 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                     p->rr.group = il;
                     const int pend = experts::resolve(md.experts, rows, p->rr);
                     if (pend < 0) throw std::runtime_error("prefill: the expert cache could not pin the layer's experts");
+                    if (keep_hot) experts::prompt_counts(md.experts, il, eb.expert.data() + g0, eb.cnt.data() + g0, g1 - g0);
                     const int *rs = buf_as<int>(p->rr.slot);
                     for (int i = 0; i < rows * K; i++) slot_of[ri[(i / K) * kMaxTopk + i % K]] = rs[(i / K) * kMaxTopk + i % K];
                     std::string we;

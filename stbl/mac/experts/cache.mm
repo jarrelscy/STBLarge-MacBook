@@ -130,7 +130,19 @@ void ExpertCache::begin_step(int64_t position) {
   position_ = position;
 }
 
-void ExpertCache::note_route_locked(int k) {
+void ExpertCache::add_heat(int layer, const int* experts, const float* weight, int n) {
+  std::lock_guard<std::mutex> g(mu_);
+  for (int i = 0; i < n; ++i)
+    if (layer >= 0 && layer < cfg_.max_layers && experts[i] >= 0 && experts[i] < cfg_.max_experts && weight[i] > 0)
+      note_route_locked(key(layer, experts[i]), weight[i]);
+}
+
+void ExpertCache::set_scan_all(bool on) {
+  std::lock_guard<std::mutex> g(mu_);
+  scan_all_ = on;
+}
+
+void ExpertCache::note_route_locked(int k, double weight) {
   double x = (double)(position_ - pos0_) / cfg_.half_life;
   if (x > 600) {  // renormalise: counts are relative, only their order matters
     double f = std::exp(-x);
@@ -138,7 +150,7 @@ void ExpertCache::note_route_locked(int k) {
     pos0_ = position_;
     x = 0;
   }
-  heat_[k] += std::exp(x);
+  heat_[k] += weight * std::exp(x);
 }
 
 int ExpertCache::take_slot_locked() {
@@ -156,7 +168,7 @@ int ExpertCache::take_slot_locked() {
     if (x.pins == 0 && (x.st == St::Ready || x.st == St::Failed)) ev.push_back({x.last_use, (int)s});
   }
   if (ev.empty()) return -1;
-  size_t tail = std::max<size_t>(1, (size_t)(cfg_.tail_frac * ev.size()));
+  size_t tail = scan_all_ ? ev.size() : std::max<size_t>(1, (size_t)(cfg_.tail_frac * ev.size()));
   if (tail < ev.size()) std::nth_element(ev.begin(), ev.begin() + tail, ev.end());
   int best = -1;
   double best_h = 0;

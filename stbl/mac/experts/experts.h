@@ -58,6 +58,10 @@ int lookahead(const Store *x);
 int ahead_top(const Store *x);                          // guesses per position for d >= 2 (STBL_MAC_AHEAD_TOP, default 3)
 id<MTLBuffer> ahead_guess(Store *x, int group, int d);  // d in 2 .. lookahead(x): int32 [1 + kMaxGuess], like Route::guess
 
+// The layer-wise prompt pass (prefill): prompt(x, true) before it, prompt(x, false) after; prompt_counts after a
+// group's resolve, each expert's token count in the prompt. The cache then keeps each layer's most used experts.
+void prompt(Store *x, bool on);
+void prompt_counts(Store *x, int group, const int *experts, const int *counts, int n);
 void stats(const Store *x, uint64_t *hits, uint64_t *misses);
 int keys(const Store *x, uint64_t *keys, int cap);  // layer << 32 | expert, the most used first
 int warm(Store *x, const uint64_t *keys, int n);    // reads listed experts into free slots (never evicts)
