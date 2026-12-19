@@ -25,6 +25,11 @@ extern "C" const StblMetalSource stbl_mac_metal_sources[] = {{nullptr, nullptr}}
 
 using namespace stbl::mac;
 
+// the block module is not linked here (Modules::block stays null): its embedding accessor's stand-in
+namespace stbl::mac::block {
+id<MTLBuffer> embed_buffer(const Block *) { return nil; }
+}  // namespace stbl::mac::block
+
 static int g_fail = 0;
 #define CHECK(cond, ...)                \
     do {                                \

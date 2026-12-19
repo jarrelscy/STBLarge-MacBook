@@ -7,6 +7,7 @@
 #include <memory>
 #include <stdexcept>
 
+#include "block/block.h"
 #include "core/safetensors.h"
 #include "dspark/drafter.h"
 
@@ -15,13 +16,6 @@ struct StblMetalSource {
     const char *name, *text;
 };
 extern "C" const StblMetalSource stbl_mac_metal_sources[];
-
-// The block module's BF16 embedding table (docs/mac/engine.md asks block for `id<MTLBuffer> embedding(const Block *)`): a
-// weak default that says "none" until block defines it, so that the drafter shares the table from the build that has it on,
-// with no change here or in the engine; until then it loads its own copy.
-namespace stbl::mac::block {
-__attribute__((weak)) id<MTLBuffer> embedding(const Block *) { return nil; }
-}  // namespace stbl::mac::block
 
 namespace stbl::mac::dspark {
 
@@ -84,7 +78,8 @@ Dspark *load(const Modules &m, std::string &err) {
         } else {
             if (!m.ckpt) throw std::runtime_error("dspark: no checkpoint reader");
             CoreSource src(*m.ckpt);
-            id<MTLBuffer> emb = m.block ? block::embedding(m.block) : nil;
+            // the block module's BF16 embedding table, shared (block loads before the drafter)
+            id<MTLBuffer> emb = m.block ? block::embed_buffer(m.block) : nil;
             if (const char *v = getenv("DSPARK_OWN_EMBED"); v && v[0] && atoi(v)) emb = nil;
             x->d = Drafter::open(src, c, ctx, m.ctx->dev, m.ctx->queue, embedded_source(), emb, 0);
         }

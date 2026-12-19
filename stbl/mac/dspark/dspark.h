@@ -18,9 +18,8 @@ struct Rule {
     double a = 0, s = 0, draft_s = 0;
 };
 
-// Loads its weights (m.ckpt: mtp.*, head.weight of which it makes its FP8 copy, and embed.weight unless the block module
-// shares its table through `id<MTLBuffer> block::embedding(const Block *)`: a weak default here returns nil until block
-// defines it; DSPARK_OWN_EMBED=1 keeps a copy anyway) onto m.ctx's device; its draft command buffers go to m.ctx->queue. DSPARK_SYNTHETIC=<seed>: random weights at the real shapes instead (bring-up
+// Loads its weights (m.ckpt: mtp.*, head.weight of which it makes its FP8 copy, and embed.weight unless m.block is loaded:
+// then the block module's table, block::embed_buffer; DSPARK_OWN_EMBED=1 keeps a copy anyway) onto m.ctx's device; its draft command buffers go to m.ctx->queue. DSPARK_SYNTHETIC=<seed>: random weights at the real shapes instead (bring-up
 // without the shards). Its experts are resident (7.2 GB): it does not use the expert store.
 Dspark *load(const Modules &m, std::string &err);
 void close(Dspark *d);
