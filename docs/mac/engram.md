@@ -7,8 +7,9 @@ each and gates the result into the four hc copies of the residual stream. This m
 from the checkpoint as it is stored, through a row cache, and the reads start as soon as the token ids are known.
 
 Status: everything below works and is tested on this Mac against the official hashing and FP64 references,
-including the real tables and weights. It is not yet wired into the engine (that is the `engine` module's step; see
-"Requests").
+including the real tables and weights. The engine's expected interface (`open`, `begin`, `rows_ready`, `apply`,
+`rollback`, `reset`, `save`/`restore`) is implemented, and `module.mk` puts the module in the library. Running it
+inside the engine's step is the `engine` module's part.
 
 ## What Engram computes
 
@@ -106,7 +107,10 @@ first Engram layer's rows are in.
 | 64 | resident | 6 | 1.03 | 1.49 | 1.70 | 2.77 |
 
 Real text with the 64 K-row cache, back to back with no idle gap: 0.38 ms p50 and 0.61 ms p99 per token. The quiet
-runs above vary between sessions: a second quiet run had p99 up to 3 to 5 ms at 64 threads. Under load, with another
+runs above vary between sessions:
+- a second quiet run had p99 up to 3 to 5 ms at 64 threads;
+- a third run, started on a quiet drive while others resumed, gave 0.80 ms p50 and 1.6 ms p99 for one position at 64
+  threads, and 3.2 ms p50 for 6 positions. Under load, with another
 module streaming 6 to 12 GB/s from the same drive, the step's rows took:
 - 1.2 to 1.8 ms p50 with p99 of 6 to 28 ms for one position;
 - 7 to 12 ms p50 for 6 positions.
@@ -125,7 +129,7 @@ GPU time per Engram layer, best of 5 command buffers, with real weights:
 | rows_quant | 0.0045 ms | | |
 | gemv_fp8 (157 MB of FP8 weights) | 0.38 to 0.40 ms (400 GB/s) | 0.60 ms | 1.25 ms |
 | gate | 0.007 ms | | |
-| Whole layer (`encode`) | 0.376 to 0.395 ms | | |
+| Whole layer (`encode`) | 0.33 to 0.40 ms | | |
 
 Both Engram layers together cost about 0.8 ms of GPU time per decode step.
 
@@ -173,6 +177,7 @@ The tests run with `make -C stbl/mac/engram test` and `make -C stbl/mac/engram t
 | `rows_quant` (BF16 dequant + FP8 act quant) | CPU | **bit for bit**: 98,304 values, including zero rows, subnormals and tiny scales. Both are exact operations on exact inputs. |
 | `gemv_fp8` | FP64 | within one BF16 ulp + 2^-20 sum\|w x\|; 99.99% equal to bf16(FP64) at 1, 3 and 16 positions |
 | `gate` | FP64 (from the GPU's kv) | 100% equal to bf16(FP64); DEAD positions unchanged bit for bit; gates from 0.0002 to 0.9998 tested |
+| The engine's interface, real checkpoint | the Runner; and itself one position at a time | equal bit for bit to the Runner. A 20-position forward equals 20 one-position forwards. save, reset, restore and the next position equal straight on. Corrupt or mismatched states are refused. |
 | Whole path, real tables and weights | CPU: own preads, exact dequant/quant, FP64 GEMV rounded to BF16 as `fp8_gemm` writes it, FP64 gate; layer 1 then layer 14 on one stream | 245,760 stream values, all within 2 BF16 ulps; 99.994% equal |
 
 Tolerances: the kernels round their outputs to BF16 as the official model does. The only inexact operation is
@@ -191,12 +196,39 @@ rounding.
 
 ## API (`stbl/mac/engram/engram.h`)
 
+There are two levels.
+
+The engine's interface is the one in `docs/mac/engine.md` and its `expected/engram/engram.h`, implemented in
+`engram_api.mm`:
+
+```cpp
+Engram *e = engram::open(ctx, &ckpt, cfg, ctx_len, err);  // layout by tokenizer.json's sha256, tables, weights
+engram::begin(e, tokens, n, pos0);                        // host: history cut to pos0, rows hashed, reads started
+engram::rows_ready(e, timeout_ns, err);                   // host: until every Engram layer's rows are in
+engram::apply(e, step, il, acts, n);                      // GPU: layer il's Engram on acts.h (il = 1, 14)
+engram::rollback(e, pos); engram::reset(e);
+engram::save(e, pos, dst, cap, err); engram::restore(e, pos, src, len, err);  // "ENG1", n, int32 ids: 8 + 4 n bytes
+```
+
+- `begin` releases the previous forward's rows, so it must come after that forward's command buffers have completed.
+- `n` can be up to `STBL_ENGRAM_MAX_POS` (default 32). The GEMV runs 16 positions per dispatch, and a 20-position
+  forward equals 20 one-position forwards bit for bit.
+- Other options come from the environment: `STBL_ENGRAM_THREADS`, `STBL_ENGRAM_CACHE_ROWS`,
+  `STBL_ENGRAM_RESIDENT_SCALES`, `STBL_ENGRAM_NOCACHE`, and `STBL_ENGRAM_META` for the layout file.
+
+The module's own `Runner` gives finer control:
+- an event per Engram layer;
+- `reserve` and `fill`, to encode and commit before the ids exist;
+- `prefetch`.
+
+`runner(e)` reaches it from the engine's handle:
+
 ```cpp
 Layout L = load_layout(meta_path, ckpt + "/config.json");      // checked against config.json
 st::Model m; m.open(ckpt);                                       // core's safetensors reader
 std::vector<TableSrc> T = {find_table(m, 1), find_table(m, 14)};
 std::vector<LayerWeights> W = {load_layer_weights(ctx, m, 1), load_layer_weights(ctx, m, 14)};
-Engram E(ctx, L, T, W, EngramOptions{});
+Runner E(ctx, L, T, W, RunnerOptions{});
 // each step
 uint64_t t = E.prepare(tokens, pos0, n);        // or t = E.reserve(n) ... E.fill(t, tokens, pos0)
 ...                                             // layer 0
@@ -212,8 +244,8 @@ tree; the Makefile picks whichever exists).
 
 ## Not done
 
-- **Engine wiring.** Calling the API in the decode and verify step, and state save/load of the history (the token
-  history is the only state; `RowReader::history()` exposes it).
+- **Running inside the engine's step.** The interface is implemented and tested on its own (`test_api`), but not yet
+  inside `engine/step.mm`.
 - **Prefill.** A chunk of hundreds of positions needs `wkv` as a GEMM, not this GEMV (at most 16 positions per
   dispatch), and a reader with `max_pos` set to the chunk size. At a 256-position chunk, that is 12,288 rows and
   about 24,500 preads: roughly 0.1 s at 250 K reads/s, which must overlap the chunk's other layers. The CUDA engine's
@@ -230,14 +262,18 @@ tree; the Makefile picks whichever exists).
 
 ## Requests to other modules
 
-- **engine:**
-  - Call `prepare` (or `reserve` + `fill`) as soon as a step's token ids are known, before the embedding.
-  - Call `encode_layer(step, t, li, h, off)` at the input of layers 1 and 14 (before their mHC pre-mix), and
-    `release(t)` after the command buffer completes.
-  - Pass `pos0` = the first position of the step. Rejected draft positions are rolled back by the next prepare
-    starting below the history's end.
-  - Size the module from `Engram::resident_bytes()`, and decide on `resident_scales`: +6.1 GB of RAM, half the
-    reads, and verify-batch rows in 1.5 ms instead of 2.8 ms p50 on a quiet drive.
+- **engine:** the interface is as expected, with these notes.
+  - `begin` releases the previous forward's rows: call it after that forward's last command buffer has completed, as
+    the step already does.
+  - `rows_ready` waits for both layers before `ev_rows` is set, so layer 1's `apply` also waits for layer 14's rows.
+    In the quiet runs layer 1's rows were in after 0.5 ms and layer 14's after 0.7 ms. Two events, one per Engram
+    layer, would let layer 1 start 0.1 to 0.2 ms earlier. `runner(e)` gives per-layer readiness (`Runner::wait_for`
+    per layer, or the per-layer `MTLSharedEvent`s that `encode_wait` uses).
+  - The engine plans 1 GiB for the row cache. The default is 2 x 64 K rows, about 40 MB, because more did not raise
+    the hit rate (28.4% at 64 K rows, 28.7% at 1 M rows on 6,129 tokens).
+  - `resident_bytes` is about 364 MB.
+  - Decide on `STBL_ENGRAM_RESIDENT_SCALES=1`: +6.1 GB of RAM, half the reads, and verify-batch rows in 1.5 ms
+    instead of 2.8 ms p50 on a quiet drive.
 - **experts:** the Engram reads are about 100 small latency-critical reads per step. Behind a 6 to 12 GB/s expert
   stream they took 1.2 to 1.8 ms p50 with p99 up to 28 ms, against 0.7 ms on a quiet drive.
   - Please leave queue depth for them: cap the in-flight expert pieces as upstream does, which keeps 16 of 2 MiB in
