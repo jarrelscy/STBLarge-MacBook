@@ -58,6 +58,11 @@ struct SimConfig {
   double guess_lead_ms = 1.0;
   double guess_waste = 0;   // extra reads per step of guesses not used, as a fraction of misses
   int warm_tokens = 0;      // tokens whose misses are not counted (the cache filling from a prompt)
+  // Oracle eviction (route logs only), to bound what a prediction of the coming tokens' experts could gain:
+  // oracle_fwd > 0: never evict an expert the next oracle_fwd forwards use (unless every candidate is so);
+  // belady: evict the expert whose next use is furthest away (the optimum for these demand reads).
+  int oracle_fwd = 0;
+  bool belady = false;
 };
 
 struct SimResult {

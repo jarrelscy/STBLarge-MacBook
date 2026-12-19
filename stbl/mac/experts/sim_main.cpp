@@ -63,6 +63,10 @@ int main(int argc, char** argv) {
     else if (a == "--seed") sp.seed = strtoull(next(), 0, 10);
     else if (a == "--calibrate") calibrate = true;
     else if (a == "--ssd") shards = std::string(next()) == "shards";
+    else if (a == "--oracle-fwd") cfg.oracle_fwd = atoi(next());
+    else if (a == "--belady") cfg.belady = true;
+    else if (a == "--half-life") cfg.half_life = atof(next());
+    else if (a == "--tail") cfg.tail_frac = atof(next());
     else { fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
   }
   SsdModel ssd = shards ? SsdModel::measured_m5max_shards() : SsdModel::measured_m5max();

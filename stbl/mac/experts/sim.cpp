@@ -1,3 +1,4 @@
+#include <climits>
 #include "sim.h"
 
 #include <algorithm>
@@ -138,6 +139,15 @@ struct Policy {
   int next_unused = 0;
   uint64_t tick = 0;
   int64_t position = 0, pos0 = 0;
+  // oracle (simulate_log): uses[k] = the record indices where key k is acquired, ascending; now = the current record
+  const std::vector<std::vector<int64_t>>* uses = nullptr;
+  int64_t now = 0, horizon = 0;  // protect keys used within `horizon` records after now
+  bool belady = false;
+  int64_t next_use(int k) const {
+    const auto& u = (*uses)[k];
+    auto it = std::upper_bound(u.begin(), u.end(), now);
+    return it == u.end() ? INT64_MAX : *it;
+  }
 
   Policy(int slots, int layers, int ex, double hl, double tf)
       : n_slots(slots), half_life(hl), tail_frac(tf), experts(ex), where((size_t)layers * ex, -1), key(slots, -1),
@@ -160,6 +170,24 @@ struct Policy {
     for (int s = 0; s < n_slots; ++s)
       if (pins[s] == 0) ev.push_back({last_use[s], s});
     if (ev.empty()) return -1;
+    if (uses && belady) {  // the furthest next use
+      int best = -1;
+      int64_t far = -1;
+      for (auto& e : ev) {
+        int s = e.second;
+        int64_t nu = key[s] >= 0 ? next_use(key[s]) : INT64_MAX;
+        if (nu > far) far = nu, best = s;
+      }
+      if (key[best] >= 0) where[key[best]] = -1;
+      key[best] = -1;
+      return best;
+    }
+    if (uses && horizon > 0) {  // drop the candidates the coming records use (all of them: keep the list)
+      std::vector<std::pair<uint64_t, int>> keep;
+      for (auto& e : ev)
+        if (key[e.second] < 0 || next_use(key[e.second]) > now + horizon) keep.push_back(e);
+      if (!keep.empty()) ev.swap(keep);
+    }
     size_t tail = std::max<size_t>(1, (size_t)(tail_frac * ev.size()));
     if (tail < ev.size()) std::nth_element(ev.begin(), ev.begin() + tail, ev.end());
     int best = -1;
@@ -283,12 +311,30 @@ std::vector<bool> replay_policy(const Trace& tr, int slots, double half_life, do
 SimResult simulate_log(const RouteLog& log, const SimConfig& cfg, const SsdModel& ssd, int64_t warm_positions,
                        double tokens, double gpu_ms_token) {
   Policy p(cfg.slots, log.groups, 384, cfg.half_life, cfg.tail_frac);
+  std::vector<std::vector<int64_t>> uses;
+  if (cfg.oracle_fwd > 0 || cfg.belady) {
+    uses.resize((size_t)log.groups * 384);
+    int64_t fwds = 0, last = -1;
+    for (size_t i = 0; i < log.recs.size(); ++i) {
+      const auto& rc = log.recs[i];
+      if (rc.fwd != last) last = rc.fwd, ++fwds;
+      for (uint16_t e : rc.ids) {
+        auto& u = uses[(size_t)rc.group * 384 + e];
+        if (u.empty() || u.back() != (int64_t)i) u.push_back((int64_t)i);
+      }
+    }
+    p.uses = &uses;
+    p.belady = cfg.belady;
+    p.horizon = (int64_t)std::llround((double)cfg.oracle_fwd * log.recs.size() / std::max<int64_t>(1, fwds));
+  }
   SimResult r;
   double lookups = 0, misses = 0, io_ms = 0, stall_ms = 0;
   int64_t pos = 0, counted_pos = 0;
   int64_t last_fwd = -1;
   bool count = false;
+  int64_t rec_i = -1;
   for (auto& rec : log.recs) {
+    p.now = ++rec_i;
     if (rec.group == 0 && rec.fwd != last_fwd) {
       last_fwd = rec.fwd;
       p.position = pos;
