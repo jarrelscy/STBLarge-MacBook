@@ -178,12 +178,8 @@ static id<MTLLibrary> compile(Ctx *c, const std::string &key, const std::string 
 
     MTLCompileOptions *o = [MTLCompileOptions new];
     o.languageVersion = c->opt.language;
-    if (@available(macOS 15.0, *)) {
-        o.mathMode = c->opt.fast_math ? MTLMathModeFast : MTLMathModeSafe;
-        o.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
-    } else {
-        o.fastMathEnabled = c->opt.fast_math;
-    }
+    o.mathMode = c->opt.fast_math ? MTLMathModeFast : MTLMathModeSafe;  // macOS 15+
+    o.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
     if (!macros.empty()) {
         NSMutableDictionary *d = [NSMutableDictionary new];
         for (auto &m : macros)
