@@ -104,7 +104,7 @@ def mem_cap_arg(s):
 
 def apply_mem_cap(gib):
     """--mem-cap GIB (before stbl_open): STBL_MEM_CAP_GIB, the Mac engine's whole footprint (resident weights, caches, expert
-    cache and its own headroom; default 100 GiB: docs/mac/engine.md, "Memory"). None: as it is. The CUDA engine does not read it."""
+    cache and its own headroom; default 90 GiB: docs/mac/engine.md, "Memory"). None: as it is. The CUDA engine does not read it."""
     if gib is not None:
         os.environ["STBL_MEM_CAP_GIB"] = repr(gib)
 
@@ -335,7 +335,7 @@ def main():
                      help="GiB of memory left to other programs beyond the engine's own headroom (default 0: the largest expert cache)")
     mem.add_argument("--mode", choices=["turbo", "agent"], help="older form of --reserve: turbo = 0, agent = 11 less 4 KiB per position of ctx")
     ap.add_argument("--mem-cap", type=mem_cap_arg, metavar="GIB", help="macOS: the engine's whole memory footprint at most (default "
-                    "100 GiB; STBL_MEM_CAP_GIB)")
+                    "90 GiB; STBL_MEM_CAP_GIB)")
     ap.add_argument("--model", default=CKPT, help=f"official checkpoint directory (default: STBL_OFFICIAL or {CKPT})")
     a = ap.parse_args()
     use_model(a.model)

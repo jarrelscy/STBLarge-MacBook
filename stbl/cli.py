@@ -673,7 +673,7 @@ def chat(argv):
                     help="a long prompt goes in pieces of about S seconds, so Ctrl+C stops it within about S seconds; the output is "
                     "the same as one call, and each piece adds a fixed part of a prefill pass (0: one call)")
     ap.add_argument("--mem-cap", type=run.mem_cap_arg, metavar="GIB", help="macOS: the engine's whole memory footprint at most "
-                    "(default 100 GiB, STBL_MEM_CAP_GIB; the expert cache takes what is left under it)")
+                    "(default 90 GiB, STBL_MEM_CAP_GIB; the expert cache takes what is left under it)")
     ap.add_argument("--lib", default=run.LIB)
     ap.add_argument("--state-dir", default=os.path.expanduser("~/.cache/stblarge"))
     a = ap.parse_intermixed_args(argv)  # (the prompt's words may follow options: some 3.12 releases' parse_args refuse that)

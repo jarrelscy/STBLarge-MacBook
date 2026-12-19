@@ -188,7 +188,7 @@ layers only.
 
 ## 3. Memory
 
-The user's decision: the engine's whole footprint is capped at **100 GiB by default** (resident weights + attention caches
+The user's decision: the engine's whole footprint is capped at **90 GiB by default** (what the NestQuant server ran at for two weeks on this Mac; up to 100 when little else is open) (resident weights + attention caches
 + activations + Engram row cache + drafter + the expert cache + the engine's host headroom), leaving about 28 GiB of the
 128 to macOS and other programs. The expert cache takes what is left under the cap.
 
@@ -198,7 +198,7 @@ The user's decision: the engine's whole footprint is capped at **100 GiB by defa
 fixed   = block + attn weights + attn caches(ctx) + Engram (weights, row cache) + drafter + activations
 head    = STBL_CACHE_HEADROOM_GIB (default 4 GiB + 4 KiB x ctx, as on CUDA; run.py --reserve adds to it)
         + STBL_CACHE_RESERVE_GIB  (serve's sessions; stblarge run's chat sets 2)
-cache   = min(STBL_MEM_CAP_GIB (default 100) - fixed - head,
+cache   = min(STBL_MEM_CAP_GIB (default 90) - fixed - head,
               GPU working set (recommendedMaxWorkingSetSize: 107.5 GiB here) - fixed - 0.5 GiB,
               STBL_CACHE_MAX_GIB if set)
 expert_slots > 0 (stbl_open): that many slots instead
@@ -241,7 +241,7 @@ A typical pass: 3 positions verified, 2.4 tokens kept (prose / chat-like; code a
 | Target | 108 ms | 45 ms (22.2 tok/s) | |
 
 The margin (12 ms per token) belongs to the I/O: the misses decide the speed, as on the Spark. The GPU part (about 21 ms per
-token) is half the Spark's. What moves the budget most: the cache's hit rate under the 100 GiB cap (every 1% of hit rate
+token) is half the Spark's. What moves the budget most: the cache's hit rate under the 90 GiB cap (every 1% of hit rate
 is up to 2.4 misses per token: 1% of a token's 240 routed experts), prefetch accuracy and timing, and whether the routed-expert kernels reach the
 bandwidth floor at 3 to 8 positions.
 
@@ -369,7 +369,7 @@ ref: `scripts/bench_suite.py` defaults `--lib` to `stbl/libstbl.so`; on macOS it
 ## 7. Switches the engine reads
 
 `STBL_DSPARK` (the drafter; serve and bench set 1), `STBL_DRAFT_LAZY` (1), `STBL_HEAD_SCREEN`, `STBL_PREFETCH` (guesses
-per position, 5; 0 none), `STBL_MEM_CAP_GIB` (100), `STBL_CACHE_HEADROOM_GIB`, `STBL_CACHE_RESERVE_GIB`,
+per position, 5; 0 none), `STBL_MEM_CAP_GIB` (90), `STBL_CACHE_HEADROOM_GIB`, `STBL_CACHE_RESERVE_GIB`,
 `STBL_CACHE_MAX_GIB`, `STBL_MAC_COMMIT_LAYERS` (layers per command buffer, 4), `STBL_MAC_SPIN_US` (host spin before
 sleeping, 200), `STBL_MAC_STUBS` (open a build with stub modules).
 

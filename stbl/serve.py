@@ -3095,7 +3095,7 @@ def main(prepare=None):
     ap.add_argument("--no-warm", action="store_true", help="do not read the expert cache manifest back at start")
     ap.add_argument("--lib", default=run.LIB)
     ap.add_argument("--mem-cap", type=run.mem_cap_arg, metavar="GIB",
-                    help="macOS: the engine's whole memory footprint at most (default 100 GiB, STBL_MEM_CAP_GIB; the expert cache "
+                    help="macOS: the engine's whole memory footprint at most (default 90 GiB, STBL_MEM_CAP_GIB; the expert cache "
                          "takes what is left under it)")
     ap.add_argument("--model", default=CKPT, help=f"official checkpoint directory (default: STBL_OFFICIAL or {CKPT})")
     ap.add_argument("--served-model-name", nargs="+", help="model ids in /v1/models, the names a request may give (default: the "

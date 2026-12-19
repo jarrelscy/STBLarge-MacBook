@@ -94,7 +94,7 @@ void free_all(stbl_model *m) {
 int64_t cache_bytes(stbl_model *m, int ctx, int expert_slots) {
     if (expert_slots > 0) return -(int64_t)expert_slots;
     const Modules &md = m->mods;
-    const double cap = env_f("STBL_MEM_CAP_GIB", 100.0) * kGiB;
+    const double cap = env_f("STBL_MEM_CAP_GIB", 90.0) * kGiB;
     const double head = env_f("STBL_CACHE_HEADROOM_GIB", 4.0 + ctx * 4096.0 / kGiB) * kGiB + env_f("STBL_CACHE_RESERVE_GIB", 0) * kGiB;
     double acts = 0;
     for (id<MTLBuffer> b : {m->acts.tokens, m->acts.h, m->acts.res, m->acts.xn, m->acts.sub, m->acts.shared, m->acts.routed,
