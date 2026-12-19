@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <algorithm>
 #include <functional>
 #include <random>
 #include <vector>
@@ -60,12 +61,17 @@ static void ref_rows_quant(const uint8_t *rows, int nrows, float *x) {
         }
 }
 
+// the best of 5 command buffers of `reps` back-to-back dispatches (the first ones run while the GPU clock ramps up)
 static double gpu_ms(Ctx *c, int reps, const std::function<void(id<MTLComputeCommandEncoder>)> &f) {
-    Step s = step_begin(c);
-    auto e = step_encoder(s);
-    for (int i = 0; i < reps; i++) f(e);
-    step_run(s);
-    return step_gpu_ms(s) / reps;
+    double best = 1e9;
+    for (int k = 0; k < 5; k++) {
+        Step s = step_begin(c);
+        auto e = step_encoder(s);
+        for (int i = 0; i < reps; i++) f(e);
+        step_run(s);
+        best = std::min(best, step_gpu_ms(s) / reps);
+    }
+    return best;
 }
 
 int main() {
@@ -197,7 +203,7 @@ int main() {
     const double tg16 = gpu_ms(&c, 10, [&](id<MTLComputeCommandEncoder> e) { k.gemv_fp8(e, w, ws, x, 0, y, 0, N, K, 16); });
     const double tt = gpu_ms(&c, 50, [&](id<MTLComputeCommandEncoder> e) { k.gate(e, h, 0, kvb, 0, qk, dead, 0, 1, 1e-20f); });
     const double gb = ((double)N * K + (N / 32) * (K / 32)) / 1e9;
-    printf("times (ms, GPU, back to back in one command buffer): rows_quant 1 pos %.4f; gemv 1 pos %.3f (%.0f GB/s), "
+    printf("times (ms, GPU, best of 5 command buffers of back-to-back dispatches): rows_quant 1 pos %.4f; gemv 1 pos %.3f (%.0f GB/s), "
            "5 pos %.3f, 16 pos %.3f; gate 1 pos %.4f\n",
            tq, tg1, gb / (tg1 / 1e3), tg5, tg16, tt);
     printf(fails ? "test_kernels FAILED\n" : "test_kernels passed\n");
