@@ -36,7 +36,7 @@ int main() {
         if (!d.open()) return 1;
         const int D = 5120, I = 2304, KT = 8, NS = 10;
         const float limit = 10.f;
-        const size_t eb = (18800640 + 16383) / 16384 * 16384;  // slots page-aligned apart
+        const size_t eb = 18825216;  // the expert store's slot stride (experts::kSlotBytes)
         const ExpertLayout lay = stbl::mac::linear::expert_layout(D, I, eb);
         Buf pool = d.buf(eb * NS);
         {

@@ -204,7 +204,7 @@ int main(int argc, char **argv) {
             int distinct;
         };
         std::vector<RoutedCase> rcases;
-        const size_t reb = 18808832;
+        const size_t reb = 18825216;
         const int rslots = (int)((1ull << 30) / reb + 48);  // 8 rotations of up to ~40 experts: ~1.9 GB
         Buf rpool = d.buf(reb * rslots), rxn = d.buf((size_t)8 * 5120 * 4), rout = d.buf((size_t)8 * 8 * 5120 * 4);
         {
