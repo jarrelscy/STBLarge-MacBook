@@ -13,7 +13,7 @@
 #include <stdexcept>
 #include <string>
 
-#include "stbl/mac/engram/engram.h"
+#include "engram/engram.h"
 
 using namespace stbl::mac::engram;
 

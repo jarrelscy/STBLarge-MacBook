@@ -13,7 +13,7 @@
 #include <random>
 #include <vector>
 
-#include "stbl/mac/engram/engram.h"
+#include "engram/engram.h"
 
 using namespace stbl::mac;
 using namespace stbl::mac::engram;
@@ -59,9 +59,9 @@ int main(int argc, char **argv) {
     const int V = (int)L.token_map.size();
     std::vector<int32_t> toks;
     for (int i = 0; i < 12; i++) toks.push_back((int32_t)(g() % V));
-    EngramOptions o;
+    RunnerOptions o;
     o.io.threads = 32, o.io.cache_rows = 1 << 14;
-    Engram E(&c, L, tables, W, o);
+    Runner E(&c, L, tables, W, o);
     std::vector<int64_t> hist;
     for (int32_t t : toks) hist.push_back(L.token_map[t]);
     int vfd[2], sfd[2];

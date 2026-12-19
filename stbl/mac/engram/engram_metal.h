@@ -1,3 +1,11 @@
+// The Engram kernels' Metal source (engram.h Kernels), compiled at load by the core's context with
+// ctx_library_source; "formats.metal.h" resolves from core_dir(). Kept as a C++ raw string so that the library needs no
+// file next to it at run time (the engine's build has no rules for module files).
+#pragma once
+
+namespace stbl::mac::engram {
+
+inline const char *kEngramMetal = R"METAL(
 // Engram kernels (engram.h Kernels), as stbl/models/deepseek_v41/kernels_engram.cu, ops/act_quant.cu and the FP8
 // GEMV compute them. Compiled at load by the core's context (formats.metal.h from stbl/mac/core).
 #include "formats.metal.h"
@@ -125,3 +133,6 @@ kernel void engram_gate(device float *h [[buffer(0)]], device const float *kv [[
     const float g = gate;
     for (uint i = tid; i < a.dim; i += 256u) hj[i] = bf16r(hj[i] + g * value[i]);
 }
+)METAL";
+
+}  // namespace stbl::mac::engram

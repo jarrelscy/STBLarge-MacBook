@@ -22,10 +22,11 @@
 #include <string>
 #include <vector>
 
-#include "safetensors.h"  // the core module's reader (stbl/mac/core)
+#include "core/safetensors.h"  // the core module's reader
 
 #ifdef __OBJC__
-#include "mac_ctx.h"  // the core module's Metal context
+#include "core/mac_ctx.h"  // the core module's Metal context
+#include "engine/types.h"  // the engine's Acts, ModelCfg
 #endif
 
 namespace stbl::mac::engram {
@@ -108,6 +109,10 @@ public:
     void prefetch(const int32_t *tokens, int64_t pos0, int n);
     bool ready(int slot, int li) const;
     void wait(int slot, int li);  // until layer li's rows of the slot are staged; throws if a read failed
+    // the same with a timeout: false with err if not in after timeout_ns or a read failed
+    bool wait_for(int slot, int li, uint64_t timeout_ns, std::string &err);
+    void truncate(int64_t pos);                      // the history cut to pos positions (rollback, reset)
+    void set_history(const std::vector<int64_t> &h); // compressed ids or kDead (a state restored)
     // Called (on a reader thread) when a layer's rows of a slot are all in: e.g. signals an MTLSharedEvent.
     void on_ready(std::function<void(int slot, int li)> f);
     void release(int slot);       // its staging may be reused (after the GPU has read it)
@@ -157,7 +162,7 @@ private:
     std::unique_ptr<Impl> p_;
 };
 
-struct EngramOptions {
+struct RunnerOptions {
     IoOptions io;
     float eps = 1e-20f;  // rms_norm_eps
 };
@@ -170,11 +175,11 @@ struct EngramOptions {
 //   ... layers before the Engram layer ...
 //   e.encode_layer(step, t, li, h, h_off)   ends the open encoder, encodes the GPU wait on the rows, then the kernels
 //   ... commit; after the command buffer completes: e.release(t)
-class Engram {
+class Runner {
 public:
-    Engram(Ctx *c, const Layout &L, const std::vector<TableSrc> &tables, const std::vector<LayerWeights> &weights,
-           const EngramOptions &o);
-    ~Engram();
+    Runner(Ctx *c, const Layout &L, const std::vector<TableSrc> &tables, const std::vector<LayerWeights> &weights,
+           const RunnerOptions &o);
+    ~Runner();
     uint64_t prepare(const int32_t *tokens, int64_t pos0, int n, const uint8_t *dead = nullptr);  // engram_prepare
     // prepare in two: a ticket for n positions first, so a step's command buffer (encode_layer) can be encoded and
     // even committed before the token ids are known (the GPU waits on the event); then fill starts the reads
@@ -184,6 +189,7 @@ public:
     // A GPU wait (between encoders) on layer li's rows of the ticket: the GPU stalls there only if they are not in yet.
     void encode_wait(id<MTLCommandBuffer> cb, uint64_t ticket, int li);
     void wait(uint64_t ticket, int li);  // the CPU alternative
+    bool wait_for(uint64_t ticket, int li, uint64_t timeout_ns, std::string &err);
     // Layer li's kernels for the ticket's n positions on h [n][4][5120] (FP32 holding BF16 values) at h_off, into enc
     // (after encode_wait or wait).
     void encode(id<MTLComputeCommandEncoder> enc, uint64_t ticket, int li, id<MTLBuffer> h, size_t h_off);
@@ -199,6 +205,35 @@ private:
     struct Impl;
     std::unique_ptr<Impl> p_;
 };
+
+// ---- the engine's interface (docs/mac/engine.md, its expected/engram/engram.h) ----
+
+struct Engram;  // the layout, the history, the reader and its row cache, the weights, the kernels, this forward's ticket
+
+// Opens Engram for the checkpoint: the layout from STBL_ENGRAM_META, else stbl/meta/<sha256 of tokenizer.json, 16 hex
+// digits>.engram next to the library or in the source tree; the tables of shards 47/48; the weights uploaded.
+// Options from the environment: STBL_ENGRAM_THREADS (64), STBL_ENGRAM_CACHE_ROWS (65536 per layer),
+// STBL_ENGRAM_RESIDENT_SCALES (0), STBL_ENGRAM_NOCACHE (1), STBL_ENGRAM_MAX_POS (32: positions of one begin).
+// nullptr with err on failure.
+Engram *open(Ctx *c, st::Model *k, const ModelCfg &cfg, int ctx, std::string &err);
+void close(Engram *e);
+size_t resident_bytes(const Engram *e);
+bool has(const Engram *e, int il);  // layer il has Engram (1 and 14)
+// Host, at the start of a forward at pos0: the history cut to pos0 and the tokens appended, the rows hashed and their
+// reads started (returns at once, ~20 us). The previous forward's rows are released: call it after that forward's
+// command buffers have completed.
+void begin(Engram *e, const int *tokens, int n, int pos0);
+// Host: until begin's rows of every Engram layer are in their GPU buffer (false with err on a failed read or timeout).
+bool rows_ready(Engram *e, uint64_t timeout_ns, std::string &err);
+// GPU: layer il's Engram on acts.h [n][4][5120] (the layer's input, before its mHC), from the rows begin read. Encodes
+// into s's compute encoder; the caller makes the GPU wait for the rows (rows_ready + its event) before it.
+void apply(Engram *e, Step &s, int il, const Acts &acts, int n);
+void rollback(Engram *e, int pos);  // the history back to pos positions
+void reset(Engram *e);
+size_t state_bytes(const Engram *e, int pos);
+bool save(const Engram *e, int pos, uint8_t *dst, size_t cap, std::string &err);
+bool restore(Engram *e, int pos, const uint8_t *src, size_t len, std::string &err);
+Runner *runner(Engram *e);  // the module's own interface underneath (tests, finer use: per-layer events, prefetch)
 
 // Engram layer `layer_id`'s weights (layers.<id>.engram.wkv.weight / .scale, .q_weight, .k_weight) uploaded.
 LayerWeights load_layer_weights(Ctx *c, const st::Model &m, int layer_id);

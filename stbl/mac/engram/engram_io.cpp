@@ -431,6 +431,28 @@ void RowReader::wait(int slot, int li) {
     if (s.failed) throw std::runtime_error("engram: a row read failed");
 }
 
+bool RowReader::wait_for(int slot, int li, uint64_t timeout_ns, std::string &err) {
+    Impl &m = *p_;
+    Impl::Slot &s = m.slots[slot];
+    std::unique_lock<std::mutex> g(m.qm);
+    if (!m.dcv.wait_for(g, std::chrono::nanoseconds(timeout_ns), [&] { return s.done[li].load(); })) {
+        err = "engram: rows not in after the timeout";
+        return false;
+    }
+    if (s.failed) {
+        err = "engram: a row read failed";
+        return false;
+    }
+    return true;
+}
+
+void RowReader::truncate(int64_t pos) {
+    Impl &m = *p_;
+    if (pos < (int64_t)m.history.size()) m.history.resize(std::max<int64_t>(pos, 0));
+}
+
+void RowReader::set_history(const std::vector<int64_t> &h) { p_->history = h; }
+
 void RowReader::on_ready(std::function<void(int, int)> f) { p_->ready_cb = std::move(f); }
 
 void RowReader::release(int slot) {

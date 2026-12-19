@@ -1,21 +1,14 @@
-// Engram's GPU side (engram.h Kernels, Engram, load_layer_weights) on the core module's Metal context.
+// Engram's GPU side (engram.h Kernels, Runner, load_layer_weights) on the core module's Metal context.
 #include "engram.h"
+#include "engram_metal.h"
 
+#include <algorithm>
 #include <cmath>
 #include <atomic>
 #include <map>
 #include <stdexcept>
 
 namespace stbl::mac::engram {
-
-#ifndef STBL_ENGRAM_DIR
-#define STBL_ENGRAM_DIR "."
-#endif
-
-static std::string engram_dir() {
-    const char *e = getenv("STBL_ENGRAM_DIR");
-    return e && e[0] ? e : STBL_ENGRAM_DIR;
-}
 
 // ---- kernels ----
 
@@ -27,7 +20,7 @@ struct Kernels::Impl {
 
 Kernels::Kernels(Ctx *c) : p_(new Impl) {
     p_->c = c;
-    id<MTLLibrary> lib = ctx_library_file(c, engram_dir() + "/engram.metal", {}, {core_dir()});
+    id<MTLLibrary> lib = ctx_library_source(c, "engram.metal", kEngramMetal, {}, {core_dir()});
     p_->quant = ctx_pipeline(c, lib, "engram_rows_quant");
     p_->gate = ctx_pipeline(c, lib, "engram_gate");
     for (int np : {1, 2, 4, 8, 16}) p_->gemv[np] = ctx_pipeline(c, lib, "engram_gemv_fp8_" + std::to_string(np));
@@ -75,10 +68,10 @@ void Kernels::gate(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> h, size_t h_o
 
 // ---- the whole Engram ----
 
-struct Engram::Impl {
+struct Runner::Impl {
     Ctx *c;
     Layout L;
-    EngramOptions o;
+    RunnerOptions o;
     std::vector<LayerWeights> w;
     id<MTLBuffer> stage, x, kv, dead;
     std::unique_ptr<Kernels> k;
@@ -97,8 +90,8 @@ struct Engram::Impl {
     }
 };
 
-Engram::Engram(Ctx *c, const Layout &L, const std::vector<TableSrc> &tables, const std::vector<LayerWeights> &weights,
-               const EngramOptions &o)
+Runner::Runner(Ctx *c, const Layout &L, const std::vector<TableSrc> &tables, const std::vector<LayerWeights> &weights,
+               const RunnerOptions &o)
     : p_(new Impl) {
     Impl &m = *p_;
     m.c = c, m.L = L, m.o = o, m.w = weights, m.nl = L.layers(), m.per = L.rows_per_layer();
@@ -118,9 +111,9 @@ Engram::Engram(Ctx *c, const Layout &L, const std::vector<TableSrc> &tables, con
     m.r->on_ready([&m](int slot, int li) { m.ev[(size_t)slot * m.nl + li].signaledValue = m.ticket_of[slot].load(); });
 }
 
-Engram::~Engram() = default;
+Runner::~Runner() = default;
 
-uint64_t Engram::reserve(int n) {
+uint64_t Runner::reserve(int n) {
     Impl &m = *p_;
     const int s = m.r->reserve(n);
     const uint64_t t = m.next_ticket++;
@@ -129,7 +122,7 @@ uint64_t Engram::reserve(int n) {
     return t;
 }
 
-void Engram::fill(uint64_t t, const int32_t *tokens, int64_t pos0, const uint8_t *dead) {
+void Runner::fill(uint64_t t, const int32_t *tokens, int64_t pos0, const uint8_t *dead) {
     Impl &m = *p_;
     const int s = m.slot(t), n = m.r->n_of(s);
     uint8_t *d = (uint8_t *)[m.dead contents] + (size_t)s * m.o.io.max_pos;
@@ -137,22 +130,25 @@ void Engram::fill(uint64_t t, const int32_t *tokens, int64_t pos0, const uint8_t
     m.r->fill(s, tokens, pos0, dead);
 }
 
-uint64_t Engram::prepare(const int32_t *tokens, int64_t pos0, int n, const uint8_t *dead) {
+uint64_t Runner::prepare(const int32_t *tokens, int64_t pos0, int n, const uint8_t *dead) {
     const uint64_t t = reserve(n);
     fill(t, tokens, pos0, dead);
     return t;
 }
 
-void Engram::prefetch(const int32_t *tokens, int64_t pos0, int n) { p_->r->prefetch(tokens, pos0, n); }
+void Runner::prefetch(const int32_t *tokens, int64_t pos0, int n) { p_->r->prefetch(tokens, pos0, n); }
 
-void Engram::encode_wait(id<MTLCommandBuffer> cb, uint64_t t, int li) {
+void Runner::encode_wait(id<MTLCommandBuffer> cb, uint64_t t, int li) {
     Impl &m = *p_;
     [cb encodeWaitForEvent:m.ev[(size_t)m.slot(t) * m.nl + li] value:t];
 }
 
-void Engram::wait(uint64_t t, int li) { p_->r->wait(p_->slot(t), li); }
+void Runner::wait(uint64_t t, int li) { p_->r->wait(p_->slot(t), li); }
+bool Runner::wait_for(uint64_t t, int li, uint64_t timeout_ns, std::string &err) {
+    return p_->r->wait_for(p_->slot(t), li, timeout_ns, err);
+}
 
-void Engram::encode(id<MTLComputeCommandEncoder> enc, uint64_t t, int li, id<MTLBuffer> h, size_t h_off) {
+void Runner::encode(id<MTLComputeCommandEncoder> enc, uint64_t t, int li, id<MTLBuffer> h, size_t h_off) {
     Impl &m = *p_;
     const int s = m.slot(t), n = m.r->n_of(s);
     const size_t row0 = (size_t)(m.r->staged(s, li, 0) - (const uint8_t *)[m.stage contents]);
@@ -161,27 +157,29 @@ void Engram::encode(id<MTLComputeCommandEncoder> enc, uint64_t t, int li, id<MTL
     for (int j = 0; j < n; j++)
         m.k->rows_quant(enc, m.stage, row0 + j * pos_stride, m.x, s * m.xs + (size_t)j * m.per * 256 * 4, m.per);
     const LayerWeights &w = m.w[li];
-    m.k->gemv_fp8(enc, w.wkv, w.wkv_scale, m.x, s * m.xs, m.kv, s * m.kvs, (kHc + 1) * kDim, m.per * 256, n);
+    for (int j = 0; j < n; j += 16)  // the GEMV takes up to 16 positions a dispatch
+        m.k->gemv_fp8(enc, w.wkv, w.wkv_scale, m.x, s * m.xs + (size_t)j * m.per * 256 * 4, m.kv,
+                      s * m.kvs + (size_t)j * (kHc + 1) * kDim * 4, (kHc + 1) * kDim, m.per * 256, std::min(16, n - j));
     m.k->gate(enc, h, h_off, m.kv, s * m.kvs, w.qk, m.dead, (size_t)s * m.o.io.max_pos, n, m.o.eps);
 }
 
-void Engram::encode_layer(Step &s, uint64_t t, int li, id<MTLBuffer> h, size_t h_off) {
+void Runner::encode_layer(Step &s, uint64_t t, int li, id<MTLBuffer> h, size_t h_off) {
     encode_wait(step_cmdbuf(s), t, li);
     encode(step_encoder(s), t, li, h, h_off);
 }
 
-void Engram::release(uint64_t t) {
+void Runner::release(uint64_t t) {
     Impl &m = *p_;
     const int s = m.slot(t);
     m.slot_of.erase(t);
     m.r->release(s);  // throws if one of its reads failed
 }
 
-int Engram::n_of(uint64_t t) const { return p_->r->n_of(p_->slot(t)); }
-RowReader &Engram::reader() { return *p_->r; }
-Kernels &Engram::kernels() { return *p_->k; }
+int Runner::n_of(uint64_t t) const { return p_->r->n_of(p_->slot(t)); }
+RowReader &Runner::reader() { return *p_->r; }
+Kernels &Runner::kernels() { return *p_->k; }
 
-size_t Engram::resident_bytes() const {
+size_t Runner::resident_bytes() const {
     const Impl &m = *p_;
     size_t b = m.stage.length + m.x.length + m.kv.length + m.dead.length;
     for (auto &w : m.w) b += w.wkv.length + w.wkv_scale.length + w.qk.length;

@@ -8,7 +8,7 @@
 #include <fstream>
 #include <vector>
 
-#include "stbl/mac/engram/engram.h"
+#include "engram/engram.h"
 
 using namespace stbl::mac::engram;
 
