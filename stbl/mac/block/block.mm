@@ -1,0 +1,252 @@
+// stbl/mac/block/block.mm: the engine's interface of the block module (block.h) on the kernels (kernels.h).
+#import "block/block.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#include <algorithm>
+#include <atomic>
+#include <thread>
+#include <vector>
+
+#import "block/kernels.h"
+
+namespace stbl::mac::block {
+
+namespace {
+
+struct Layer {
+    id<MTLBuffer> afn, asc, abase, ffn, fsc, fbase;  // hc_attn_*, hc_ffn_* (FP32)
+    id<MTLBuffer> anorm, fnorm;                      // attn_norm, ffn_norm (BF16)
+    id<MTLBuffer> gate, bias;                        // ffn.gate.weight (BF16 [E][dim]), ffn.gate.bias (FP32 [E])
+    BlkFp8 w1, w3, w2;                               // ffn.shared_experts (FP8 E4M3, UE8M0 32x32)
+};
+
+// The screen's candidate list holds every row (cap = vocab): re-scoring a candidate reads its 10 KB BF16 row, so even
+// tens of thousands of candidates cost less than the full head's 1.3 GB, and the past-the-cap path (every row) never runs.
+// From kScreenMaxRows positions up the FP8 pass is compute-bound and the full head is faster (bench_block).
+constexpr int kScreenMaxRows = 4;
+
+BlkBuf B(id<MTLBuffer> b, size_t off = 0) { return BlkBuf{b, off}; }
+
+}  // namespace
+
+struct Block {
+    Ctx *c = nullptr;
+    BlkKernels *k = nullptr;
+    ModelCfg cfg;
+    std::vector<Layer> L;
+    id<MTLBuffer> embed, onorm, head;
+    BlkHeadScreen hs;
+    bool screen = false, rank_sum = false;
+    // the forward's state between calls, and scratch
+    id<MTLBuffer> pre_mix, attn_pre, apost, acomb, fpost, fcomb, xq, front_scr, shared_scr, scores, gscores, argmax_scr, screen_scr,
+        counts;
+    size_t bytes = 0;
+};
+
+namespace {
+
+// A tensor of the checkpoint into a new shared buffer (the read itself deferred to `reads`, run in parallel at the end).
+struct Loader {
+    Block *b;
+    st::Model *m;
+    std::string err;
+    struct Read {
+        const st::Tensor *t;
+        id<MTLBuffer> buf;
+    };
+    std::vector<Read> reads;
+    id<MTLBuffer> get(const std::string &name, st::DType dt, std::initializer_list<int64_t> shape) {
+        if (!err.empty()) return nil;
+        const st::Tensor *t = m->find(name);
+        if (!t) {
+            err = "block: tensor " + name + " not in the checkpoint";
+            return nil;
+        }
+        if (t->dtype != dt || t->shape != std::vector<int64_t>(shape)) {
+            err = "block: tensor " + name + ": " + st::dtype_name(t->dtype) + " of another shape than expected";
+            return nil;
+        }
+        if (!m->readable(*t)) {
+            err = "block: tensor " + name + " is in a shard not complete yet";
+            return nil;
+        }
+        id<MTLBuffer> buf = ctx_alloc(b->c, t->nbytes, name.c_str());
+        if (!buf) {
+            err = "block: no memory for " + name;
+            return nil;
+        }
+        b->bytes += buf.length;
+        reads.push_back({t, buf});
+        return buf;
+    }
+    bool run() {
+        if (!err.empty()) return false;
+        std::atomic<size_t> next{0};
+        std::atomic<bool> bad{false};
+        std::string e1;
+        std::vector<std::thread> th;
+        for (int i = 0; i < 8; i++)
+            th.emplace_back([&] {
+                for (size_t j; (j = next++) < reads.size();) {
+                    std::string e;
+                    if (!m->read(*reads[j].t, reads[j].buf.contents, 0, UINT64_MAX, &e) && !bad.exchange(true)) e1 = e;
+                }
+            });
+        for (auto &x : th) x.join();
+        if (bad) err = "block: read failed: " + e1;
+        return !bad;
+    }
+};
+
+id<MTLBuffer> scratch(Block *b, size_t bytes) {
+    id<MTLBuffer> x = ctx_alloc(b->c, bytes ? bytes : 16);
+    b->bytes += x.length;
+    return x;
+}
+
+}  // namespace
+
+Block *load(Ctx *c, st::Model *k, const ModelCfg &cfg, std::string &err) {
+    if (cfg.hc != 4 || cfg.dim != 5120 || cfg.topk > kMaxTopk || cfg.experts > 512 || cfg.scoring != "sqrtsoftplus" ||
+        (cfg.topk_method != "noaux_tc" && !cfg.topk_method.empty()) || cfg.shared_experts != 1) {
+        err = "block: a configuration other than DeepSeek-V4.1-Flash's (hc 4, dim 5120, sqrtsoftplus, noaux_tc, 1 shared expert)";
+        return nullptr;
+    }
+    Block *b = new Block;
+    b->c = c, b->cfg = cfg;
+    BlkCfg kc;
+    kc.dim = cfg.dim, kc.hc = cfg.hc, kc.sinkhorn_iters = cfg.sinkhorn, kc.norm_eps = cfg.eps, kc.hc_eps = cfg.hc_eps;
+    kc.experts = cfg.experts, kc.topk = cfg.topk, kc.route_scale = cfg.route_scale, kc.inter = cfg.inter;
+    kc.swiglu_limit = cfg.swiglu_limit, kc.vocab = cfg.vocab;
+    char e[1024];
+    b->k = blk_create(c->dev, kc, e, sizeof e);
+    if (!b->k) {
+        err = e;
+        delete b;
+        return nullptr;
+    }
+    const int64_t D = cfg.dim, M = (2 + cfg.hc) * cfg.hc, HD = (int64_t)cfg.hc * cfg.dim, E = cfg.experts, I = cfg.inter, V = cfg.vocab;
+    Loader ld{b, k, {}, {}};
+    using st::DType;
+    b->L.resize(cfg.layers);
+    for (int il = 0; il < cfg.layers; il++) {
+        Layer &l = b->L[il];
+        const std::string p = "layers." + std::to_string(il) + ".";
+        l.afn = ld.get(p + "hc_attn_fn", DType::F32, {M, HD}), l.asc = ld.get(p + "hc_attn_scale", DType::F32, {3});
+        l.abase = ld.get(p + "hc_attn_base", DType::F32, {M});
+        l.ffn = ld.get(p + "hc_ffn_fn", DType::F32, {M, HD}), l.fsc = ld.get(p + "hc_ffn_scale", DType::F32, {3});
+        l.fbase = ld.get(p + "hc_ffn_base", DType::F32, {M});
+        l.anorm = ld.get(p + "attn_norm.weight", DType::BF16, {D}), l.fnorm = ld.get(p + "ffn_norm.weight", DType::BF16, {D});
+        l.gate = ld.get(p + "ffn.gate.weight", DType::BF16, {E, D}), l.bias = ld.get(p + "ffn.gate.bias", DType::F32, {E});
+        const std::string s = p + "ffn.shared_experts.";
+        l.w1 = {B(ld.get(s + "w1.weight", DType::F8_E4M3, {I, D})), B(ld.get(s + "w1.scale", DType::F8_E8M0, {I / 32, D / 32})), (int)I, (int)D};
+        l.w3 = {B(ld.get(s + "w3.weight", DType::F8_E4M3, {I, D})), B(ld.get(s + "w3.scale", DType::F8_E8M0, {I / 32, D / 32})), (int)I, (int)D};
+        l.w2 = {B(ld.get(s + "w2.weight", DType::F8_E4M3, {D, I})), B(ld.get(s + "w2.scale", DType::F8_E8M0, {D / 32, I / 32})), (int)D, (int)I};
+    }
+    b->embed = ld.get("embed.weight", DType::BF16, {V, D});
+    b->onorm = ld.get("norm.weight", DType::BF16, {D});
+    b->head = ld.get("head.weight", DType::BF16, {V, D});
+    if (!ld.run()) {
+        err = ld.err;
+        unload(b);
+        return nullptr;
+    }
+    const char *sm = getenv("STBL_MAC_MOE_SUM");
+    b->rank_sum = sm && !strcmp(sm, "rank");
+    const char *hsv = getenv("STBL_MAC_HEAD_SCREEN");
+    if (!hsv || !hsv[0] || atoi(hsv)) {
+        if (!blk_head_screen_build(b->k, c->queue, B(b->head), &b->hs, e, sizeof e)) {
+            err = e;
+            unload(b);
+            return nullptr;
+        }
+        b->screen = true;
+        b->bytes += b->hs.q.length + b->hs.s.length + b->hs.cb.length;
+    }
+    const int P = kMaxPos;
+    b->pre_mix = scratch(b, P * 16), b->attn_pre = scratch(b, P * 16), b->apost = scratch(b, P * 16), b->fpost = scratch(b, P * 16);
+    b->acomb = scratch(b, P * 64), b->fcomb = scratch(b, P * 64), b->xq = scratch(b, (size_t)P * D * 4);
+    b->front_scr = scratch(b, blk_hc_front_scratch_bytes(b->k, P)), b->shared_scr = scratch(b, blk_shared_scratch_bytes(b->k, P));
+    b->scores = scratch(b, (size_t)P * E * 4), b->gscores = scratch(b, (size_t)P * E * 4);
+    b->argmax_scr = scratch(b, blk_argmax_scratch_bytes(P)), b->counts = scratch(b, P * 4);
+    b->screen_scr = b->screen ? scratch(b, blk_head_screen_scratch_bytes(b->hs, P, cfg.vocab)) : nil;
+    return b;
+}
+
+void unload(Block *b) {
+    if (!b) return;
+    blk_destroy(b->k);
+    delete b;
+}
+
+size_t resident_bytes(const Block *b) { return b->bytes; }
+
+static id<MTLComputeCommandEncoder> enc(Step &s) { return step_encoder(s); }
+
+void embed(Block *b, Step &s, const Acts &a, int n) { blk_embed(b->k, enc(s), B(b->embed), B(a.tokens), B(a.h), B(b->pre_mix), n); }
+
+void attn_in(Block *b, Step &s, int il, const Acts &a, int n) {
+    const Layer &l = b->L[il];
+    blk_hc_front(b->k, enc(s), B(a.h), B(b->pre_mix), B(l.afn), B(l.asc), B(l.abase), B(l.anorm), B(b->attn_pre), B(b->apost),
+                 B(b->acomb), B(a.xn), BlkBuf{}, B(b->xq), B(b->front_scr), n);
+}
+
+void attn_out(Block *b, Step &s, int il, const Acts &a, int n) {
+    const Layer &l = b->L[il];
+    id<MTLComputeCommandEncoder> e = enc(s);
+    blk_hc_post(b->k, e, B(a.sub), B(a.h), B(b->apost), B(b->acomb), B(a.res), n);
+    if (e.dispatchType == MTLDispatchTypeConcurrent) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    // the FFN half's pre goes to pre_mix: the next layer's attention half (or the final norm) takes it
+    blk_hc_front(b->k, e, B(a.res), B(b->attn_pre), B(l.ffn), B(l.fsc), B(l.fbase), B(l.fnorm), B(b->pre_mix), B(b->fpost),
+                 B(b->fcomb), B(a.xn), BlkBuf{}, B(b->xq), B(b->front_scr), n);
+}
+
+void router(Block *b, Step &s, int il, const Acts &a, int n, const Route &r) {
+    const Layer &l = b->L[il];
+    blk_router(b->k, enc(s), B(a.xn), B(l.gate), B(l.bias), B(b->scores), B(r.ids), B(r.w), n, kMaxTopk);
+}
+
+void guess(Block *b, Step &s, int il_next, const Acts &a, int n, const Route &r, int top) {
+    if (il_next < 0 || il_next >= (int)b->L.size() || top < 1) {
+        // nothing to guess: count 0, written now by the host (no kernel of this forward writes this Route's guess)
+        ((int *)r.guess.contents)[0] = 0;
+        return;
+    }
+    const Layer &l = b->L[il_next];
+    blk_guess(b->k, enc(s), B(a.xn), B(l.gate), B(l.bias), B(b->gscores), B(r.guess), n, std::min(top, 16), kMaxGuess);
+}
+
+void shared(Block *b, Step &s, int il, const Acts &a, int n) {
+    const Layer &l = b->L[il];
+    blk_shared_expert(b->k, enc(s), B(a.xn), l.w1, l.w3, l.w2, B(a.shared), B(b->shared_scr), n, B(b->xq));
+}
+
+void combine(Block *b, Step &s, int il, const Acts &a, int n, const Route &r) {
+    blk_moe_combine_post(b->k, enc(s), B(a.routed), B(r.ids), b->cfg.topk, B(a.shared), B(a.res), B(b->fpost), B(b->fcomb), B(a.h),
+                         BlkBuf{}, n, b->rank_sum, kMaxTopk);
+}
+
+void final_norm(Block *b, Step &s, const Acts &a, int n) {
+    blk_hc_pre_norm(b->k, enc(s), B(a.h), B(b->pre_mix), B(b->onorm), B(a.xn), BlkBuf{}, n);
+}
+
+void head(Block *b, Step &s, const Acts &a, int n, bool full) {
+    id<MTLComputeCommandEncoder> e = enc(s);
+    const BlkBuf ids = B(a.top), vals = B(a.top, (size_t)kMaxPos * 4);
+    if (full || !b->screen || n > kScreenMaxRows) {
+        blk_head_logits(b->k, e, B(a.xn), B(b->head), B(a.logits), n);
+        if (e.dispatchType == MTLDispatchTypeConcurrent) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        blk_argmax(b->k, e, B(a.logits), b->cfg.vocab, ids, vals, B(b->argmax_scr), n);
+    } else {
+        blk_head_screen(b->k, e, b->hs, B(b->head), B(a.xn), ids, vals, B(b->counts), B(b->screen_scr), n, b->cfg.vocab);
+    }
+}
+
+bool has_screen(const Block *b) { return b->screen; }
+bool screened_ok(const Block *b, int n) { return true; }
+id<MTLBuffer> fp8_input(const Block *b) { return b->xq; }
+id<MTLBuffer> screen_counts(const Block *b) { return b->counts; }
+
+}  // namespace stbl::mac::block
