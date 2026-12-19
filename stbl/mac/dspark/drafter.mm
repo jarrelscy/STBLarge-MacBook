@@ -73,6 +73,10 @@ struct HcArgs {
 struct MeanArgs {
     uint32_t hc, dim, t, T, row0, n, rows, pad;
 };
+struct ScreenArgs {
+    uint32_t rows, k, nparts, pad;
+    float c, pad0, pad1, pad2;
+};
 struct AttnArgs {
     uint32_t heads, d, nwin, n;
     float scale, pad0, pad1, pad2;
@@ -171,7 +175,7 @@ struct Drafter::Impl {
         if (const char *v = getenv("DSPARK_RS16"); v && v[0]) rs_bf16 = std::max(1, std::min(16, atoi(v)));
         for (const char *k : {"gemv_fp8", "gemv_bf16", "expert_gate_up", "expert_down", "route_topk", "moe_sum", "swiglu", "act_quant",
                               "rms_norm", "rope", "hc_dot", "hc_split", "hc_pre", "hc_post", "embed", "hc_mean", "scatter_rows", "attn",
-                              "argmax2", "markov_ctx"}) {
+                              "argmax2", "markov_ctx", "quant_mx4", "ds_bound", "row_norm", "ds_lo", "ds_select", "ds_rows", "ds_reduce"}) {
             id<MTLFunction> f = [lib newFunctionWithName:[NSString stringWithUTF8String:k]];
             if (!f) throw std::runtime_error(std::string("dspark: no kernel ") + k);
             id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:f error:&err];
@@ -553,6 +557,7 @@ struct Drafter::Impl {
         grid_th(e, P("markov_ctx"), MTLSizeMake(c.rank, 1, 1));
         Lin L{mk_head, nil, c.vocab, c.rank, 1};
         gemv(e, L, ctxs, (size_t)k * c.rank, c.rank, biases, (size_t)k * c.vocab, c.vocab, 1, false);
+        if (screen) return screen_pick(e, k);
         const uint32_t V = (uint32_t)c.vocab;
         [e setBuffer:logits offset:(size_t)k * c.vocab * 4 atIndex:0];
         [e setBuffer:biases offset:(size_t)k * c.vocab * 4 atIndex:1];
@@ -566,15 +571,90 @@ struct Drafter::Impl {
         id<MTLCommandBuffer> cb = [q commandBuffer];
         id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
         if (k0 == 0) head(e, n);
+        if (screen)
+            for (int k = k0; k < k1; k++) ((int *)[scount contents])[k] = 0;  // (no GPU work in flight: written before the commit)
         for (int k = k0; k < k1; k++) pick_dev(e, k);
         [e endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
         tm.picks_gpu_us += ([cb GPUEndTime] - [cb GPUStartTime]) * 1e6;
     }
+    // the draft head's MXFP4 screen (STBL_DS_SCREEN, default on; STBL_DS_SCREEN_C the window, default the calibration's 0.1)
+    bool screen = true;
+    float screen_c = 0.1f;
+    id<MTLBuffer> q4, s4, cb, xnorm, spart, scand, sval, scount;
+    static constexpr int kParts = 256;
+    void build_screen() {
+        const char *v = getenv("STBL_DS_SCREEN");
+        screen = !v || !v[0] || atoi(v);
+        if (const char *sc = getenv("STBL_DS_SCREEN_C"); sc && sc[0]) screen_c = (float)atof(sc);
+        if (!screen) return;
+        const size_t V = c.vocab, K = c.dim;
+        q4 = buf(V * K / 2), s4 = buf(V * K / 32), cb = buf(V * 4);
+        xnorm = fbuf(kMaxPos), spart = fbuf(2 * kParts), scand = fbuf(V), sval = fbuf(V), scount = fbuf(kMaxPos);
+        id<MTLCommandBuffer> cbuf = [q commandBuffer];
+        id<MTLComputeCommandEncoder> e = [cbuf computeCommandEncoder];
+        const uint32_t a2[2] = {(uint32_t)V, (uint32_t)K};
+        [e setBuffer:head8.w offset:0 atIndex:0];
+        [e setBuffer:head8.s offset:0 atIndex:1];
+        [e setBuffer:q4 offset:0 atIndex:2];
+        [e setBuffer:s4 offset:0 atIndex:3];
+        [e setBytes:a2 length:8 atIndex:4];
+        grid_th(e, P("quant_mx4"), MTLSizeMake(V * K, 1, 1));
+        [e setBuffer:cb offset:0 atIndex:4];
+        [e setBytes:a2 length:8 atIndex:5];
+        grid_th(e, P("ds_bound"), MTLSizeMake(V * 32, 1, 1));
+        [e endEncoding];
+        [cbuf commit];
+        [cbuf waitUntilCompleted];
+    }
+    // the screen's pick of draft k from A (logits row k), the bias row k, xq row k
+    void screen_pick(id<MTLComputeCommandEncoder> e, int k) {
+        ScreenArgs a{(uint32_t)c.vocab, (uint32_t)c.dim, (uint32_t)kParts, 0, screen_c, 0, 0, 0};
+        auto common = [&] {
+            [e setBuffer:logits offset:(size_t)k * c.vocab * 4 atIndex:0];
+            [e setBuffer:biases offset:(size_t)k * c.vocab * 4 atIndex:1];
+            [e setBuffer:cb offset:0 atIndex:2];
+            [e setBuffer:xnorm offset:(size_t)k * 4 atIndex:3];
+            [e setBuffer:spart offset:0 atIndex:4];
+            [e setBytes:&a length:sizeof(a) atIndex:5];
+        };
+        common();
+        grid_tg(e, P("ds_lo"), MTLSizeMake(kParts, 1, 1), 256);
+        common();
+        [e setBuffer:scand offset:0 atIndex:6];
+        [e setBuffer:scount offset:(size_t)k * 4 atIndex:7];
+        grid_tg(e, P("ds_select"), MTLSizeMake(kParts, 1, 1), 256);
+        [e setBuffer:head8.w offset:0 atIndex:0];
+        [e setBuffer:head8.s offset:0 atIndex:1];
+        [e setBuffer:xq offset:(size_t)k * c.dim * 4 atIndex:2];
+        [e setBuffer:biases offset:(size_t)k * c.vocab * 4 atIndex:3];
+        [e setBuffer:scand offset:0 atIndex:4];
+        [e setBuffer:scount offset:(size_t)k * 4 atIndex:5];
+        [e setBuffer:sval offset:0 atIndex:6];
+        [e setBytes:&a length:sizeof(a) atIndex:7];
+        grid_tg(e, P("ds_rows"), MTLSizeMake(64, 1, 1), 256);
+        [e setBuffer:sval offset:0 atIndex:0];
+        [e setBuffer:scand offset:0 atIndex:1];
+        [e setBuffer:scount offset:(size_t)k * 4 atIndex:2];
+        [e setBuffer:pick offset:(size_t)k * 4 atIndex:3];
+        [e setBuffer:top2 offset:(size_t)k * 8 atIndex:4];
+        grid_tg(e, P("ds_reduce"), MTLSizeMake(1, 1, 1), 1024);
+    }
     linear::Cfg head_cfg;  // DSPARK_HEAD_CFG=g,rs,nsg,mma: the draft head's kernel configuration (default: linear's pick)
-    void head(id<MTLComputeCommandEncoder> e, int n) {
+    void head(id<MTLComputeCommandEncoder> e, int n, bool exact = false) {
         act_quant(e, xn, 0, xq, 0, (uint32_t)(n * c.dim));
+        if (screen && !exact) {  // the MXFP4 copy's scores A (half the FP8 copy's bytes) and |xq| of each row
+            linear::Matrix m;
+            m.fmt = linear::Fmt::FP4, m.w = {q4, 0}, m.s = {s4, 0}, m.rows = c.vocab, m.k = c.dim;
+            lin.gemv(e, m, {xq, 0}, c.dim, {logits, 0}, c.vocab, n, false);
+            const uint32_t k = (uint32_t)c.dim;
+            [e setBuffer:xq offset:0 atIndex:0];
+            [e setBuffer:xnorm offset:0 atIndex:1];
+            [e setBytes:&k length:4 atIndex:2];
+            grid_tg(e, P("row_norm"), MTLSizeMake(n, 1, 1), 256);
+            return;
+        }
         if (!own) {
             linear::Matrix m;
             m.fmt = linear::Fmt::FP8, m.w = {head8.w, 0}, m.s = {head8.s, 0}, m.rows = head8.R, m.k = head8.K;
@@ -786,6 +866,7 @@ id<MTLBuffer> syn_f32(Drafter::Impl &I, uint64_t seed, size_t n, float sd, float
 
 static void finish_setup(Drafter::Impl &I) {
     I.alloc_state();
+    I.build_screen();
     // the position-specialized products a draft and a flush use, built now rather than at the first draft
     const auto t = clk::now();
     for (int n = 1; n <= kMaxPos; n++) {
@@ -1130,6 +1211,21 @@ std::vector<float> Drafter::last_features() const {
 std::vector<float> Drafter::last_head_input() const {
     const float *p = (const float *)[p_->xn contents];
     return std::vector<float>(p, p + (size_t)p_->last_n * p_->c.dim);
+}
+std::vector<float> Drafter::exact_logits(int rows) {
+    Impl &I = *p_;
+    id<MTLCommandBuffer> cbuf = [I.q commandBuffer];
+    id<MTLComputeCommandEncoder> e = [cbuf computeCommandEncoder];
+    I.head(e, I.last_n, true);
+    [e endEncoding];
+    [cbuf commit];
+    [cbuf waitUntilCompleted];
+    return last_logits(rows);
+}
+std::vector<int> Drafter::screen_counts() const {
+    if (!p_->screen) return {};
+    const int *c = (const int *)[p_->scount contents];
+    return std::vector<int>(c, c + p_->last_n);
 }
 std::vector<float> Drafter::last_logits(int rows) const {
     const float *p = (const float *)[p_->logits contents];

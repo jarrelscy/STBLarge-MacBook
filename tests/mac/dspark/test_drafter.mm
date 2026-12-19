@@ -126,7 +126,7 @@ static void check_draft(Drafter &d, const dspark_ref::Ref &ref, const dspark_ref
     printf("  self-drift (FP32 reversed): features rel %.2e, logits rel %.2e\n", sf.rel, sl.rel);
     const double tol = flips ? 1e30 : 3 * sf.rel + 2e-3, tol_l = flips ? 1e30 : 3 * sl.rel + 2e-3;  // past a near tie: drafts only
     const Err ef = compare(d.last_features(), r.features), eh = compare(d.last_head_input(), r.head_in);
-    const Err el = compare(d.last_logits(n), r.logits);
+    const Err el = compare(d.exact_logits(n), r.logits);  // the FP8 copy (the screen scores with the MXFP4 copy)
     show("features", ef, r.features.size());
     show("head input", eh, r.head_in.size());
     show("draft logits", el, r.logits.size());

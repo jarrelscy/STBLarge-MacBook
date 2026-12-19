@@ -117,7 +117,9 @@ class Drafter {
     // input ([n][dim]), logits ([n][vocab], with the head run), and the Markov context of draft k ([rank]).
     std::vector<float> last_features() const;
     std::vector<float> last_head_input() const;
-    std::vector<float> last_logits(int rows) const;
+    std::vector<float> last_logits(int rows) const;  // with the screen on: the MXFP4 copy's scores
+    std::vector<float> exact_logits(int rows);        // the FP8 copy's (the head computed again, without the screen)
+    std::vector<int> screen_counts() const;           // the screen's candidates of each pick of the last draft
     std::vector<float> last_top2() const;  // [n][2]
     // The bias the Markov head gives after token (vocab floats) and its embedding (rank floats).
     std::vector<float> markov_bias(int token);

@@ -69,6 +69,7 @@ int main(int argc, char **argv) {
         int total = 0, equal = 0, chains = 0, chain_equal = 0, routes = 0, routes_equal = 0, acc_ours = 0, acc_off = 0;
         double worst_margin = 0;
         std::vector<double> t_total, t_blocks, t_steps, t_gpu, t_enc, t_pg;
+        std::vector<int> cands;
         double worst_conf = 0, worst_logit_rel = 0;
         for (const char *sample : {"en-story", "chat", "c-hashtable"}) {
             const std::string dir = gold + "/" + sample;
@@ -104,6 +105,7 @@ int main(int argc, char **argv) {
                 float conf[kMaxPos];
                 d->draft(token, got, conf, c.block);
                 t_total.push_back(d->timing().total_us), t_blocks.push_back(d->timing().blocks_us), t_steps.push_back(d->timing().steps_us);
+                for (int x : d->screen_counts()) cands.push_back(x);
                 t_gpu.push_back(d->timing().blocks_gpu_us), t_enc.push_back(d->timing().encode_us), t_pg.push_back(d->timing().picks_gpu_us);
                 const std::vector<float> t2 = d->last_top2();
                 std::string line;
@@ -146,7 +148,7 @@ int main(int argc, char **argv) {
                     auto sp = npz::load(dir + nm);
                     const std::vector<float> oc = sp.at("dspark.confidence").f32(), ol = sp.at("dspark.logits").f32();
                     const std::vector<int64_t> oid = sp.at("dspark.output_ids").i64();
-                    const std::vector<float> lg = d->last_logits(c.block);
+                    const std::vector<float> lg = d->exact_logits(c.block);  // the FP8 copy's (the screen's A is an estimate)
                     double cmax = 0, num = 0, den = 0;
                     int prev = token;
                     for (int j = 0; j < c.block; j++) {
@@ -175,6 +177,11 @@ int main(int argc, char **argv) {
             std::sort(v.begin(), v.end());
             return v.empty() ? 0.0 : v[v.size() / 2];
         };
+        if (!cands.empty()) {
+            std::sort(cands.begin(), cands.end());
+            printf("the draft head's MXFP4 screen: candidates a pick median %d, p90 %d, max %d (of %d rows)\n", cands[cands.size() / 2],
+                   cands[cands.size() * 9 / 10], cands.back(), c.vocab);
+        }
         printf("the first draft after load: %.0f us\n", t_total.empty() ? 0.0 : t_total[0]);
         printf("stbl_draft on the real features: median %.0f us (flush + blocks %.0f: GPU %.0f, encoding %.0f; head and 5 picks %.0f: GPU %.0f) "
                "over %zu drafts\n",
