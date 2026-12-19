@@ -89,6 +89,9 @@ int main() {
     CHECK(x);
     if (!x) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
     CHECK(slots(x) == 160 && free_slots(x) == 160 && expert_bytes(x, 0) == kSlotBytes);
+    printf("store: experts from %s\n", source(x).c_str());
+    const char* pk = getenv("STBL_MAC_EXPERTS_PACK");
+    if (pk && strcmp(pk, "0") == 0) CHECK(source(x).rfind("shards", 0) == 0);
     CHECK([pool(x) length] >= 160 * kSlotBytes);
 
     // Layer 3, two positions (a verify forward): everything misses first.

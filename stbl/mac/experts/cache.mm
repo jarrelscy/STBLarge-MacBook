@@ -3,6 +3,8 @@
 
 #include "cache.h"
 
+#include "../../core/crc32c.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -23,13 +25,13 @@ std::string CacheStats::str() const {
   char b[768];
   snprintf(b, sizeof b,
            "lookups %llu hits %llu (%.2f%%) misses %llu | guesses %llu: hit %llu late %llu demoted %llu "
-           "abandoned %llu cancelled %llu | evictions %llu | read %.3f GB in %llu pieces, %llu errors, moves %.2f ms | "
+           "abandoned %llu cancelled %llu | evictions %llu | read %.3f GB in %llu pieces, %llu errors, %llu CRC errors, moves+CRC %.2f ms | "
            "wait %.3f ms total over %llu waits (%llu blocked)",
            (unsigned long long)lookups, (unsigned long long)hits, lookups ? 100.0 * hits / lookups : 0.0,
            (unsigned long long)misses, (unsigned long long)guesses, (unsigned long long)guess_hits,
            (unsigned long long)guess_late, (unsigned long long)guess_demoted, (unsigned long long)guess_abandoned,
            (unsigned long long)guess_cancelled, (unsigned long long)evictions, bytes_read / 1e9,
-           (unsigned long long)pieces_read, (unsigned long long)read_errors, move_seconds * 1e3, wait_seconds * 1e3,
+           (unsigned long long)pieces_read, (unsigned long long)read_errors, (unsigned long long)crc_errors, move_seconds * 1e3, wait_seconds * 1e3,
            (unsigned long long)waits, (unsigned long long)waits_blocked);
   return b;
 }
@@ -320,18 +322,24 @@ void ExpertCache::reader_main() {
       x.failed = true;
       ++st_.read_errors;
     }
-    if (x.pending == 1 && !x.failed && !x.abandoned && !x.fixups.empty()) {
-      // The last piece: move the aligned reads into place, outside the lock. `pending` stays 1 until the move is
-      // done, so the slot stays Reading: it cannot be evicted, cancelled or reused meanwhile (a drop marks it
+    const uint32_t want_crc = cfg_.verify_crc ? src_->crc(x.key / cfg_.max_experts, x.key % cfg_.max_experts) : 0;
+    if (x.pending == 1 && !x.failed && !x.abandoned && (!x.fixups.empty() || want_crc)) {
+      // The last piece: move the aligned reads into place (and check the CRC), outside the lock. `pending` stays 1
+      // until done, so the slot stays Reading: it cannot be evicted, cancelled or reused meanwhile (a drop marks it
       // abandoned and finish_slot_locked frees it).
       std::vector<Fixup> fx = x.fixups;
       uint8_t* base = slot_data(j.slot);
       lk.unlock();
       double t0 = now_s();
       for (auto& f : fx) memmove(base + f.to, base + f.from, f.len);
+      bool crc_ok = !want_crc || stblcrc::crc32c(0, base, kSlotBytes) == want_crc;
       double dt = now_s() - t0;
       lk.lock();
       st_.move_seconds += dt;
+      if (!crc_ok) {
+        x.failed = true;
+        ++st_.crc_errors;
+      }
     }
     if (--x.pending == 0) finish_slot_locked(j.slot);
   }

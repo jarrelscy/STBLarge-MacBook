@@ -2,6 +2,7 @@
 //
 //   expert_sim [--trace FILE | synthetic options] [--slots N,N,...] [--gib G,G,...] [--step K] [--accepted A]
 //              [--cover C] [--lead MS] [--waste W] [--readers R] [--warm T] [--gpu-ms MS] [--save FILE]
+//              [--ssd packed|shards]   the per-miss cost measured reading the packed copy (default) or the shards
 //   synthetic: --tokens N --reuse P --zipf S --window W --drift D --seed X
 //   expert_sim --calibrate      search reuse/zipf so that misses/token match the CUDA engine's reported numbers
 #include "layout.h"
@@ -30,7 +31,7 @@ int main(int argc, char** argv) {
   SimConfig cfg;
   std::string trace_path, save_path;
   std::vector<double> slots = {4800}, gib;
-  bool calibrate = false;
+  bool calibrate = false, shards = false;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     auto next = [&] { return i + 1 < argc ? argv[++i] : (fprintf(stderr, "missing value for %s\n", a.c_str()), exit(2), ""); };
@@ -53,9 +54,10 @@ int main(int argc, char** argv) {
     else if (a == "--drift") sp.drift_every = atoi(next());
     else if (a == "--seed") sp.seed = strtoull(next(), 0, 10);
     else if (a == "--calibrate") calibrate = true;
+    else if (a == "--ssd") shards = std::string(next()) == "shards";
     else { fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
   }
-  SsdModel ssd = SsdModel::measured_m5max();
+  SsdModel ssd = shards ? SsdModel::measured_m5max_shards() : SsdModel::measured_m5max();
   if (calibrate) {
     // Targets from the technical report (DGX Spark, base engine, one token per step): ~12.6 routed-expert misses per
     // token of 240 with the default cache (~5,900 slots), and about 170 with a 4 GiB cache (228 slots), the latter

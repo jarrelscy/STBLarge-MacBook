@@ -4,11 +4,14 @@
 #include "experts.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <vector>
 
 #include "cache.h"
 #include "layout.h"
+#include "pack.h"
 
 namespace stbl::mac::experts {
 
@@ -53,7 +56,8 @@ struct Store {
   ModelCfg cfg;
   int groups = 0;
   CheckpointMap map;
-  std::unique_ptr<ShardSource> src;
+  std::unique_ptr<ExpertSource> src;
+  std::string source;  // "packed <dir>" or "shards <dir> (<why the packed copy was not used>)"
   std::unique_ptr<ExpertCache> cache;
   id<MTLBuffer> table = nil;  // int32 [groups][kExperts]
   id<MTLComputePipelineState> lookup = nil;
@@ -73,16 +77,35 @@ Store* open(Ctx* c, st::Model* k, const ModelCfg& cfg, int64_t cache_bytes, std:
     err = "experts: the store is built for hidden 5120, moe_intermediate 2304, <= 384 experts";
     return nullptr;
   }
-  x->map = scan_checkpoint(cfg.dir);
-  for (int g = 0; g < x->groups; ++g) {
-    for (int e = 0; e < x->n_experts(g); ++e) {
-      const ExpertExtents* ex = x->map.find(g, e);
-      if (!ex || !x->map.file_complete[ex->ext[0].file]) {
-        err = "experts: group " + std::to_string(g) + " expert " + std::to_string(e) +
-              " is not in a complete shard of " + cfg.dir;
-        return nullptr;
+  // The packed copy (pack.h) when present and valid: one aligned read per expert, no move. Else the shards.
+  std::vector<int> per_group;
+  for (int g = 0; g < x->groups; ++g) per_group.push_back(x->n_experts(g));
+  const char* pd = getenv("STBL_MAC_EXPERTS_DIR");
+  std::string pack_dir = pd && *pd ? pd : default_pack_dir(cfg.dir), why;
+  const char* use_pack = getenv("STBL_MAC_EXPERTS_PACK");
+  if (!use_pack || strcmp(use_pack, "0") != 0) {
+    auto ps = std::make_unique<PackedSource>();
+    if (ps->open(pack_dir, per_group, true, &why)) {
+      x->src = std::move(ps);
+      x->source = "packed " + pack_dir;
+    }
+  } else {
+    why = "STBL_MAC_EXPERTS_PACK=0";
+  }
+  if (!x->src) {
+    x->map = scan_checkpoint(cfg.dir);
+    for (int g = 0; g < x->groups; ++g) {
+      for (int e = 0; e < x->n_experts(g); ++e) {
+        const ExpertExtents* ex = x->map.find(g, e);
+        if (!ex || !x->map.file_complete[ex->ext[0].file]) {
+          err = "experts: group " + std::to_string(g) + " expert " + std::to_string(e) +
+                " is neither in a valid packed copy (" + why + ") nor in a complete shard of " + cfg.dir;
+          return nullptr;
+        }
       }
     }
+    x->src = std::make_unique<ShardSource>(x->map, true);
+    x->source = "shards " + cfg.dir + " (no packed copy: " + why + ")";
   }
   uint64_t max_slots = [c->dev maxBufferLength] / kSlotBytes;
   uint64_t want = cache_bytes < 0 ? (uint64_t)(-cache_bytes) : (uint64_t)cache_bytes / kSlotBytes;
@@ -101,7 +124,8 @@ Store* open(Ctx* c, st::Model* k, const ModelCfg& cfg, int64_t cache_bytes, std:
   x->table = ctx_alloc(c, sizeof(int32_t) * x->groups * kExperts, "experts slot table");
   std::fill_n(buf_as<int32_t>(x->table), x->groups * kExperts, -1);
   cc.device_table = buf_as<int32_t>(x->table);
-  x->src = std::make_unique<ShardSource>(x->map, cc.nocache);
+  const char* vc = getenv("STBL_MAC_EXPERTS_VERIFY");
+  cc.verify_crc = vc && strcmp(vc, "1") == 0;
   x->cache = ExpertCache::create(cc, x->src.get(), &err);
   if (!x->cache) return nullptr;
   if (x->cache->buffer_count() != 1) {
@@ -205,6 +229,8 @@ void prefetch_stats(const Store* x, uint64_t out[4]) {
   out[2] = s.guess_late;
   out[3] = s.guess_demoted + s.guess_abandoned + s.guess_cancelled;
 }
+
+const std::string& source(const Store* x) { return x->source; }
 
 void hold(Store* x, bool on) { x->cache->hold_guesses(on); }
 
