@@ -672,7 +672,9 @@ def chat(argv):
     ap.add_argument("--prefill-chunk-s", type=float, default=3.0, metavar="S",
                     help="a long prompt goes in pieces of about S seconds, so Ctrl+C stops it within about S seconds; the output is "
                     "the same as one call, and each piece adds a fixed part of a prefill pass (0: one call)")
-    ap.add_argument("--lib", default=os.path.join(HERE, "libstbl.so"))
+    ap.add_argument("--mem-cap", type=run.mem_cap_arg, metavar="GIB", help="macOS: the engine's whole memory footprint at most "
+                    "(default 100 GiB, STBL_MEM_CAP_GIB; the expert cache takes what is left under it)")
+    ap.add_argument("--lib", default=run.LIB)
     ap.add_argument("--state-dir", default=os.path.expanduser("~/.cache/stblarge"))
     a = ap.parse_intermixed_args(argv)  # (the prompt's words may follow options: some 3.12 releases' parse_args refuse that)
     think = chat_cli.think_mode(level) if level is not None else "thinking" if a.thinking else "chat"
@@ -712,6 +714,7 @@ def chat(argv):
             sys.exit(1)
     srv.MODEL = repo or os.path.basename(srv.CKPT.rstrip("/"))  # a repo's snapshot directory is named by its revision
     run.apply_reserve(a.reserve, a.mode, a.ctx)
+    run.apply_mem_cap(a.mem_cap)
     has_images = bool(a.image or (prompt is not None and isinstance(a.content, list)))
     if prompt is None:  # the chat keeps its session between turns (2 GiB of host memory set aside); one prompt (-p) has no next turn
         os.environ.setdefault("STBL_CACHE_RESERVE_GIB", "2.5" if has_images else "2")
@@ -793,8 +796,9 @@ def list_models(argv):
         return
     for name, d, t, gb, copies, ready in rows:
         print(f"{name}\n  path    {d}\n  model   {t}, {gb:.1f} GB\n  copies  {copies}\n  ready   {ready}")
-    if not os.path.isfile(os.path.join(HERE, "libstbl.so")):
-        print(f"The engine library is not built yet: make -C {HERE}")
+    import run
+    if not os.path.isfile(run.LIB):
+        print(f"The engine library is not built yet: make -C {os.path.join(HERE, 'mac') if run.MAC else HERE}")
 
 
 # stblarge convert makes a model's copies from its recipe: model.json's "convert", the steps in order. A step:
