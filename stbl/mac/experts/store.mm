@@ -63,11 +63,13 @@ struct Store {
   id<MTLBuffer> table = nil;  // int32 [groups][kExperts]
   id<MTLComputePipelineState> lookup = nil;
   std::vector<Lease> leases;  // per group
+  std::vector<std::vector<Lease>> kept;  // per group: pins set aside by keep / pin_ahead until release
   int64_t position = 0;       // the eviction count's clock: positions served by the main model's first layer
   int depth = 1, ahead_top = 3;
   std::vector<std::vector<id<MTLBuffer>>> ahead;  // [group][d], d >= 2
   FILE* route_log = nullptr;  // STBL_MAC_ROUTE_LOG=path: every resolve's route (sim.h, load_route_log)
   int64_t forwards = 0;
+  int borrow_s0 = -1, borrow_m = 0;  // borrow
   int topk(int group) const { return group < cfg.layers ? cfg.topk : cfg.ds_topk; }
   int n_experts(int group) const { return group < cfg.layers ? cfg.experts : cfg.ds_experts; }
 };
@@ -146,6 +148,7 @@ Store* open(Ctx* c, st::Model* k, const ModelCfg& cfg, int64_t cache_bytes, std:
     return nullptr;
   }
   x->leases.resize(x->groups);
+  x->kept.resize(x->groups);
   {
     const char* la = getenv("STBL_MAC_LOOKAHEAD");
     x->depth = std::max(1, std::min(8, la && *la ? atoi(la) : 1));  // 1: no guesses beyond il + 1 (see experts.h)
@@ -249,6 +252,37 @@ void prefetch(Store* x, int group, const int32_t* ids, int n) {
 void release(Store* x, int group) {
   if (group < 0 || group >= x->groups) return;
   x->cache->release(x->leases[group]);
+  for (Lease& l : x->kept[group]) x->cache->release(l);
+  x->kept[group].clear();
+}
+
+int64_t borrow(Store* x, size_t bytes) {
+  if (!x || x->borrow_s0 >= 0) return -1;
+  const int m = (int)((bytes + kSlotBytes - 1) / kSlotBytes);
+  const int s0 = x->cache->borrow(m);
+  if (s0 < 0) return -1;
+  x->borrow_s0 = s0, x->borrow_m = m;
+  return (int64_t)s0 * kSlotBytes;
+}
+
+void give_back(Store* x) {
+  if (!x || x->borrow_s0 < 0) return;
+  x->cache->give_back(x->borrow_s0, x->borrow_m);
+  x->borrow_s0 = -1, x->borrow_m = 0;
+}
+
+void keep(Store* x, int group) {
+  if (group < 0 || group >= x->groups || !x->leases[group].valid()) return;
+  x->kept[group].push_back(std::move(x->leases[group]));
+  x->leases[group] = Lease{};
+}
+
+int pin_ahead(Store* x, int group, const int32_t* ids, int n) {
+  if (!x || group < 0 || group >= x->groups || n <= 0) return 0;
+  int started = 0;
+  Lease l = x->cache->pin_ahead(group, ids, n, &started);
+  if (l.valid()) x->kept[group].push_back(std::move(l));
+  return started;
 }
 
 void prompt(Store* x, bool on) {

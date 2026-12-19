@@ -114,6 +114,7 @@ struct RowReader::Impl {
     std::mutex qm;
     std::condition_variable qcv, dcv;
     std::deque<Job> q, pq;  // the prepares' jobs, the prefetches'
+    std::deque<Job> q2;     // layer_major: the prepares' jobs of the later Engram layers (after q)
     std::deque<Row> prows;  // prefetch rows alive (trimmed when done)
     std::atomic<int> prefetch_live{0};
     bool stop = false;
@@ -202,12 +203,13 @@ struct RowReader::Impl {
             {
                 std::unique_lock<std::mutex> g(qm);
                 idle++;
-                qcv.wait(g, [&] { return stop || !q.empty() || !pq.empty(); });
+                qcv.wait(g, [&] { return stop || !q.empty() || !q2.empty() || !pq.empty(); });
                 idle--;
                 if (stop) return;
                 if (!q.empty()) j = q.front(), q.pop_front();
+                else if (!q2.empty()) j = q2.front(), q2.pop_front();
                 else j = pq.front(), pq.pop_front();
-                more = idle > 0 && (!q.empty() || !pq.empty());
+                more = idle > 0 && (!q.empty() || !q2.empty() || !pq.empty());
             }
             if (more) qcv.notify_one();
             run(j);
@@ -382,7 +384,7 @@ void RowReader::fill(int slot, const int32_t *tokens, int64_t pos0, const uint8_
     for (int li = 0; li < m.nl; li++) s.left[li] = count[li], s.done[li] = false;
     {
         std::lock_guard<std::mutex> g(m.qm);
-        for (auto &j : jobs) m.q.push_back(j);  // layer order: the first Engram layer's rows first
+        for (auto &j : jobs) (m.o.layer_major && j.r->li > 0 ? m.q2 : m.q).push_back(j);  // layer order: the first Engram layer's rows first
     }
     m.wake(std::min<int>((int)jobs.size(), 4));
     for (int li = 0; li < m.nl; li++)

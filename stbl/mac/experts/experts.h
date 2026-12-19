@@ -62,6 +62,18 @@ id<MTLBuffer> ahead_guess(Store *x, int group, int d);  // d in 2 .. lookahead(x
 // group's resolve, each expert's token count in the prompt. The cache then keeps each layer's most used experts.
 void prompt(Store *x, bool on);
 void prompt_counts(Store *x, int group, const int *experts, const int *counts, int n);
+// The prompt pass runs each layer over all its passes before the next layer. keep(x, group) after a pass's resolve sets
+// the group's pins aside: the group's next resolve adds to them instead of releasing them, and release(x, group) drops
+// them all. pin_ahead(x, group, ids, n) pins the listed experts of a group (kept likewise until release) and starts the
+// reads of those not cached at low priority, behind every demand read: the next layer's experts read while this one
+// computes. Returns the reads it started.
+void keep(Store *x, int group);
+int pin_ahead(Store *x, int group, const int32_t *ids, int n);
+// The prompt pass's residual streams live in the cache's memory while it runs: borrow(x, bytes) takes enough contiguous
+// slots out of the cache (their experts dropped; none pinned or being read) and returns the byte offset in pool() where
+// they start, or -1; give_back(x) returns them (once the GPU is done with them). One borrow at a time.
+int64_t borrow(Store *x, size_t bytes);
+void give_back(Store *x);
 void stats(const Store *x, uint64_t *hits, uint64_t *misses);
 int keys(const Store *x, uint64_t *keys, int cap);  // layer << 32 | expert, the most used first
 int warm(Store *x, const uint64_t *keys, int n);    // reads listed experts into free slots (never evicts)

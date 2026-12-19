@@ -1,25 +1,34 @@
-// The layer-wise prefill (prefill.h; docs/mac/prefill.md "The pass"). A prompt of n positions runs layer by layer in
-// passes of at most P positions (STBL_MAC_PREFILL_PASS, default 4096): every layer's dense part for all the pass's
-// positions, then its routed experts grouped by expert, each expert read from the SSD at most once per pass and computed
-// for all the positions that route to it. Each position gets what the forwards of 8 give it, up to the order of FP32
-// additions inside matrix products (docs/mac/prefill.md "Arithmetic"):
+// The layer-wise prefill (prefill.h; docs/mac/prefill.md "The pass"). A prompt of n positions runs layer by layer; within
+// a layer, in passes of at most P positions (STBL_MAC_PREFILL_PASS, default 4096) in position order: the layer's dense part
+// for the pass's positions, then its routed experts grouped by expert, each computed for all the pass's positions that
+// route to it. Each position gets what the forwards of 8 give it, up to the order of FP32 additions inside matrix
+// products (docs/mac/prefill.md "Arithmetic"); the order of the loops (layers outer, passes inner) changes no position's
+// arithmetic: the same kernels on the same pass-sized batches as with passes outer.
 //
+//   embedding of all n positions into H (the residual streams, kept for the whole prompt), pre_mix one-hot
 //   per layer il:
-//     A (one command buffer): [Engram il] for 16-row chunks in position order: mHC front (attn half) -> attention
-//       (attn_encode: its caches written for those positions) ; then for 16-row chunks: hc_post, mHC front (ffn half),
-//       router ; the shared expert over the whole pass (pf_gemm). Committed and waited for: the host needs the routes.
-//     host: the routes grouped by expert; the store pins every expert of the layer (hits) and reads the misses;
-//       waits for the reads.
-//     B (one command buffer): the experts in batches (gather, gate/up, SwiGLU + quant, down to BF16 rows per (position,
-//       rank)); the MoE sum + hc_post per 16 rows (block's kernel, ascending expert id as block::combine). Committed; the
-//       next layer's A follows on the same queue.
+//     the store pins all of layer il + 1's experts and starts reading the missing ones behind any demand read
+//     (read-ahead, prompts of STBL_MAC_PREFILL_AHEAD = 1024 positions or more)
+//     per pass:
+//       A (one command buffer): [Engram il] for 16-row chunks in position order: mHC front (attn half) -> attention
+//         (attn_encode: its caches written for those positions) ; then for 16-row chunks: hc_post, mHC front (ffn half),
+//         router ; the shared expert over the pass (pf_gemm). Committed and waited for: the host needs the routes.
+//       host: the routes grouped by expert; the store pins every expert of the pass (hits) and reads the misses; waits
+//         for the reads. The pins are kept for the layer's later passes (experts::keep), so each of the layer's experts is
+//         read at most once per prompt (the cache could not hold every layer's experts from one pass to the next).
+//       B (one command buffer): the experts in batches (gather, gate/up, SwiGLU + quant, down to BF16 rows per (position,
+//         rank)); the MoE sum + hc_post per 16 rows (block's kernel, ascending expert id as block::combine). Waited for.
+//     the layer's pins go (experts::release).
 //   after the last layer: hc_pre + norm of the last position and block::head -> logits, greedy token.
 //
+// What carries from one layer to the next is kept for all n positions: H, PRE (hc_pre's mix), PICKS and KEEP (below),
+// Engram's rows (read for the whole prompt at the start). The rest is one pass's scratch.
+//
 // The attention runs attn_encode 16 rows at a time (its caches, picks and window ring are written as a verify of those
-// rows would). Layers that read the last index source's picks get them per position from this pass's copy (the module
-// keeps only the last call's 16 rows). The candidate-block flags that cand_layer writes are likewise kept per position
-// (KEEP) once the prompt passes cand_blocks * cand_block (16,384) positions, where not every block is a candidate, and
-// put back before each later index source's call of the same rows.
+// rows would). Layers that read the last index source's picks get them per position from PICKS (the module keeps only
+// the last call's 16 rows). The candidate-block flags that cand_layer writes are likewise kept per position (KEEP) once
+// the prompt passes cand_blocks * cand_block (16,384) positions, where not every block is a candidate, and put back
+// before each later index source's call of the same rows.
 #include "prefill.h"
 
 #include <fcntl.h>
@@ -90,12 +99,14 @@ struct Prefill {
     std::vector<int> eng_layer;  // model layer -> Engram layer index (-1)
     std::vector<id<MTLBuffer>> eng_qk;
     std::vector<PfBuf> eng_wkv, eng_wkv_s;
-    int ctx = 0, pass_max = 4096, min_tokens = 64, rows_cap = 16384;
-    bool rank_sum = false, verbose = false;
+    int ctx = 0, pass_max = 4096, min_tokens = 64, rows_cap = 16384, ahead_min = 1024;
+    bool rank_sum = false;
+    int verbose = 0;  // STBL_MAC_PREFILL_VERBOSE: 1 the run's times, 2 also per layer
     // the store's protocol on synthetic routes (rows of distinct experts)
     Route rr;
-    // timing of the last run (seconds)
-    double t_a = 0, t_read = 0, t_b = 0, t_total = 0;
+    // timing of the last run (seconds): host (dense, reads, experts), GPU (g_a dense, g_b experts), e_a the dense command
+    // buffers' encoding on the host (with the waits for Engram's rows)
+    double t_a = 0, t_read = 0, t_b = 0, t_total = 0, g_a = 0, e_a = 0, g_b = 0;
     ~Prefill() {
         for (Mapped &m : maps) {
             m.buf = nil;
@@ -170,7 +181,8 @@ Prefill *open(const Modules &m, int ctx, std::string &err) {
         p->pass_max = (int)std::max(16L, env_long("STBL_MAC_PREFILL_PASS", 4096)) / kRows * kRows;
         p->min_tokens = (int)std::max(1L, env_long("STBL_MAC_PREFILL_MIN", 64));
         p->rows_cap = (int)std::max(1024L, env_long("STBL_MAC_PREFILL_ROWS", 16384));
-        p->verbose = env_long("STBL_MAC_PREFILL_VERBOSE", 0) != 0;
+        p->verbose = (int)env_long("STBL_MAC_PREFILL_VERBOSE", 0);
+        p->ahead_min = (int)env_long("STBL_MAC_PREFILL_AHEAD", 1024);
         const char *sm = getenv("STBL_MAC_MOE_SUM");
         p->rank_sum = sm && !strcmp(sm, "rank");
         const ModelCfg &c = p->cfg;
@@ -236,6 +248,7 @@ namespace {
 // One pass's buffers: positions pos0 .. pos0 + P - 1 of the run.
 struct Bufs {
     int P = 0;
+    size_t Hoff = 0;  // H's first byte in its buffer (the expert pool's borrowed slots, or its own)
     id<MTLBuffer> H, RES, XN, XQ, XQB, SUB, SHARED, GU, MIDQ, EO, RT, IDS, W, PRE, APRE, APOST, ACOMB, FPOST, FCOMB, PICKS, front_scr,
         scores, dead, ekv, ex, exb;
     // experts' batch scratch
@@ -243,19 +256,25 @@ struct Bufs {
     id<MTLBuffer> xg, gu, midq, q0, cnt, off, yi, wt, items;
 };
 
-Bufs make_bufs(Prefill *p, int P, int qcap, bool engram) {
+// H (the residual streams), PRE (hc_pre's mix) and PICKS (the last index source's picks) carry state from one layer to
+// the next, so they hold all N positions of the run; the rest is one pass's scratch.
+Bufs make_bufs(Prefill *p, int P, int N, int qcap, bool engram, id<MTLBuffer> hbuf, size_t hoff) {
     const ModelCfg &c = p->cfg;
     Ctx *x = p->c;
     const size_t D = c.dim, H = (size_t)c.hc * D, I = c.inter, K = c.topk;
     Bufs b;
     b.P = P;
     auto A = [&](size_t bytes) { return ctx_alloc(x, std::max<size_t>(bytes, 16)); };
-    b.H = A(P * H * 4), b.RES = A(P * H * 4), b.XN = A(P * D * 4), b.XQ = A(P * D * 4), b.XQB = A(P * D * 2), b.SUB = A(P * D * 4);
+    if (hbuf)
+        b.H = hbuf, b.Hoff = hoff;
+    else
+        b.H = A((size_t)N * H * 4);
+    b.RES = A(P * H * 4), b.XN = A(P * D * 4), b.XQ = A(P * D * 4), b.XQB = A(P * D * 2), b.SUB = A(P * D * 4);
     b.SHARED = A(P * D * 4), b.GU = A(P * 2 * I * 4), b.MIDQ = A((P + 256) * I * 2), b.EO = A(P * K * D * 2), b.RT = A(kRows * K * D * 4);
     b.IDS = A(P * K * 4), b.W = A(P * K * 4);
-    b.PRE = A(P * c.hc * 4), b.APRE = A(P * c.hc * 4), b.APOST = A(P * c.hc * 4), b.ACOMB = A(P * c.hc * c.hc * 4);
+    b.PRE = A((size_t)N * c.hc * 4), b.APRE = A(P * c.hc * 4), b.APOST = A(P * c.hc * 4), b.ACOMB = A(P * c.hc * c.hc * 4);
     b.FPOST = A(P * c.hc * 4), b.FCOMB = A(P * c.hc * c.hc * 4);
-    b.PICKS = A((size_t)P * c.index_topk * 4);
+    b.PICKS = A((size_t)N * c.index_topk * 4);
     b.front_scr = A(blk_hc_front_scratch_bytes(p->bk, kRows));
     b.scores = A((size_t)kRows * c.experts * 4);
     b.qcap = qcap;
@@ -300,6 +319,7 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                                 experts::SlotOffsets::w2, experts::SlotOffsets::s2},
                                experts::kSlotBytes};
         p->t_a = p->t_read = p->t_b = 0;
+        p->g_a = p->e_a = p->g_b = 0;
         // Engram: a reader of our own for the whole run (its history the engine's up to pos0), every row read now
         std::unique_ptr<engram::RowReader> er;
         engram::Runner *eng = md.engram ? engram::runner(md.engram) : nullptr;
@@ -311,6 +331,7 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
             engram::IoOptions io;
             io.max_pos = EC, io.slots = (n + EC - 1) / EC;
             io.threads = (int)env_long("STBL_ENGRAM_THREADS", 64);
+            io.layer_major = true;  // layer by layer: the first Engram layer needs its rows of all n positions first
             std::vector<engram::TableSrc> T;
             for (int id : EL.layer_ids) T.push_back(engram::find_table(*md.ckpt, id));
             estage = ctx_alloc(cx, engram::RowReader::stage_bytes(EL, io));
@@ -321,39 +342,77 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
             er->set_history(hist);
             for (int j = 0; j < n; j += EC) eslot.push_back(er->prepare(tokens + j, pos0 + j, std::min(EC, n - j)));
         }
-        Bufs b;
         const int Pmax = std::min(p->pass_max, ((n + kRows - 1) / kRows) * kRows);
-        b = make_bufs(p, Pmax, std::min(p->rows_cap, Pmax * K), eng != nullptr);
-        const st::Tensor &emb = md.ckpt->need("embed.weight");
-        id<MTLBuffer> erow = ctx_alloc(cx, (size_t)Pmax * D * 2);
-        if (masks) KEEP = ctx_alloc(cx, (size_t)Pmax * ks + 64);
-        int greedy = -1;
-        for (int q0p = 0; q0p < n; q0p += Pmax) {  // passes
-            const int P = std::min(Pmax, n - q0p), ppos = pos0 + q0p;
-            // embedding rows (host reads), then every hc copy; pre_mix one-hot
-            for (int j = 0; j < P; j++) {
-                std::string e;
-                if (!md.ckpt->read(emb, (uint8_t *)buf_ptr(erow) + (size_t)j * D * 2, (uint64_t)tokens[q0p + j] * D * 2, D * 2, &e))
-                    throw std::runtime_error("prefill: embedding: " + e);
+        // H, the residual streams of all n positions (80 KB each), lives in slots borrowed from the expert cache while the
+        // run lasts (STBL_MAC_PREFILL_BORROW=0: its own buffer): the engine's memory stays what the cache was sized for.
+        static const bool borrow_h = env_long("STBL_MAC_PREFILL_BORROW", 1) != 0;
+        const size_t h_bytes = (size_t)n * HS * 4;
+        // On any exit (an error included): once the queue's command buffers are done, every layer's pins go (a layer's
+        // kept pins and the read-ahead's would otherwise stay) and the borrowed slots go back.
+        struct Cleanup {
+            experts::Store *x;
+            Ctx *cx;
+            int layers;
+            bool borrowed = false;
+            ~Cleanup() {
+                Step s = step_begin(cx);  // after the earlier command buffers on the one queue
+                step_wait(s);
+                for (int il = 0; il < layers; il++) experts::release(x, il);
+                if (borrowed) experts::give_back(x);
             }
-            float *pm = buf_as<float>(b.PRE);
-            for (int j = 0; j < P; j++)
-                for (int h = 0; h < c.hc; h++) pm[j * c.hc + h] = h == 0 ? 1.f : 0.f;
-            {
+        } cleanup{md.experts, cx, c.layers};
+        int64_t h_off = -1;
+        const int borrow_slots = (int)((h_bytes + experts::expert_bytes(md.experts, 0) - 1) / experts::expert_bytes(md.experts, 0));
+        if (borrow_h && experts::slots(md.experts) - borrow_slots >= 3 * E + 64 && (h_off = experts::borrow(md.experts, h_bytes)) >= 0)
+            cleanup.borrowed = true;
+        Bufs b = make_bufs(p, Pmax, n, std::min(p->rows_cap, Pmax * K), eng != nullptr, h_off >= 0 ? experts::pool(md.experts) : nil,
+                           h_off >= 0 ? (size_t)h_off : 0);
+        const st::Tensor &emb = md.ckpt->need("embed.weight");
+        if (masks) KEEP = ctx_alloc(cx, (size_t)n * ks + 64);
+        // A layer's pins stay for all its passes (released once at its end), so that each of its experts is read at most
+        // once per prompt; the next layer's experts are pinned and read ahead while this one computes. Both need about two
+        // layers' experts pinned at once; a smaller cache keeps the old protocol (pins per pass, no read-ahead).
+        const bool persist = experts::slots(md.experts) - (h_off >= 0 ? borrow_slots : 0) >= 3 * E + 64;
+        const bool ahead = persist && n >= p->ahead_min;
+        std::vector<int32_t> all_ids(E);
+        for (int i = 0; i < E; i++) all_ids[i] = i;
+        if (ahead) experts::pin_ahead(md.experts, 0, all_ids.data(), E);
+        // embedding rows (host reads), then every hc copy, a pass's rows at a time; pre_mix one-hot
+        {
+            id<MTLBuffer> erow = ctx_alloc(cx, (size_t)Pmax * D * 2);
+            for (int q0p = 0; q0p < n; q0p += Pmax) {
+                const int P = std::min(Pmax, n - q0p);
+                for (int j = 0; j < P; j++) {
+                    std::string e;
+                    if (!md.ckpt->read(emb, (uint8_t *)buf_ptr(erow) + (size_t)j * D * 2, (uint64_t)tokens[q0p + j] * D * 2, D * 2, &e))
+                        throw std::runtime_error("prefill: embedding: " + e);
+                }
                 Step s = step_begin(cx);
                 id<MTLComputeCommandEncoder> e = step_encoder(s);
                 [e setComputePipelineState:pf_pipe(p->k, "pf_embed_rows")];
                 [e setBuffer:erow offset:0 atIndex:0];
-                [e setBuffer:b.H offset:0 atIndex:1];
+                [e setBuffer:b.H offset:b.Hoff + (size_t)q0p * HS * 4 atIndex:1];
                 const uint32_t a3[4] = {(uint32_t)P, (uint32_t)c.hc, (uint32_t)D, 0};
                 [e setBytes:a3 length:16 atIndex:2];
                 [e dispatchThreads:MTLSizeMake((size_t)P * HS, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                step_commit(s);  // ordered before the layers' buffers on the one queue
+                step_wait(s);  // erow is refilled for the next pass's rows
             }
-            for (int il = 0; il < c.layers; il++) {
-                const LayerW &l = p->L[il];
-                const int ratio = ac.ratio[il];
-                const bool idx_src = ratio && has(ac.index_source, il);
+            float *pm = buf_as<float>(b.PRE);
+            for (int j = 0; j < n; j++)
+                for (int h = 0; h < c.hc; h++) pm[j * c.hc + h] = h == 0 ? 1.f : 0.f;
+        }
+        int greedy = -1;
+        std::vector<double> lv(7, 0.0);  // verbose 2: the totals at the previous layer's end
+        for (int il = 0; il < c.layers; il++) {
+            const LayerW &l = p->L[il];
+            const int ratio = ac.ratio[il];
+            const bool idx_src = ratio && has(ac.index_source, il);
+            // the next layer's experts read behind this layer's demand reads
+            if (ahead && il + 1 < c.layers) experts::pin_ahead(md.experts, il + 1, all_ids.data(), E);
+            for (int q0p = 0; q0p < n; q0p += Pmax) {  // passes, in position order
+                const int P = std::min(Pmax, n - q0p), ppos = pos0 + q0p;
+                const size_t oH = b.Hoff + (size_t)q0p * HS * 4, oPRE = (size_t)q0p * c.hc * 4, oPK = (size_t)q0p * ac.index_topk * 4,
+                             oKP = (size_t)q0p * ks;
                 const auto ta = clk::now();
                 Step s = step_begin(cx);
                 id<MTLComputeCommandEncoder> e = step_encoder(s);
@@ -377,38 +436,39 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                         g.M = jn, g.N = (c.hc + 1) * (int)D, g.K = 24 * 256, g.round_out = true;
                         pf_gemm(p->k, e, g);
                         barrier(e);
-                        EK.gate(e, b.H, (size_t)j0 * HS * 4, b.ekv, 0, p->eng_qk[li], b.dead, 0, jn, c.eps);
+                        EK.gate(e, b.H, oH + (size_t)j0 * HS * 4, b.ekv, 0, p->eng_qk[li], b.dead, 0, jn, c.eps);
                         barrier(e);
                     }
                 }
                 // dspark: the target layers' input streams of the run's last 128 positions
                 if (md.dspark && dspark::is_target(md.dspark, il)) {
                     const int first = std::max(q0p, n - 128);
-                    if (first < q0p + P) dspark::capture_rows(md.dspark, s, il, b.H, (size_t)(first - q0p) * HS * 4, pos0 + first, q0p + P - first);
+                    if (first < q0p + P) dspark::capture_rows(md.dspark, s, il, b.H, b.Hoff + (size_t)first * HS * 4, pos0 + first, q0p + P - first);
                     e = step_encoder(s);
                 }
                 // attention half, 16 rows at a time in position order
                 for (int j0 = 0; j0 < P; j0 += kRows) {
                     const int r = std::min(kRows, P - j0);
-                    blk_hc_front(p->bk, e, BB(b.H, (size_t)j0 * HS * 4), BB(b.PRE, (size_t)j0 * c.hc * 4), BB(l.afn), BB(l.asc), BB(l.abase),
-                                 BB(l.anorm), BB(b.APRE, (size_t)j0 * c.hc * 4), BB(b.APOST, (size_t)j0 * c.hc * 4),
+                    blk_hc_front(p->bk, e, BB(b.H, oH + (size_t)j0 * HS * 4), BB(b.PRE, oPRE + (size_t)j0 * c.hc * 4), BB(l.afn), BB(l.asc),
+                                 BB(l.abase), BB(l.anorm), BB(b.APRE, (size_t)j0 * c.hc * 4), BB(b.APOST, (size_t)j0 * c.hc * 4),
                                  BB(b.ACOMB, (size_t)j0 * c.hc * c.hc * 4), BB(b.XN, (size_t)j0 * D * 4), BlkBuf{}, BlkBuf{}, BB(b.front_scr), r);
                     if (ratio && !idx_src)  // this layer reads the last index source's picks of these positions
-                        copy_u32(p, e, b.PICKS, (size_t)j0 * ac.index_topk * 4, attn_picks(am), 0, (uint32_t)(r * ac.index_topk));
+                        copy_u32(p, e, b.PICKS, oPK + (size_t)j0 * ac.index_topk * 4, attn_picks(am), 0, (uint32_t)(r * ac.index_topk));
                     if (masks && idx_src && il > ac.cand_layer)
-                        copy_u32(p, e, KEEP, (size_t)j0 * ks, attn_keep(am), 0, (uint32_t)((size_t)r * ks / 4));
+                        copy_u32(p, e, KEEP, oKP + (size_t)j0 * ks, attn_keep(am), 0, (uint32_t)((size_t)r * ks / 4));
                     attn_encode(am, e, il, ppos + j0, r, b.XN, (size_t)j0 * D * 4, b.SUB, (size_t)j0 * D * 4);
                     if (masks && idx_src && il == ac.cand_layer)
-                        copy_u32(p, e, attn_keep(am), 0, KEEP, (size_t)j0 * ks, (uint32_t)((size_t)r * ks / 4));
-                    if (idx_src) copy_u32(p, e, attn_picks(am), 0, b.PICKS, (size_t)j0 * ac.index_topk * 4, (uint32_t)(r * ac.index_topk));
+                        copy_u32(p, e, attn_keep(am), 0, KEEP, oKP + (size_t)j0 * ks, (uint32_t)((size_t)r * ks / 4));
+                    if (idx_src)
+                        copy_u32(p, e, attn_picks(am), 0, b.PICKS, oPK + (size_t)j0 * ac.index_topk * 4, (uint32_t)(r * ac.index_topk));
                 }
                 // FFN half's front and the router, 16 rows at a time
                 for (int j0 = 0; j0 < P; j0 += kRows) {
                     const int r = std::min(kRows, P - j0);
-                    blk_hc_post(p->bk, e, BB(b.SUB, (size_t)j0 * D * 4), BB(b.H, (size_t)j0 * HS * 4), BB(b.APOST, (size_t)j0 * c.hc * 4),
+                    blk_hc_post(p->bk, e, BB(b.SUB, (size_t)j0 * D * 4), BB(b.H, oH + (size_t)j0 * HS * 4), BB(b.APOST, (size_t)j0 * c.hc * 4),
                                 BB(b.ACOMB, (size_t)j0 * c.hc * c.hc * 4), BB(b.RES, (size_t)j0 * HS * 4), r);
                     blk_hc_front(p->bk, e, BB(b.RES, (size_t)j0 * HS * 4), BB(b.APRE, (size_t)j0 * c.hc * 4), BB(l.ffn), BB(l.fsc), BB(l.fbase),
-                                 BB(l.fnorm), BB(b.PRE, (size_t)j0 * c.hc * 4), BB(b.FPOST, (size_t)j0 * c.hc * 4),
+                                 BB(l.fnorm), BB(b.PRE, oPRE + (size_t)j0 * c.hc * 4), BB(b.FPOST, (size_t)j0 * c.hc * 4),
                                  BB(b.FCOMB, (size_t)j0 * c.hc * c.hc * 4), BB(b.XN, (size_t)j0 * D * 4), BlkBuf{}, BB(b.XQ, (size_t)j0 * D * 4),
                                  BB(b.front_scr), r);
                     blk_router(p->bk, e, BB(b.XN, (size_t)j0 * D * 4), BB(l.gate), BB(l.bias), BB(b.scores), BB(b.IDS, (size_t)j0 * K * 4),
@@ -441,6 +501,7 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                 }
                 step_wait(s);
                 p->t_a += since(ta);
+                p->g_a += s.cb.GPUEndTime - s.cb.GPUStartTime, p->e_a += s.cpu_commit - s.cpu_t0;
                 // the layer's experts: grouped, pinned / read once, computed in batches of rows
                 const auto tr = clk::now();
                 PfExpertBatch eb = pf_group_routes(buf_as<int>(b.IDS), buf_as<float>(b.W), P, K, E);
@@ -520,26 +581,37 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                         barrier(ee);
                         blk_moe_combine_post(p->bk, ee, BB(b.RT), BB(b.IDS, (size_t)j0 * K * 4), K, BB(b.SHARED, (size_t)j0 * D * 4),
                                              BB(b.RES, (size_t)j0 * HS * 4), BB(b.FPOST, (size_t)j0 * c.hc * 4),
-                                             BB(b.FCOMB, (size_t)j0 * c.hc * c.hc * 4), BB(b.H, (size_t)j0 * HS * 4), BlkBuf{}, r, p->rank_sum, K);
+                                             BB(b.FCOMB, (size_t)j0 * c.hc * c.hc * 4), BB(b.H, oH + (size_t)j0 * HS * 4), BlkBuf{}, r, p->rank_sum, K);
                         barrier(ee);
                     }
                 }
                 const auto tb = clk::now();
                 step_wait(sb);  // the store's pins of this layer go only once the GPU is past its experts
-                experts::release(md.experts, il);
+                p->g_b += sb.cb.GPUEndTime - sb.cb.GPUStartTime;
+                if (persist)
+                    experts::keep(md.experts, il);  // kept for the layer's later passes
+                else
+                    experts::release(md.experts, il);
                 hold.clear();
                 p->t_b += since(tb);
             }
-            if (q0p + P == n) {  // the head on the last position
-                Step s = step_begin(cx);
-                id<MTLComputeCommandEncoder> e = step_encoder(s);
-                blk_hc_pre_norm(p->bk, e, BB(b.H, (size_t)(P - 1) * HS * 4), BB(b.PRE, (size_t)(P - 1) * c.hc * 4), BB(p->onorm), BB(md.acts->xn),
-                                BlkBuf{}, 1);
-                block::head(md.block, s, *md.acts, 1, true);
-                step_wait(s);
-                if (logits) memcpy(logits, buf_ptr(md.acts->logits), sizeof(float) * c.vocab);
-                greedy = buf_as<int>(md.acts->top)[0];
+            if (persist) experts::release(md.experts, il);  // the GPU is past every pass of the layer
+            if (p->verbose >= 2) {
+                const double w = since(t_run);
+                fprintf(stderr, "stbl: prefill layer %d GPU dense %.3f experts %.3f | wall %.3f dense %.3f encoding %.3f reads %.3f experts %.3f\n", il,
+                        p->g_a - lv[0], p->g_b - lv[1], w - lv[2], p->t_a - lv[3], p->e_a - lv[4], p->t_read - lv[5], p->t_b - lv[6]);
+                lv = {p->g_a, p->g_b, w, p->t_a, p->e_a, p->t_read, p->t_b};
             }
+        }
+        {  // the head on the last position
+            Step s = step_begin(cx);
+            id<MTLComputeCommandEncoder> e = step_encoder(s);
+            blk_hc_pre_norm(p->bk, e, BB(b.H, b.Hoff + (size_t)(n - 1) * HS * 4), BB(b.PRE, (size_t)(n - 1) * c.hc * 4), BB(p->onorm), BB(md.acts->xn),
+                            BlkBuf{}, 1);
+            block::head(md.block, s, *md.acts, 1, true);
+            step_wait(s);
+            if (logits) memcpy(logits, buf_ptr(md.acts->logits), sizeof(float) * c.vocab);
+            greedy = buf_as<int>(md.acts->top)[0];
         }
         if (er) {  // the engine's Engram history continues from the prompt
             eng->reader().set_history(er->history());
@@ -549,6 +621,8 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
         if (p->verbose)
             fprintf(stderr, "stbl: prefill %d positions in %.3f s (%.1f tok/s): dense %.3f s, experts' reads %.3f s, experts' compute %.3f s\n", n,
                     p->t_total, n / p->t_total, p->t_a, p->t_read, p->t_b);
+        if (p->verbose)
+            fprintf(stderr, "stbl: prefill GPU: dense %.3f s (host encoding and Engram waits %.3f s), experts %.3f s\n", p->g_a, p->e_a, p->g_b);
         return greedy;
     } catch (const std::exception &e) {
         err = e.what();

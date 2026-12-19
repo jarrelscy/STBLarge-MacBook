@@ -82,6 +82,8 @@ struct IoOptions {
     bool resident_scales = false;      // read every layer's scale table (8 B a row, ~3 GB a layer) into memory at open
     int max_pos = 16;                  // positions a prepare may carry (decode 1, verify of a draft up to 16)
     int slots = 4;                     // prepares in flight (each holds its staging until released)
+    bool layer_major = false;          // the first Engram layer's rows of every prepare before any later layer's rows (a
+                                       // layer-wise prompt pass needs a layer's rows of all its positions at once)
 };
 
 struct IoStats {
