@@ -56,25 +56,34 @@ route scale 1.5.
   - `hc_post`.
 
   The last block's `hc_pre` output is the confidence head's input (the features). Its norm is the output head's input.
-- **Draft k.** `logits = head8(act_quant(x_k))`, where head8 is the CUDA engine's FP8 copy of the BF16 output head
+- **Draft k.** `logits = head8(act_quant(x_k))` (screened, as the CUDA engine's `STBL_DS_SCREEN`, below), where head8 is the CUDA engine's FP8 copy of the BF16 output head
   (32 x 32 tiles, UE8M0, nearest even; `STBL_DS_HEAD8`'s default). Then add `bias = markov_head(embed_markov[token before
   draft k])` (BF16 [129,280 x 256] times the BF16 embedding row in FP32), and take the argmax (ties to the lower id) and
   the top two values (the margin). The confidence is `proj . [features_k, markov_embed_k]` in FP64 on the host.
 
+**The screen** (`STBL_DS_SCREEN`, default on; `STBL_DS_SCREEN_C`, default 0.1). At load the FP8 copy is quantized
+again to MXFP4 (per 32 values, UE8M0), and each row's bound `cb` of the difference is computed (Cauchy-Schwarz with the
+FP32 roundings). A draft scores every row with the MXFP4 copy (A, half the bytes). Each pick then computes exactly, from
+the FP8 copy, the rows whose window `A + B +- c cb |xq|` reaches the second-largest window bottom, and takes their argmax
+and top two. This is a window and not a proof, as in the CUDA engine. On the golden runs a pick computes a median of 11
+rows (p90 59, max 241), and the drafts are those of the unscreened head in all 45 rounds.
+
 Weights are the checkpoint's own bytes: `mtp.{0,1,2}.*`, `embed.weight`, and `head.weight` (from which the FP8 copy is
 made at load; the whole load takes 1.1 s with the shards in the page cache). Everything is **resident**, including the 3 x 128 routed experts in the CUDA cache's slot layout
-(w1 codes and scales, w3, w2; 18,800,640 bytes a slot). This is the CUDA engine's `STBL_DRAFT_RESIDENT=1`. It does not
+(the checkpoint's order, which linear's routed kernels read: the codes of w1, w2, w3, then their scales; 18,800,640
+bytes a slot). This is the CUDA engine's `STBL_DRAFT_RESIDENT=1`. It does not
 use the expert store.
 
 | Resident | Bytes |
 |---|---|
 | Routed experts (3 x 128 x 18.8 MB) | 7.22 GB |
-| Embedding copy (BF16 [129,280 x 5120]) | 1.32 GB (see requests: the block module's could be shared) |
+| Embedding | 0: the block module's table (`block::embed_buffer`); 1.32 GB with `DSPARK_OWN_EMBED=1` or no block (tests) |
 | Draft head FP8 copy + scales | 0.66 GB |
+| Its MXFP4 screening copy, scales and row bounds | 0.35 GB |
 | Dense block weights (3 x: attention 127 MB, shared expert 35 MB, router 1.3 MB, mHC 3.9 MB) | 0.50 GB |
 | Markov head + embedding (2 x 66 MB), its bias cache (66 MB) | 0.20 GB |
 | main_proj (FP8 [5120 x 15360]) | 0.08 GB |
-| **Total** (`resident_bytes`) | **9.99 GB** |
+| **Total** (`resident_bytes`) | **9.01 GB** (10.33 GB with a copy of the embedding) |
 | Activations, feature ring, windows (3 x 128 x 512) | about 20 MB |
 
 ## The protocol (protocol.h; what the engine runs)
@@ -167,30 +176,28 @@ forward order, which is how `step.mm` calls it. `draft` refuses a `pos` that is 
 ## Timings
 
 M5 Max, 40-core GPU, real weights. Other agents' GPU jobs were often running: these are medians, and they may be a few
-% high.
+% high. The products go through the linear module's kernels (`DSPARK_OWN=1`: this module's own, as below in brackets).
 
-| Piece (GPU time) | us |
+| Piece | us |
 |---|---|
-| A 5-draft `stbl_draft` on the real features (golden), host wall | **6,700 to 6,900** |
-| - flush (1 position) + 3 blocks, one command buffer | 3,700 to 3,800 GPU (encoding 70) |
-| - head + 5 chained picks, one command buffer | 2,600 GPU (2,800 wall) |
-| Draft head, FP8 662 MB, 5 rows | 1,510 (440 GB/s) |
-| One chained pick (Markov context, 66 MB bias, argmax) | 190 |
-| Per block: attention (127 MB of weights) | 450 |
-| Per block: MoE (synthetic routing: 15 distinct experts; real blocks use 5 to 8) | 610 |
+| A 5-draft `stbl_draft` on the real features (golden), host wall | **5,100** (6,700 before linear and the screen) |
+| - flush (1 position) + 3 blocks, one command buffer | 3,000 to 3,300 GPU (3,700) |
+| - head (MXFP4 screen) + 5 chained picks, one command buffer | 1,560 GPU (2,600 with the FP8 head, before linear) |
+| Draft head without the screen, FP8 662 MB, 5 rows | 1,320 to 1,500 |
+| One chained pick (Markov context, 66 MB bias, screen or argmax) | 150 to 190 |
+| Per block: attention (127 MB of weights) | 445 (450) |
+| Per block: wq_b, wo_b, wo_a (42, 42, 33.5 MB) | 61, 66, 54 (88, 90, 76) |
+| Per block: MoE (synthetic routing: 15 distinct experts; real blocks use 5 to 8) | 506 (613) |
 | Per block: hc_mixes (two a block) | 15 |
-| Flush of 2 positions (main_proj 79 MB + 3 x wkv) | 260 |
-| First draft after load (warmed at load) | 19,000 |
+| First draft after load (warmed at load) | 11,000 to 19,000 |
 
-`stbl_draft_auto` with run.py's prior (a = 0.1 s, s = 0.025 s) on synthetic weights takes 6.4 to 7.3 ms. The head and
+`stbl_draft_auto` with run.py's prior (a = 0.1 s, s = 0.025 s) on synthetic weights takes about 5.5 ms. The head and
 picks 0 and 1 go in one command buffer and the rest in a second one only when the rule reaches draft 2.
 
 The CUDA engine on the Spark costs about 22 ms a round (run.py's `draft_avg` prior); the engine's budget here is 8 ms.
 
 ## Not done
 
-- The CUDA engine's MXFP4 screen of the draft head (`STBL_DS_SCREEN`: score with an MXFP4 copy, then rows near the top
-  two exactly). It would read about half of the head's 662 MB, saving about 0.6 ms a draft.
 - A device-side Markov bias cache. The CUDA engine's `STBL_DS_MK_CACHE` keeps the bias of the last 128 context tokens.
   With the picks chained on the GPU the context token is not on the host, so the bias is always computed (66 MB, about
   0.11 ms a pick). The host cache remains for `markov_bias()` only.
@@ -211,14 +218,14 @@ The CUDA engine on the Spark costs about 22 ms a round (run.py's `draft_avg` pri
     no extra flush is needed.
   - For `STBL_DRAFT_EXT`, pass n = 7 to `draft` when the last round kept its whole block (`RoundEnd::ext_next` logic in
     protocol.h).
-  - The drafter's resident bytes (9.99 GB) go into the cache sizing.
-- **block**: expose the BF16 embedding table's buffer (`[vocab][dim]`). The drafter would then use it instead of its own
-  1.32 GB copy (`Drafter` takes any buffer; a one-line change in `dspark.mm`).
+  - The drafter's resident bytes (9.01 GB with block's embedding) go into the cache sizing. `resident_bytes` reports them.
+- **block**: done. `embed_buffer` is used by `dspark::load` (block loads first).
 - **prefill**: at layers 37 to 39 of a layer-wise prefill, call `dspark::capture_rows` with the input streams of the
   pass's last <= 128 positions, then `dspark::forwarded(pos0, n)`.
-- **linear**: all of the drafter's dense FP8 / BF16 products go through `Drafter::Impl::gemv` / `linear` in
-  `drafter.mm` (position-specialized kernels at about 450 GB/s for 1 to 8 rows). The routed FP4 experts are
-  `expert_gate_up` / `expert_down` (grouped by expert). Either can be swapped for the linear module's kernels.
+- **linear**: done. `gemv`, `gemv_grouped` (wo_a), `shared_gate_up`, `routed_encode` (resident slots, all hits), and
+  the FP4 `gemv` of the screen. The draft head's FP8 shape (129,280 x 5,120, 5 rows) runs at about 450 to 500 GB/s against
+  690 for wq_b. A configuration tuned for it would save about 0.3 ms a draft without the screen; with the screen, the
+  same holds for the FP4 copy's shape. `prepare()` does not build the FP4 head shape.
 - **ref**: the golden files made the real-weight test possible. A note for other users: `run.npz`'s `streams` are each
   layer's *output*, so the input of layer l is entry l - 1. More spec calls with their stages (only the first two decode
   steps' are recorded) would let the test compare every stage of every block on real data.
