@@ -1,0 +1,818 @@
+// Tests of stbl/mac/attn against the CPU reference (ref.h, from the official model.py / kernel.py).
+//   test_attn unit     every piece at the model's shapes on synthetic data
+//   test_attn layers   a stack of 6 layers of every kind (ratio 0 / 2 / 1, kv and index sources, candidate blocks) over
+//                      hundreds of positions, decode and verify rows with rollback
+//   test_attn real     layer 1 of the checkpoint (when its shard is complete) against the reference
+//   test_attn bench    µs per layer at decode, contexts 1K / 8K / 32K
+#include "attn.h"
+#include "attn_internal.h"
+#include "ref.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <map>
+#include <numeric>
+#include <random>
+#include <string>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static int g_fail = 0;
+#define CHECK(cond, ...)                         \
+    do {                                         \
+        if (!(cond)) {                           \
+            printf("  FAIL: " __VA_ARGS__);      \
+            printf("\n");                        \
+            g_fail++;                            \
+        }                                        \
+    } while (0)
+
+static id<MTLDevice> g_dev;
+static id<MTLCommandQueue> g_q;
+
+// ---- helpers -----------------------------------------------------------------------------------------------------------
+
+struct Rng {
+    uint64_t s;
+    explicit Rng(uint64_t seed) : s(seed * 0x9E3779B97F4A7C15ull + 1) {}
+    uint64_t next() {
+        s ^= s << 13, s ^= s >> 7, s ^= s << 17;
+        return s;
+    }
+    float uni() { return (float)((next() >> 11) * (1.0 / 9007199254740992.0)); }
+    float normal() {
+        const float u1 = std::max(uni(), 1e-12f), u2 = uni();
+        return std::sqrt(-2.0f * std::log(u1)) * std::cos(6.2831853f * u2);
+    }
+};
+
+static uint16_t bf16_bits(float x) {
+    const float r = ref::bf16(x);
+    uint32_t u;
+    memcpy(&u, &r, 4);
+    return (uint16_t)(u >> 16);
+}
+static float bf16_val(uint16_t h) {
+    uint32_t u = (uint32_t)h << 16;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+static id<MTLBuffer> newbuf(size_t bytes) {
+    id<MTLBuffer> b = [g_dev newBufferWithLength:std::max(bytes, (size_t)16) options:MTLResourceStorageModeShared];
+    memset([b contents], 0, [b length]);
+    return b;
+}
+template <class T>
+static id<MTLBuffer> upload(const std::vector<T> &v) {
+    id<MTLBuffer> b = newbuf(v.size() * sizeof(T));
+    memcpy([b contents], v.data(), v.size() * sizeof(T));
+    return b;
+}
+template <class F>
+static double run_gpu(F f) {  // one command buffer; GPU ms
+    id<MTLCommandBuffer> cb = [g_q commandBuffer];
+    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+    f(e);
+    [e endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) {
+        printf("  command buffer failed: %s\n", [[cb.error localizedDescription] UTF8String]);
+        g_fail++;
+    }
+    return (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
+}
+static double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+// relative L2 error and the share of elements that differ (bf16 values)
+struct Cmp {
+    double rel = 0, maxabs = 0;
+    size_t ndiff = 0, n = 0;
+};
+static Cmp compare(const float *a, const float *b, size_t n) {
+    double num = 0, den = 0;
+    Cmp c;
+    c.n = n;
+    for (size_t i = 0; i < n; i++) {
+        const double d = (double)a[i] - b[i];
+        num += d * d, den += (double)b[i] * b[i];
+        c.maxabs = std::max(c.maxabs, std::fabs(d));
+        if (a[i] != b[i]) c.ndiff++;
+    }
+    c.rel = den > 0 ? std::sqrt(num / den) : std::sqrt(num);
+    return c;
+}
+
+// ---- synthetic weights in the checkpoint's formats -------------------------------------------------------------------
+
+struct Gen {
+    uint8_t lut[4096];  // E4M3 codes of N(0, 1) samples
+    Gen() {
+        Rng r(7);
+        for (int i = 0; i < 4096; i++) {
+            const float v = ref::e4m3_round(std::min(std::max(r.normal() * 2.0f, -448.f), 448.f));
+            // encode v as E4M3
+            uint8_t best = 0;
+            for (int b = 0; b < 256; b++)
+                if ((b & 0x7f) != 0x7f && ref::e4m3_value((uint8_t)b) == v) { best = (uint8_t)b; break; }
+            lut[i] = best;
+        }
+    }
+};
+static Gen *g_gen;
+
+static AttnTensor tensor(id<MTLBuffer> b, AttnDType dt) { return AttnTensor{b, 0, dt}; }
+
+// FP8 [rows][k] with UE8M0 scales so that W x has about unit size for unit x
+static void gen_fp8(Rng &r, int rows, int k, AttnTensor &w, AttnTensor &s, float gain = 1.0f) {
+    id<MTLBuffer> wb = newbuf((size_t)rows * k);
+    uint8_t *p = (uint8_t *)[wb contents];
+    for (size_t i = 0; i < (size_t)rows * k; i += 8) {
+        uint64_t v = r.next();
+        for (int t = 0; t < 8 && i + t < (size_t)rows * k; t++) p[i + t] = g_gen->lut[(v >> (8 * t)) & 4095];
+    }
+    const int kb = k / 32, rb = (rows + 31) / 32;
+    id<MTLBuffer> sb = newbuf((size_t)rb * kb);
+    uint8_t *q = (uint8_t *)[sb contents];
+    const int base = 127 - 1 - (int)std::lround(std::log2(std::sqrt((double)k) / gain));
+    for (int i = 0; i < rb * kb; i++) q[i] = (uint8_t)(base + (int)(r.next() % 3) - 1);
+    w = tensor(wb, ATTN_FP8), s = tensor(sb, ATTN_E8M0);
+}
+static AttnTensor gen_bf16(Rng &r, size_t n, float scale, float mean = 0.0f) {
+    std::vector<uint16_t> v(n);
+    for (auto &x : v) x = bf16_bits(mean + scale * r.normal());
+    return tensor(upload(v), ATTN_BF16);
+}
+static AttnTensor gen_f32(Rng &r, size_t n, float lo, float hi) {
+    std::vector<float> v(n);
+    for (auto &x : v) x = lo + (hi - lo) * r.uni();
+    return tensor(upload(v), ATTN_F32);
+}
+
+static ref::W ref_fp8(const AttnTensor &w, const AttnTensor &s, int rows, int k) {
+    return ref::dequant_fp8((const uint8_t *)[w.buf contents] + w.off, (const uint8_t *)[s.buf contents] + s.off, rows, k);
+}
+static ref::W ref_dense(const AttnTensor &w, int rows, int k) {
+    if (w.dt == ATTN_BF16) return ref::from_bf16((const uint16_t *)((const uint8_t *)[w.buf contents] + w.off), rows, k);
+    return ref::from_f32((const float *)((const uint8_t *)[w.buf contents] + w.off), rows, k);
+}
+static std::vector<float> ref_vec(const AttnTensor &w, int n) {
+    if (w.dt == ATTN_BF16) return ref::vec_bf16((const uint16_t *)((const uint8_t *)[w.buf contents] + w.off), n);
+    const float *p = (const float *)((const uint8_t *)[w.buf contents] + w.off);
+    return std::vector<float>(p, p + n);
+}
+
+static AttnLayerWeights gen_layer(const AttnConfig &c, int il, uint64_t seed) {
+    Rng r(seed);
+    AttnLayerWeights w;
+    const int hd = c.head_dim, qd = c.heads * hd, lo = c.o_groups * c.o_rank;
+    gen_fp8(r, c.q_rank, c.hidden, w.wq_a, w.wq_a_s);
+    gen_fp8(r, qd, c.q_rank, w.wq_b, w.wq_b_s);
+    gen_fp8(r, hd, c.hidden, w.wkv, w.wkv_s);
+    gen_fp8(r, lo, qd / c.o_groups, w.wo_a, w.wo_a_s);
+    gen_fp8(r, c.hidden, lo, w.wo_b, w.wo_b_s);
+    w.q_norm = gen_bf16(r, c.q_rank, 0.2f, 1.0f);
+    w.kv_norm = gen_bf16(r, hd, 0.2f, 1.0f);
+    w.sinks = gen_f32(r, c.heads, -1.0f, 2.0f);
+    const bool kv = std::count(c.kv_source.begin(), c.kv_source.end(), il) > 0;
+    const bool idx = c.ratio[il] && std::count(c.index_source.begin(), c.index_source.end(), il) > 0;
+    if (kv) {
+        w.c_wkv = gen_bf16(r, (size_t)hd * c.hidden, 1.0f / std::sqrt((float)c.hidden));
+        if (c.ratio[il] > 1) w.c_wgate = gen_bf16(r, (size_t)hd * c.hidden, 2.0f / std::sqrt((float)c.hidden));
+        w.c_norm = gen_bf16(r, hd, 0.2f, 1.0f);
+        w.i_wk = gen_bf16(r, (size_t)c.idx_dim * hd, 1.0f / std::sqrt((float)hd));
+        w.i_k_norm = gen_bf16(r, c.idx_dim, 0.2f, 1.0f);
+    }
+    if (idx) {
+        gen_fp8(r, c.idx_heads * c.idx_dim, c.q_rank, w.i_wq_b, w.i_wq_b_s);
+        w.i_proj = gen_bf16(r, (size_t)c.idx_heads * c.hidden, 4.0f / std::sqrt((float)c.hidden));
+    }
+    return w;
+}
+
+static ref::LayerW *ref_layer(const AttnConfig &c, int il, const AttnLayerWeights &w) {
+    auto *l = new ref::LayerW();
+    const int hd = c.head_dim, qd = c.heads * hd, lo = c.o_groups * c.o_rank;
+    l->wq_a = ref_fp8(w.wq_a, w.wq_a_s, c.q_rank, c.hidden);
+    l->wq_b = ref_fp8(w.wq_b, w.wq_b_s, qd, c.q_rank);
+    l->wkv = ref_fp8(w.wkv, w.wkv_s, hd, c.hidden);
+    l->wo_a = ref_fp8(w.wo_a, w.wo_a_s, lo, qd / c.o_groups);
+    l->wo_b = ref_fp8(w.wo_b, w.wo_b_s, c.hidden, lo);
+    l->q_norm = ref_vec(w.q_norm, c.q_rank);
+    l->kv_norm = ref_vec(w.kv_norm, hd);
+    l->sinks = ref_vec(w.sinks, c.heads);
+    if (w.c_wkv.buf) {
+        l->c_wkv = ref_dense(w.c_wkv, hd, c.hidden);
+        if (w.c_wgate.buf) l->c_wgate = ref_dense(w.c_wgate, hd, c.hidden);
+        l->c_norm = ref_vec(w.c_norm, hd);
+        l->i_wk = ref_dense(w.i_wk, c.idx_dim, hd);
+        l->i_k_norm = ref_vec(w.i_k_norm, c.idx_dim);
+    }
+    if (w.i_wq_b.buf) {
+        l->i_wq_b = ref_fp8(w.i_wq_b, w.i_wq_b_s, c.idx_heads * c.idx_dim, c.q_rank);
+        l->i_proj = ref_dense(w.i_proj, c.idx_heads, c.hidden);
+    }
+    return l;
+}
+
+static ref::Cfg ref_cfg(const AttnConfig &c) {
+    ref::Cfg r;
+    r.hidden = c.hidden, r.heads = c.heads, r.head_dim = c.head_dim, r.rope = c.rope, r.q_rank = c.q_rank;
+    r.o_rank = c.o_rank, r.o_groups = c.o_groups, r.window = c.window, r.eps = c.eps;
+    r.ratio = c.ratio, r.kv_source = c.kv_source, r.index_source = c.index_source;
+    r.idx_heads = c.idx_heads, r.idx_dim = c.idx_dim, r.index_topk = c.index_topk;
+    r.cand_layer = c.cand_layer, r.cand_blocks = c.cand_blocks, r.cand_block = c.cand_block;
+    r.rope_theta = c.rope_theta, r.comp_rope_theta = c.comp_rope_theta, r.yarn_orig = c.yarn_orig;
+    r.yarn_factor = c.yarn_factor, r.beta_fast = c.beta_fast, r.beta_slow = c.beta_slow;
+    return r;
+}
+
+static std::vector<float> rand_bf16_vec(Rng &r, size_t n, float scale = 1.0f) {
+    std::vector<float> v(n);
+    for (auto &x : v) x = ref::bf16(scale * r.normal());
+    return v;
+}
+
+// ---- unit tests ----------------------------------------------------------------------------------------------------------
+
+static void test_unit() {
+    printf("== unit: pieces at the model's shapes\n");
+    AttnConfig c = attn_config_default();
+    const int ctx = 131072 + 64;
+    AttnModule *m = attn_create(g_dev, c, ctx);
+    Rng r(11);
+
+    {  // act_quant FP8 per 32: deterministic arithmetic, every value must match
+        const int n = 16 * 5120;
+        std::vector<float> x(n);
+        for (int i = 0; i < n; i++) x[i] = ref::bf16(r.normal() * std::exp2((float)((i / 32) % 40 - 20)));
+        id<MTLBuffer> bx = upload(x), by = newbuf(n * 4);
+        run_gpu([&](id<MTLComputeCommandEncoder> e) { attn_act_quant_fp8(m, e, {bx, 0}, {by, 0}, n); });
+        ref::act_quant_fp8(x.data(), n);
+        const Cmp cm = compare((float *)[by contents], x.data(), n);
+        printf("  act_quant_fp8 [16][5120]: %zu of %zu differ\n", cm.ndiff, cm.n);
+        CHECK(cm.ndiff == 0, "act_quant_fp8 differs");
+    }
+    {  // projections: FP8 (n = 1, 5, 16), grouped wo_a, BF16, F32; outputs not rounded: FP32 sums against FP64
+        struct Case { const char *name; int rows, k, groups, n; AttnDType dt; };
+        const Case cases[] = {{"wq_b fp8 n=1", 32768, 1280, 1, 1, ATTN_FP8}, {"wq_a fp8 n=5", 1280, 5120, 1, 5, ATTN_FP8},
+                              {"wo_b fp8 n=16", 5120, 8192, 1, 16, ATTN_FP8}, {"wo_a fp8 grouped n=3", 8192, 4096, 8, 3, ATTN_FP8},
+                              {"weights_proj bf16 n=4", 32, 5120, 1, 4, ATTN_BF16}, {"compressor f32 n=2", 512, 5120, 1, 2, ATTN_F32}};
+        for (const Case &cs : cases) {
+            AttnTensor w, s;
+            const int kin = cs.k * cs.groups;
+            if (cs.dt == ATTN_FP8) gen_fp8(r, cs.rows, cs.k, w, s);
+            else if (cs.dt == ATTN_BF16) w = gen_bf16(r, (size_t)cs.rows * cs.k, 0.02f);
+            else w = gen_f32(r, (size_t)cs.rows * cs.k, -0.02f, 0.02f);
+            std::vector<float> x = rand_bf16_vec(r, (size_t)cs.n * kin);
+            if (cs.dt == ATTN_FP8) ref::act_quant_fp8(x.data(), (int)x.size());
+            id<MTLBuffer> bx = upload(x), by = newbuf((size_t)cs.n * cs.rows * 4);
+            run_gpu([&](id<MTLComputeCommandEncoder> e) {
+                attn_linear(m, e, w, s, cs.rows, cs.k, cs.groups, {bx, 0}, kin, {by, 0}, cs.rows, cs.n, false);
+            });
+            const ref::W rw = cs.dt == ATTN_FP8 ? ref_fp8(w, s, cs.rows, cs.k) : ref_dense(w, cs.rows, cs.k);
+            double worst = 0;
+            const float *y = (const float *)[by contents];
+            const int rpg = cs.rows / cs.groups;
+            for (int j = 0; j < cs.n; j++) {
+                std::vector<double> want(cs.rows);
+                double den = 0, num = 0;
+                for (int i = 0; i < cs.rows; i++) {
+                    const float *xr = x.data() + (size_t)j * kin + (size_t)(i / rpg) * cs.k;
+                    double a = 0;
+                    for (int t = 0; t < cs.k; t++) a += (double)rw.v[(size_t)i * cs.k + t] * xr[t];
+                    num += (a - y[(size_t)j * cs.rows + i]) * (a - y[(size_t)j * cs.rows + i]), den += a * a;
+                }
+                worst = std::max(worst, std::sqrt(num / den));
+            }
+            printf("  linear %-24s rel err %.2e\n", cs.name, worst);
+            CHECK(worst < 1e-5, "linear %s", cs.name);
+        }
+    }
+    {  // RMSNorm
+        const int n = 4, dim = 1280;
+        std::vector<float> x = rand_bf16_vec(r, n * dim, 3.0f);
+        AttnTensor w = gen_bf16(r, dim, 0.2f, 1.0f);
+        id<MTLBuffer> bx = upload(x), by = newbuf(n * dim * 4);
+        run_gpu([&](id<MTLComputeCommandEncoder> e) { attn_rms_norm(m, e, bx, by, w, dim, n, 0, 0); });
+        std::vector<float> want;
+        for (int j = 0; j < n; j++) {
+            auto y = ref::rms_norm(x.data() + j * dim, ref_vec(w, dim), dim, 1e-20);
+            want.insert(want.end(), y.begin(), y.end());
+        }
+        const Cmp cm = compare((float *)[by contents], want.data(), want.size());
+        printf("  rms_norm [4][1280]: %zu of %zu differ (bf16), rel %.2e\n", cm.ndiff, cm.n, cm.rel);
+        CHECK(cm.rel < 2e-3 && cm.ndiff * 100 < cm.n, "rms_norm");
+    }
+    {  // RoPE + quantization + stores, at positions near 0, 70K and 131K (both tables)
+        struct Case { const char *name; int heads, width, qmode, smode, ratio_table, shift, inverse, cratio; };
+        const Case cases[] = {{"q (64x512, none)", 64, 512, ATTN_QM_NONE, ATTN_ST_INPLACE, 1, 0, 0, 0},
+                              {"kv (fp8, ring)", 1, 512, ATTN_QM_FP8, ATTN_ST_RING, 0, 0, 0, 0},
+                              {"index q (32x128, fp4/32)", 32, 128, ATTN_QM_FP4_32, ATTN_ST_INPLACE, 1, 0, 0, 0},
+                              {"latent (fp4/16 e4m3, comp r2)", 1, 512, ATTN_QM_FP4_16, ATTN_ST_COMP, 1, -1, 0, 2},
+                              {"index key (fp4/32, comp r1)", 1, 128, ATTN_QM_FP4_32, ATTN_ST_COMP, 1, 0, 0, 1},
+                              {"o (inverse, fp8)", 64, 512, ATTN_QM_FP8, ATTN_ST_INPLACE, 0, 0, 1, 0}};
+        for (const Case &cs : cases)
+            for (int pos0 : {0, 70001, 131060}) {
+                const int n = 4, wd = cs.heads * cs.width;
+                std::vector<float> x = rand_bf16_vec(r, (size_t)n * wd, 2.0f);
+                id<MTLBuffer> bx = upload(x);
+                id<MTLBuffer> cache = cs.smode == ATTN_ST_INPLACE ? nil : newbuf((size_t)(ctx + 1) * cs.width * 2);
+                int ring = 0;
+                (void)attn_window_cache(m, 0, &ring);
+                run_gpu([&](id<MTLComputeCommandEncoder> e) {
+                    attn_rope_quant(m, e, bx, cs.ratio_table, cs.heads, cs.width, pos0, cs.shift, cs.inverse, cs.qmode, cs.smode,
+                                    cache, cs.cratio, cs.width, n);
+                });
+                size_t diff = 0, tot = 0, big = 0;
+                for (int j = 0; j < n; j++) {
+                    const int pos = pos0 + j;
+                    if (cs.smode == ATTN_ST_COMP && (pos + 1) % cs.cratio) continue;
+                    const auto fc = cs.ratio_table ? ref::freqs_cis(64, pos + cs.shift, c.yarn_orig, c.comp_rope_theta, c.yarn_factor, c.beta_fast, c.beta_slow)
+                                                   : ref::freqs_cis(64, pos + cs.shift, 0, c.rope_theta, 1, 0, 0);
+                    std::vector<float> v(x.begin() + (size_t)j * wd, x.begin() + (size_t)(j + 1) * wd);
+                    for (int h = 0; h < cs.heads; h++) ref::rotary(v.data() + h * cs.width + cs.width - 64, fc, 64, cs.inverse);
+                    if (cs.qmode == ATTN_QM_FP8) ref::act_quant_fp8(v.data(), wd);
+                    if (cs.qmode == ATTN_QM_FP4_32) ref::fp4_act_quant(v.data(), wd, 32, false);
+                    if (cs.qmode == ATTN_QM_FP4_16) ref::fp4_act_quant(v.data(), wd, 16, true);
+                    for (int i = 0; i < wd; i++) {
+                        float g;
+                        if (cs.smode == ATTN_ST_INPLACE) g = ((float *)[bx contents])[(size_t)j * wd + i];
+                        else if (cs.smode == ATTN_ST_RING) g = bf16_val(((uint16_t *)[cache contents])[(size_t)(pos % ring) * cs.width + i]);
+                        else g = bf16_val(((uint16_t *)[cache contents])[(size_t)(pos / cs.cratio) * cs.width + i]);
+                        tot++;
+                        if (g != v[i]) {
+                            diff++;
+                            if (std::fabs(g - v[i]) > std::fabs(v[i]) * (1.0 / 128) * 1.01 && std::fabs(g - v[i]) > 1e-30) big++;
+                        }
+                    }
+                }
+                printf("  rope_quant %-30s pos %6d: %zu of %zu differ, %zu by more than 1 bf16 ulp\n", cs.name, pos0, diff, tot, big);
+                CHECK(diff * 1000 <= tot, "rope_quant %s", cs.name);
+            }
+    }
+    {  // indexer scores at 32K keys (ratio 1) and 20K (ratio 2), 3 rows
+        for (int ratio : {1, 2}) {
+            const int n = 3, pos0 = ratio == 1 ? 32760 : 40000;
+            const int nk = (pos0 + n) / ratio;
+            std::vector<float> q = rand_bf16_vec(r, (size_t)n * 32 * 128);
+            ref::fp4_act_quant(q.data(), (int)q.size(), 32, false);
+            std::vector<float> kf = rand_bf16_vec(r, (size_t)nk * 128);
+            ref::fp4_act_quant(kf.data(), (int)kf.size(), 32, false);
+            std::vector<uint16_t> kb(kf.size());
+            for (size_t i = 0; i < kf.size(); i++) kb[i] = bf16_bits(kf[i]);
+            std::vector<float> w = rand_bf16_vec(r, (size_t)n * 32, 4.0f);
+            id<MTLBuffer> bq = upload(q), bk = upload(kb), bw = upload(w);
+            const size_t ss = nk + 8;
+            id<MTLBuffer> bs = newbuf((size_t)n * ss * 4);
+            run_gpu([&](id<MTLComputeCommandEncoder> e) { attn_index_score(m, e, bq, bk, bw, bs, ss, pos0, ratio, n); });
+            size_t diff = 0, tot = 0;
+            for (int j = 0; j < n; j++) {
+                const int len = (pos0 + j + 1) / ratio;
+                for (int t = 0; t < len; t++) {
+                    double s = 0;
+                    for (int h = 0; h < 32; h++) {
+                        double a = 0;
+                        for (int i = 0; i < 128; i++) a += (double)q[((size_t)j * 32 + h) * 128 + i] * kf[(size_t)t * 128 + i];
+                        const float wh = ref::bf16(w[j * 32 + h] / 64.0f);
+                        s += ref::bf16(std::max(ref::bf16((float)a), 0.f) * wh);
+                    }
+                    const float want = ref::bf16((float)s), got = ((float *)[bs contents])[(size_t)j * ss + t];
+                    tot++;
+                    if (want != got) diff++;
+                }
+            }
+            printf("  index_score ratio %d, %d keys x 3 rows: %zu of %zu differ (bf16 rounding of FP32 vs FP64 sums)\n", ratio, nk, diff, tot);
+            CHECK(diff * 1000 <= tot, "index_score");
+        }
+    }
+    {  // top-k (512 of up to 131K, ties: lowest index) and candidate blocks (2048 of 8), real sizes, against std::sort
+        for (int pos0 : {300, 20000, 131000}) {
+            const int n = 4, ratio = 1;
+            const int len = pos0 + n;
+            const size_t ss = len + 8;
+            std::vector<float> s((size_t)n * ss);
+            for (auto &v : s) v = ref::bf16(r.normal() * 0.05f);  // bf16: many ties
+            id<MTLBuffer> bs = upload(s);
+            const size_t ks = len / 8 + 16;
+            id<MTLBuffer> keep = newbuf((size_t)n * ks), pk1 = newbuf((size_t)n * 512 * 4), pk2 = newbuf((size_t)n * 512 * 4);
+            run_gpu([&](id<MTLComputeCommandEncoder> e) {
+                attn_cand_blocks(m, e, bs, ss, keep, ks, pos0, ratio, n);
+                attn_index_topk(m, e, bs, ss, keep, ks, false, pk1, 512, pos0, ratio, n);
+                attn_index_topk(m, e, bs, ss, keep, ks, true, pk2, 512, pos0, ratio, n);
+            });
+            int bad_topk = 0, bad_keep = 0, bad_masked = 0;
+            for (int j = 0; j < n; j++) {
+                const int nj = (pos0 + j + 1) / ratio;
+                std::vector<float> sj(s.begin() + (size_t)j * ss, s.begin() + (size_t)j * ss + nj);
+                const auto want = ref::topk_sorted(sj, 512);
+                const int *got = (const int *)[pk1 contents] + j * 512;
+                for (size_t i = 0; i < want.size(); i++) bad_topk += got[i] != want[i];
+                const auto cand = ref::select_candidate_blocks(sj, nj, 2048, 8);
+                const uint8_t *kp = (const uint8_t *)[keep contents] + j * ks;
+                for (int t = 0; t < nj; t++) bad_keep += (kp[t / 8] != 0) != (cand[t] != 0);
+                for (int t = 0; t < nj; t++) if (!cand[t]) sj[t] = -INFINITY;
+                const auto want2 = ref::topk_sorted(sj, 512);
+                const int *got2 = (const int *)[pk2 contents] + j * 512;
+                for (size_t i = 0; i < want2.size(); i++) bad_masked += got2[i] != want2[i];
+            }
+            printf("  topk / candidates, %d scores: picks %d wrong, candidate keep %d wrong, masked picks %d wrong\n", len, bad_topk,
+                   bad_keep, bad_masked);
+            CHECK(bad_topk == 0 && bad_keep == 0 && bad_masked == 0, "topk / candidates");
+        }
+    }
+    {  // sparse attention: 64 heads x 512, window 128 + 512 picks (ratio 1 at pos 5000) and window only (pos 60)
+        for (int pos0 : {60, 5000}) {
+            const int n = 3, ratio = pos0 > 100 ? 1 : 0, ring = 256;
+            std::vector<float> q = rand_bf16_vec(r, (size_t)n * 64 * 512, 1.5f);
+            std::vector<float> winf((size_t)ring * 512), compf((size_t)(pos0 + n + 1) * 512);
+            for (auto &v : winf) v = ref::bf16(r.normal());
+            for (auto &v : compf) v = ref::bf16(r.normal());
+            std::vector<uint16_t> winb(winf.size()), compb(compf.size());
+            for (size_t i = 0; i < winf.size(); i++) winb[i] = bf16_bits(winf[i]);
+            for (size_t i = 0; i < compf.size(); i++) compb[i] = bf16_bits(compf[i]);
+            std::vector<int> picks((size_t)n * 512);
+            for (int j = 0; j < n; j++) {  // 512 distinct sorted rows below (pos + 1)
+                std::vector<int> all(pos0 + j + 1);
+                std::iota(all.begin(), all.end(), 0);
+                for (int i = 0; i < 512 && i < (int)all.size(); i++) std::swap(all[i], all[i + r.next() % (all.size() - i)]);
+                std::sort(all.begin(), all.begin() + std::min<size_t>(512, all.size()));
+                for (int i = 0; i < 512 && i < (int)all.size(); i++) picks[(size_t)j * 512 + i] = all[i];
+            }
+            AttnTensor sinks = gen_f32(r, 64, -1, 2);
+            id<MTLBuffer> bq = upload(q), bw = upload(winb), bc = upload(compb), bp = upload(picks), bo = newbuf((size_t)n * 64 * 512 * 4);
+            run_gpu([&](id<MTLComputeCommandEncoder> e) { attn_sparse(m, e, bq, bw, bc, bp, sinks, bo, pos0, ratio, n); });
+            double worst = 0;
+            size_t diff = 0;
+            const auto sk = ref_vec(sinks, 64);
+            for (int j = 0; j < n; j++) {
+                const int pos = pos0 + j;
+                std::vector<const float *> rows;
+                for (int p = std::max(0, pos - 127); p <= pos; p++) rows.push_back(winf.data() + (size_t)(p % ring) * 512);
+                if (ratio)
+                    for (int i = 0; i < std::min(512, (pos + 1) / ratio); i++) rows.push_back(compf.data() + (size_t)picks[(size_t)j * 512 + i] * 512);
+                const auto want = ref::sparse_attn(q.data() + (size_t)j * 64 * 512, 64, 512, rows, sk.data(), 1.0 / std::sqrt(512.0));
+                const Cmp cm = compare((float *)[bo contents] + (size_t)j * 64 * 512, want.data(), want.size());
+                worst = std::max(worst, cm.rel), diff += cm.ndiff;
+            }
+            printf("  sparse_attn pos %d (%s): rel err %.2e, %zu of %d values differ\n", pos0, ratio ? "window + 512 picks" : "window",
+                   worst, diff, n * 64 * 512);
+            CHECK(worst < 2e-4, "sparse_attn");
+        }
+    }
+    attn_destroy(m);
+}
+
+// ---- the layer stack: decode and verify rows with rollback, against the reference ----------------------------------------
+
+struct StackResult { double worst = 0, sum = 0; int count = 0; };
+
+static void run_stack(const AttnConfig &c, const std::vector<AttnLayerWeights> &W, int positions, uint64_t seed,
+                      const std::vector<float> *xscale, const char *title, double tol) {
+    const int L = c.layers, H = c.hidden;
+    const int ctx = positions + 64;
+    AttnModule *m = attn_create(g_dev, c, ctx);
+    std::vector<ref::LayerW *> rw(L, nullptr);
+    for (int il = 0; il < L; il++)
+        if (W[il].wq_a.buf) attn_set_layer(m, il, W[il]), rw[il] = ref_layer(c, il, W[il]);
+    ref::Model ref(ref_cfg(c), ctx, rw), ref32(ref_cfg(c), ctx, rw);
+    std::vector<StackResult> res32(L);
+    Rng r(seed);
+    auto gen_x = [&](float *dst) {
+        for (int i = 0; i < H; i++) dst[i] = ref::bf16(r.normal() * (xscale ? (*xscale)[i] : 1.0f));
+    };
+    // the true inputs X[pos][layer]
+    std::vector<float> X((size_t)positions * L * H);
+    for (int p = 0; p < positions; p++)
+        for (int il = 0; il < L; il++) gen_x(&X[((size_t)p * L + il) * H]);
+    const int R = c.max_rows;
+    id<MTLBuffer> bx = newbuf((size_t)L * R * H * 4), bo = newbuf((size_t)L * R * H * 4);
+    std::vector<StackResult> res(L);
+    size_t cache_diff[3] = {}, cache_n[3] = {};
+    int pos = 0, steps = 0, rolled = 0;
+    const int sched[] = {1, 1, 3, 1, 8, 2, 16, 1, 5, 4, 1, 12, 7, 1, 16, 3};
+    double tgpu = 0, tref = 0;
+    while (pos < positions) {
+        int n = std::min(sched[steps % 16], positions - pos);
+        n = std::min(n, R);
+        // accept k of n rows; the rest get other inputs (a rejected draft)
+        const int k = (n == 1 || steps % 3 == 0) ? n : 1 + (int)(r.next() % n);
+        float *xp = (float *)[bx contents];
+        for (int il = 0; il < L; il++)
+            for (int j = 0; j < n; j++) {
+                float *dst = xp + ((size_t)il * R + j) * H;
+                if (j < k) memcpy(dst, &X[((size_t)(pos + j) * L + il) * H], H * 4);
+                else gen_x(dst);
+            }
+        const double t0 = now_s();
+        run_gpu([&](id<MTLComputeCommandEncoder> e) {
+            for (int il = 0; il < L; il++)
+                if (rw[il]) attn_encode(m, e, il, pos, n, bx, (size_t)il * R * H * 4, bo, (size_t)il * R * H * 4);
+        });
+        const double t1 = now_s();
+        tgpu += t1 - t0;
+        if (k < n) attn_rollback(m, pos + k), rolled++;
+        for (int j = 0; j < k; j++)
+            for (int il = 0; il < L; il++) {
+                if (!rw[il]) continue;
+                ref::g_accum = 1;
+                const auto other = ref32.forward(il, pos + j, &X[((size_t)(pos + j) * L + il) * H]);
+                ref::g_accum = 0;
+                const auto want = ref.forward(il, pos + j, &X[((size_t)(pos + j) * L + il) * H]);
+                {
+                    const Cmp c2 = compare(other.data(), want.data(), H);
+                    res32[il].worst = std::max(res32[il].worst, c2.rel), res32[il].sum += c2.rel, res32[il].count++;
+                }
+                {  // the caches this position wrote: window row, compressed row, index key
+                    const int p = pos + j, hd = c.head_dim;
+                    int ring = 0;
+                    const uint16_t *wg = (const uint16_t *)[attn_window_cache(m, il, &ring) contents] + (size_t)(p % ring) * hd;
+                    const float *wr = ref.st[il].window.data() + (size_t)(p % c.window) * hd;
+                    int d = 0;
+                    for (int i = 0; i < hd; i++) d += bf16_val(wg[i]) != wr[i];
+                    cache_diff[0] += d, cache_n[0] += hd;
+                    if (d && getenv("ATTN_VERBOSE")) {
+                        printf("  layer %d pos %d: window row differs in %d of %d:", il, p, d, hd);
+                        for (int i = 0; i < hd; i++)
+                            if (bf16_val(wg[i]) != wr[i]) printf(" [%d] %g vs %g", i, bf16_val(wg[i]), wr[i]);
+                        printf("\n");
+                    }
+                    const int rt = c.ratio[il];
+                    if (attn_comp_cache(m, il) && (p + 1) % rt == 0) {
+                        const uint16_t *cg = (const uint16_t *)[attn_comp_cache(m, il) contents] + (size_t)(p / rt) * hd;
+                        const float *cr = ref.st[il].comp.data() + (size_t)(p / rt) * hd;
+                        d = 0;
+                        for (int i = 0; i < hd; i++) d += bf16_val(cg[i]) != cr[i];
+                        cache_diff[1] += d, cache_n[1] += hd;
+                        if (attn_index_keys(m, il)) {
+                            const uint16_t *kg = (const uint16_t *)[attn_index_keys(m, il) contents] + (size_t)(p / rt) * c.idx_dim;
+                            const float *kr = ref.st[il].kcache.data() + (size_t)(p / rt) * c.idx_dim;
+                            d = 0;
+                            for (int i = 0; i < c.idx_dim; i++) d += bf16_val(kg[i]) != kr[i];
+                            cache_diff[2] += d, cache_n[2] += c.idx_dim;
+                        }
+                    }
+                }
+                const Cmp cm = compare((float *)[bo contents] + ((size_t)il * R + j) * H, want.data(), H);
+                res[il].worst = std::max(res[il].worst, cm.rel), res[il].sum += cm.rel, res[il].count++;
+                if (cm.rel > tol && getenv("ATTN_VERBOSE")) printf("  layer %d pos %d (row %d of %d): rel err %.3e\n", il, pos + j, j, n, cm.rel);
+            }
+        tref += now_s() - t1;
+        pos += k, steps++;
+    }
+    printf("  %s: %d positions in %d calls (%d rolled back); GPU+host %.1f s, reference %.1f s\n", title, positions, steps, rolled, tgpu, tref);
+    printf("  caches against the reference: window rows %zu of %zu values differ, compressed KV %zu of %zu, index keys %zu of %zu\n",
+           cache_diff[0], cache_n[0], cache_diff[1], cache_n[1], cache_diff[2], cache_n[2]);
+    CHECK(cache_diff[0] * 1000 <= cache_n[0] && cache_diff[1] * 1000 <= cache_n[1] && cache_diff[2] * 1000 <= cache_n[2], "caches");
+    for (int il = 0; il < L; il++)
+        if (rw[il]) {
+            const bool kv = std::count(c.kv_source.begin(), c.kv_source.end(), il), idx = std::count(c.index_source.begin(), c.index_source.end(), il);
+            const double gm = res[il].sum / res[il].count, rm = res32[il].sum / res32[il].count;
+            printf("  layer %d (ratio %d%s%s%s): GPU vs reference rel err mean %.2e max %.2e; reference in FP32 reversed vs "
+                   "reference: mean %.2e max %.2e\n", il, c.ratio[il], kv ? ", kv source" : "", idx && c.ratio[il] ? ", index source" : "",
+                   il == c.cand_layer ? ", candidate source" : "", gm, res[il].worst, rm, res32[il].worst);
+            // the bar: the GPU no further from the reference than the reordered reference is (with slack for chance:
+            // a single rounding flip in a cached row shows for the 128 positions it stays in the window)
+            CHECK(res[il].worst < std::max(2 * res32[il].worst, 1e-3) && gm < std::max(3 * rm, 2e-4), "layer %d: GPU error beyond "
+                  "the reference's own spread under reordering", il);
+        }
+    for (auto *p : rw) delete p;
+    attn_destroy(m);
+}
+
+static void test_layers() {
+    printf("== layers: 6 layers of every kind, real dims, decode + verify (1..16 rows) + rollback\n");
+    AttnConfig c = attn_config_default();
+    c.layers = 6;
+    c.ratio = {0, 2, 2, 1, 1, 1};
+    c.kv_source = {1, 3};
+    c.index_source = {1, 3, 5};
+    c.cand_layer = 3;
+    c.index_topk = 64, c.cand_blocks = 8, c.cand_block = 8;  // small, so that 300 positions exercise both selections
+    std::vector<AttnLayerWeights> W;
+    for (int il = 0; il < c.layers; il++) W.push_back(gen_layer(c, il, 100 + il));
+    run_stack(c, W, 300, 5, nullptr, "synthetic stack", 1e-2);
+}
+
+// ---- real weights (layer 1, sliding window only) -------------------------------------------------------------------------
+
+struct StTensor { std::string dtype; size_t off, len; std::vector<int64_t> shape; };
+struct Shard {
+    std::string path;
+    size_t data0 = 0, size = 0;
+    std::map<std::string, StTensor> t;
+    bool complete = false;
+};
+static bool read_shard(const std::string &path, Shard &s) {
+    s.path = path;
+    const int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    struct stat st;
+    fstat(fd, &st);
+    s.size = st.st_size;
+    uint64_t hl = 0;
+    if (pread(fd, &hl, 8, 0) != 8) return close(fd), false;
+    std::string h(hl, '\0');
+    if (pread(fd, h.data(), hl, 8) != (ssize_t)hl) return close(fd), false;
+    close(fd);
+    s.data0 = 8 + hl;
+    size_t end = 0, p = 0;
+    while ((p = h.find("\"dtype\"", p)) != std::string::npos) {
+        // the name: the key before this object
+        const size_t ob = h.rfind('{', p), ke = h.rfind('"', ob), ks = h.rfind('"', ke - 1);
+        const std::string name = h.substr(ks + 1, ke - ks - 1);
+        StTensor t;
+        const size_t d0 = h.find('"', h.find(':', p) + 1), d1 = h.find('"', d0 + 1);
+        t.dtype = h.substr(d0 + 1, d1 - d0 - 1);
+        const size_t sp = h.find("\"shape\"", p), sb = h.find('[', sp), se = h.find(']', sb);
+        std::string shp = h.substr(sb + 1, se - sb - 1);
+        for (size_t q = 0; q < shp.size();) {
+            t.shape.push_back(std::stoll(shp.substr(q)));
+            q = shp.find(',', q);
+            if (q == std::string::npos) break;
+            q++;
+        }
+        const size_t op = h.find("\"data_offsets\"", p), ob2 = h.find('[', op);
+        const size_t a = std::stoull(h.substr(ob2 + 1)), b = std::stoull(h.substr(h.find(',', ob2) + 1));
+        t.off = s.data0 + a, t.len = b - a;
+        end = std::max(end, b);
+        s.t[name] = t;
+        p = h.find('}', p);
+    }
+    s.complete = s.data0 + end == s.size;
+    return true;
+}
+static AttnTensor load_tensor(const Shard &s, const std::string &name) {
+    auto it = s.t.find(name);
+    if (it == s.t.end()) throw std::runtime_error("no tensor " + name);
+    const StTensor &t = it->second;
+    id<MTLBuffer> b = newbuf(t.len);
+    const int fd = open(s.path.c_str(), O_RDONLY);
+    size_t done = 0;
+    while (done < t.len) {
+        const ssize_t got = pread(fd, (uint8_t *)[b contents] + done, t.len - done, t.off + done);
+        if (got <= 0) throw std::runtime_error("read " + name);
+        done += got;
+    }
+    close(fd);
+    AttnDType dt = t.dtype == "F8_E4M3" ? ATTN_FP8 : t.dtype == "BF16" ? ATTN_BF16 : t.dtype == "F32" ? ATTN_F32 : t.dtype == "F8_E8M0" ? ATTN_E8M0 : ATTN_NONE;
+    return AttnTensor{b, 0, dt};
+}
+
+static const char *kModel = "$HOME/models/DeepSeek-V4.1-Flash-1214";
+
+static bool real_layer1(AttnLayerWeights &w, std::vector<float> &norm) {
+    Shard s;
+    const std::string path = std::string(kModel) + "/model-00004-of-00048.safetensors";
+    if (!read_shard(path, s) || !s.complete || !s.t.count("layers.1.attn.wq_a.weight")) return false;
+    const std::string b = "layers.1.attn.";
+    w.wq_a = load_tensor(s, b + "wq_a.weight"), w.wq_a_s = load_tensor(s, b + "wq_a.scale");
+    w.wq_b = load_tensor(s, b + "wq_b.weight"), w.wq_b_s = load_tensor(s, b + "wq_b.scale");
+    w.wkv = load_tensor(s, b + "wkv.weight"), w.wkv_s = load_tensor(s, b + "wkv.scale");
+    w.wo_a = load_tensor(s, b + "wo_a.weight"), w.wo_a_s = load_tensor(s, b + "wo_a.scale");
+    w.wo_b = load_tensor(s, b + "wo_b.weight"), w.wo_b_s = load_tensor(s, b + "wo_b.scale");
+    w.q_norm = load_tensor(s, b + "q_norm.weight"), w.kv_norm = load_tensor(s, b + "kv_norm.weight");
+    w.sinks = load_tensor(s, b + "attn_sink");
+    const AttnTensor an = load_tensor(s, "layers.1.attn_norm.weight");
+    norm = ref_vec(an, 5120);
+    return true;
+}
+
+static void test_real() {
+    printf("== real: layer 1 of the checkpoint (ratio 0) against the reference\n");
+    AttnLayerWeights w;
+    std::vector<float> norm;
+    if (!real_layer1(w, norm)) {
+        printf("  skipped: the shard with layer 1 is not complete\n");
+        return;
+    }
+    AttnConfig c = attn_config_default();
+    c.layers = 2;
+    c.ratio = {0, 0};
+    c.kv_source = {}, c.index_source = {};
+    c.cand_layer = -1;
+    std::vector<AttnLayerWeights> W(2);
+    W[1] = w;
+    run_stack(c, W, 200, 9, &norm, "layer 1 (real weights), x = N(0,1) * attn_norm.weight", 1e-2);
+}
+
+// ---- timings ----------------------------------------------------------------------------------------------------------------
+
+static void bench() {
+    printf("== bench: decode µs per layer (GPU time of one command buffer; synthetic weights of the real sizes)\n");
+    AttnConfig c = attn_config_default();
+    const int max_ctx = 32768 + 64;
+    // three sets of the per-layer projections (so consecutive layers do not hit a cache), plus each layer's extras
+    std::vector<AttnLayerWeights> base;
+    for (int i = 0; i < 3; i++) base.push_back(gen_layer(c, 0, 900 + i));
+    std::vector<AttnLayerWeights> W(c.layers);
+    for (int il = 0; il < c.layers; il++) {
+        const AttnLayerWeights extra = (c.ratio[il] && (std::count(c.kv_source.begin(), c.kv_source.end(), il) ||
+                                                        std::count(c.index_source.begin(), c.index_source.end(), il)))
+                                           ? gen_layer(c, il, 1000 + il) : AttnLayerWeights{};
+        W[il] = base[il % 3];
+        W[il].c_wkv = extra.c_wkv, W[il].c_wgate = extra.c_wgate, W[il].c_norm = extra.c_norm;
+        W[il].i_wk = extra.i_wk, W[il].i_k_norm = extra.i_k_norm;
+        W[il].i_wq_b = extra.i_wq_b, W[il].i_wq_b_s = extra.i_wq_b_s, W[il].i_proj = extra.i_proj;
+    }
+    AttnModule *m = attn_create(g_dev, c, max_ctx);
+    for (int il = 0; il < c.layers; il++) attn_set_layer(m, il, W[il]);
+    printf("  resident: %.1f MB (caches for %d positions, rope tables, scratch); KV bytes per token: %zu\n",
+           attn_resident_bytes(m) / 1e6, max_ctx, attn_kv_bytes_per_token(c));
+    // fill the caches with bf16 noise
+    Rng r(3);
+    auto fill = [&](id<MTLBuffer> b) {
+        if (!b) return;
+        uint16_t *p = (uint16_t *)[b contents];
+        for (size_t i = 0; i < [b length] / 2; i++) p[i] = bf16_bits(r.normal());
+    };
+    for (int il = 0; il < c.layers; il++) {
+        fill(attn_window_cache(m, il, nullptr));
+        fill(attn_comp_cache(m, il));
+        fill(attn_index_keys(m, il));
+    }
+    const int H = c.hidden;
+    id<MTLBuffer> bx = newbuf((size_t)16 * H * 4), bo = newbuf((size_t)16 * H * 4);
+    {
+        std::vector<float> x = rand_bf16_vec(r, (size_t)16 * H);
+        memcpy([bx contents], x.data(), x.size() * 4);
+    }
+    struct Kind { const char *name; int layer; int count; };
+    const Kind kinds[] = {{"ratio 0 (layers 0, 1)", 1, 2},
+                          {"ratio 2 kv + index source (2, 8, 14)", 8, 3},
+                          {"ratio 2 reader (15 layers)", 9, 15},
+                          {"ratio 1 kv + index + candidate source (20)", 20, 1},
+                          {"ratio 1 reader (15 layers)", 21, 15},
+                          {"ratio 1 index source with candidates (24, 28, 32, 36)", 24, 4}};
+    for (int ctx : {1024, 8192, 32768}) {
+        const int pos = ctx - 1;
+        printf("  context %d (decode at position %d):\n", ctx, pos);
+        double total = 0;
+        for (const Kind &k : kinds) {
+            std::vector<double> t;
+            for (int rep = 0; rep < 12; rep++) {
+                attn_set_filled(m, pos);
+                // the layers before it, so the shared picks exist (not timed)
+                t.push_back(run_gpu([&](id<MTLComputeCommandEncoder> e) { attn_encode(m, e, k.layer, pos, 1, bx, 0, bo, 0); }));
+            }
+            std::sort(t.begin(), t.end());
+            const double us = t[t.size() / 2] * 1e3;
+            total += us * k.count;
+            printf("    %-55s %7.1f µs\n", k.name, us);
+        }
+        // the 40 layers in one command buffer
+        std::vector<double> t;
+        for (int rep = 0; rep < 5; rep++) {
+            attn_set_filled(m, pos);
+            t.push_back(run_gpu([&](id<MTLComputeCommandEncoder> e) {
+                for (int il = 0; il < c.layers; il++) attn_encode(m, e, il, pos, 1, bx, 0, bo, 0);
+            }));
+        }
+        std::sort(t.begin(), t.end());
+        printf("    sum over the 40 layers of the per-kind medians: %.0f µs; the 40 layers in one command buffer: %.0f µs (%.1f µs/layer)\n",
+               total, t[2] * 1e3, t[2] * 1e3 / 40);
+        // verify of 8 rows
+        t.clear();
+        for (int rep = 0; rep < 5; rep++) {
+            attn_set_filled(m, pos - 7);
+            t.push_back(run_gpu([&](id<MTLComputeCommandEncoder> e) {
+                for (int il = 0; il < c.layers; il++) attn_encode(m, e, il, pos - 7, 8, bx, 0, bo, 0);
+            }));
+        }
+        std::sort(t.begin(), t.end());
+        printf("    verify of 8 rows, 40 layers: %.0f µs (%.1f µs/layer)\n", t[2] * 1e3, t[2] * 1e3 / 40);
+    }
+    attn_destroy(m);
+}
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        g_dev = MTLCreateSystemDefaultDevice();
+        g_q = [g_dev newCommandQueue];
+        g_gen = new Gen();
+        printf("device: %s\n", [[g_dev name] UTF8String]);
+        std::vector<std::string> what;
+        for (int i = 1; i < argc; i++) what.push_back(argv[i]);
+        if (what.empty()) what = {"unit", "layers", "real"};
+        try {
+            for (const auto &w : what) {
+                if (w == "unit") test_unit();
+                else if (w == "layers") test_layers();
+                else if (w == "real") test_real();
+                else if (w == "bench") bench();
+                else printf("unknown: %s\n", w.c_str());
+            }
+        } catch (const std::exception &e) {
+            printf("EXCEPTION: %s\n", e.what());
+            return 2;
+        }
+        printf(g_fail ? "FAILED: %d checks\n" : "all passed\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
+}
