@@ -1,0 +1,48 @@
+# stbl/mac/linear: the linear kernels (linear.h). make test | bench | lib
+ROOT := ../../..
+B := build
+CXX ?= clang++
+CXXFLAGS := -O2 -std=c++20 -Wall -Wextra -Wno-unused-parameter -fobjc-arc -I$(ROOT)/stbl -I.
+REF_FLAGS := -ffp-contract=off
+LIBS := -framework Metal -framework Foundation
+T := $(ROOT)/tests/mac/linear
+
+all: lib $(B)/test_linear $(B)/bench_linear $(B)/test_real
+
+lib: $(B)/liblinear.a
+
+$(B)/linear_src.inc: linear.metal | $(B)
+	{ printf 'R"LINSRC('; cat $<; printf ')LINSRC"\n'; } > $@
+
+$(B)/linear.o: linear.mm linear.h $(B)/linear_src.inc | $(B)
+	$(CXX) $(CXXFLAGS) -I$(B) -c $< -o $@
+
+$(B)/liblinear.a: $(B)/linear.o
+	ar rcs $@ $^
+
+$(B)/test_linear: $(T)/test_linear.mm $(T)/ref.h $(T)/harness.h $(B)/liblinear.a
+	$(CXX) $(CXXFLAGS) $(REF_FLAGS) $< $(B)/liblinear.a $(LIBS) -o $@
+
+$(B)/bench_linear: $(T)/bench_linear.mm $(T)/harness.h $(B)/liblinear.a
+	$(CXX) $(CXXFLAGS) $< $(B)/liblinear.a $(LIBS) -o $@
+
+$(B)/test_real: $(T)/test_real.mm $(T)/ref.h $(T)/harness.h $(B)/liblinear.a
+	$(CXX) $(CXXFLAGS) $(REF_FLAGS) $< $(B)/liblinear.a $(LIBS) -o $@
+
+$(B):
+	mkdir -p $@
+
+test: $(B)/test_linear $(B)/test_real
+	$(B)/test_linear
+	$(B)/test_real
+
+test-quick: $(B)/test_linear
+	$(B)/test_linear quick
+
+bench: $(B)/bench_linear
+	$(B)/bench_linear
+
+clean:
+	rm -rf $(B)
+
+.PHONY: all lib test test-quick bench clean
