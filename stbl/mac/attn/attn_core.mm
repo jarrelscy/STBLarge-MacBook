@@ -21,11 +21,14 @@ struct RopeQuantArgs {
     uint32_t ring;
     int32_t ratio;
     uint32_t cstride;
+    int32_t norm;
+    float eps;
+    int32_t wbf16, write_back;
 };
 struct NormArgs {
     uint32_t dim, xstride, ystride;
     float eps;
-    int32_t wbf16, pos0, ratio;
+    int32_t wbf16, pos0, ratio, fp8;
 };
 struct LinArgs {
     uint32_t rows, k, xstride, ystride, n;
@@ -36,6 +39,9 @@ struct CompArgs {
     uint32_t width;
     int32_t pos0, ratio;
     uint32_t ring;
+    float eps;
+    int32_t wbf16;
+    uint32_t rope;
 };
 struct IdxArgs {
     uint32_t heads, dim;
@@ -43,14 +49,16 @@ struct IdxArgs {
     uint32_t sstride;
     float wscale;
 };
-struct TopkArgs {
+struct TkArgs {
     int32_t pos0, ratio;
     uint32_t sstride, k, pstride;
     int32_t use_mask;
     uint32_t block, kstride, cand_k;
+    int32_t mode;
+    uint32_t cstride;
 };
 struct AttnArgs {
-    uint32_t heads, d;
+    uint32_t heads, d, rope;
     int32_t pos0;
     uint32_t window, ring;
     int32_t ratio;
@@ -110,7 +118,9 @@ struct AttnModule {
     std::vector<int> owner;  // the kv source whose caches layer il reads (-1: none)
     // scratch [max_rows][...]
     id<MTLBuffer> xq, qa, qr, qrq, q, kvs, ck, cg, lat, ik, iq, iw, iscore, picks, keep, asc, o, low, lowq;
-    size_t sstride, kstride, lmax;
+    id<MTLBuffer> tk_hist, tk_sel, tk_cnt;
+    id<MTLBuffer> apart, aden;  // attention: [rows][4][heads][head_dim] partial sums, [rows][heads] denominators  // top-k: [rows][65536] histogram (kept zero), [rows][2] threshold, chunk counts
+    size_t sstride, kstride, lmax, cstride;
     size_t resident = 0;
 };
 
@@ -163,8 +173,9 @@ AttnModule *attn_create(id<MTLDevice> dev, const AttnConfig &c, int max_ctx) {
     NSString *src = [NSString stringWithUTF8String:text];
     id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opt error:&err];
     if (!lib) throw std::runtime_error(std::string("attn: metal compile: ") + [[err localizedDescription] UTF8String]);
-    std::vector<std::string> names = {"k_act_quant_fp8", "k_rope_quant", "k_rms_norm", "k_comp_state", "k_comp_pool",
-                                      "k_index_score", "k_index_topk", "k_cand_blocks", "k_attn_scores", "k_attn_out"};
+    std::vector<std::string> names = {"k_act_quant_fp8", "k_rope_quant", "k_rms_norm", "k_comp_finish",
+                                      "k_index_score", "k_tk_hist", "k_tk_select", "k_tk_count", "k_tk_emit",
+                                      "k_attn_scores", "k_attn_soft", "k_attn_pv", "k_attn_comb"};
     for (const char *d : {"fp8", "bf16", "f32"})
         for (int n = 1; n <= 16; n++) names.push_back(std::string("k_lin_") + d + "_" + std::to_string(n));
     for (const std::string &ks : names) {
@@ -219,8 +230,12 @@ AttnModule *attn_create(id<MTLDevice> dev, const AttnConfig &c, int max_ctx) {
     m->picks = mk(m, R * c.index_topk * 4);
     m->kstride = (size_t)max_ctx / std::max(c.cand_block, 1) + 16;
     m->keep = mk(m, R * m->kstride);
+    m->tk_hist = mk(m, R * 65536 * 4), m->tk_sel = mk(m, R * 2 * 4);
+    m->cstride = (size_t)max_ctx / 1024 + 2;
+    m->tk_cnt = mk(m, R * m->cstride * 2 * 4);
     m->lmax = (size_t)c.window + c.index_topk;
     m->asc = mk(m, R * c.heads * m->lmax * 4);
+    m->apart = mk(m, R * 4 * qd * 4), m->aden = mk(m, R * c.heads * 4);
     m->low = mk(m, R * c.o_groups * c.o_rank * 4), m->lowq = mk(m, R * c.o_groups * c.o_rank * 4);
     return m;
 }
@@ -286,26 +301,32 @@ void attn_linear(AttnModule *m, id<MTLComputeCommandEncoder> e, const AttnTensor
 }
 
 void attn_rms_norm(AttnModule *m, id<MTLComputeCommandEncoder> e, id<MTLBuffer> x, id<MTLBuffer> y, const AttnTensor &w,
-                     int dim, int n, int pos0, int ratio_gate) {
+                   int dim, int n, int pos0, int ratio_gate, id<MTLBuffer> yq) {
+    if (yq && dim % 256) throw std::runtime_error("attn: rms_norm with FP8 output needs dim % 256 == 0");
     set_ps(m, e, "k_rms_norm");
-    NormArgs a{(uint32_t)dim, (uint32_t)dim, (uint32_t)dim, m->c.eps, w.dt == ATTN_BF16 ? 1 : 0, pos0, ratio_gate};
+    NormArgs a{(uint32_t)dim, (uint32_t)dim, (uint32_t)dim, m->c.eps, w.dt == ATTN_BF16 ? 1 : 0, pos0, ratio_gate, yq ? 1 : 0};
     [e setBuffer:x offset:0 atIndex:0];
     [e setBuffer:y offset:0 atIndex:1];
     [e setBuffer:w.buf offset:w.off atIndex:2];
     [e setBytes:&a length:sizeof a atIndex:3];
+    [e setBuffer:(yq ? yq : y) offset:0 atIndex:4];
     [e dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
 void attn_rope_quant(AttnModule *m, id<MTLComputeCommandEncoder> e, id<MTLBuffer> x, int ratio_table, int heads, int width,
-                       int pos0, int pos_shift, int inverse, int qmode, int smode, id<MTLBuffer> cache, int cache_ratio,
-                       uint32_t cstride, int n) {
+                     int pos0, int pos_shift, int inverse, int qmode, int smode, id<MTLBuffer> cache, int cache_ratio,
+                     uint32_t cstride, int n, const AttnTensor *norm, bool write_back) {
+    if (norm && heads != 1) throw std::runtime_error("attn: rope_quant with a norm takes one row per position");
     set_ps(m, e, "k_rope_quant");
     RopeQuantArgs a{(uint32_t)heads, (uint32_t)width, (uint32_t)m->c.rope, (uint32_t)(heads * width), pos0, pos_shift, inverse,
-                    qmode, smode, (uint32_t)kRing, cache_ratio, cstride};
+                    qmode, smode, (uint32_t)kRing, cache_ratio, cstride, norm ? 1 : 0, m->c.eps,
+                    norm && norm->dt == ATTN_BF16 ? 1 : 0, write_back ? 1 : 0};
     [e setBuffer:x offset:0 atIndex:0];
     [e setBuffer:(ratio_table ? m->rope_comp : m->rope_plain) offset:0 atIndex:1];
     [e setBuffer:(cache ? cache : x) offset:0 atIndex:2];
     [e setBytes:&a length:sizeof a atIndex:3];
+    if (norm) [e setBuffer:norm->buf offset:norm->off atIndex:4];
+    else [e setBuffer:x offset:0 atIndex:4];
     [e dispatchThreadgroups:MTLSizeMake(heads, n, 1) threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
 }
 
@@ -327,31 +348,58 @@ void attn_index_score(AttnModule *m, id<MTLComputeCommandEncoder> e, id<MTLBuffe
     [e dispatchThreadgroups:MTLSizeMake((maxn + 63) / 64, n, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 }
 
-static TopkArgs topk_args(AttnModule *m, size_t sstride, size_t kstride, bool use_mask, size_t pstride, int pos0, int ratio) {
+// The four top-k dispatches (attn.metal, "top-k") for rows j at positions pos0 + j: picks (mode 0) or keep flags (1).
+static void topk(AttnModule *m, id<MTLComputeCommandEncoder> e, int mode, id<MTLBuffer> score, size_t sstride,
+                 id<MTLBuffer> keep_in, id<MTLBuffer> keep_out, size_t kstride, bool use_mask, id<MTLBuffer> picks, size_t pstride,
+                 int pos0, int ratio, int n) {
     const AttnConfig &c = m->c;
-    return TopkArgs{pos0, ratio, (uint32_t)sstride, (uint32_t)c.index_topk, (uint32_t)pstride, use_mask ? 1 : 0,
-                    (uint32_t)std::max(c.cand_block, 1), (uint32_t)kstride, (uint32_t)c.cand_blocks};
+    const uint32_t k = mode ? (uint32_t)c.cand_blocks : (uint32_t)c.index_topk, block = (uint32_t)std::max(c.cand_block, 1);
+    TkArgs ta{pos0, ratio, (uint32_t)sstride, k, (uint32_t)pstride, use_mask ? 1 : 0, block, (uint32_t)kstride,
+              (uint32_t)c.cand_blocks, mode, (uint32_t)m->cstride};
+    const int ns = (pos0 + n) / ratio, nmax = mode ? (ns + (int)block - 1) / (int)block : ns;
+    if (nmax <= 0) return;
+    if (nmax > (int)k) {
+        set_ps(m, e, "k_tk_hist");
+        [e setBuffer:score offset:0 atIndex:0];
+        [e setBuffer:keep_in offset:0 atIndex:1];
+        [e setBuffer:m->tk_hist offset:0 atIndex:2];
+        [e setBytes:&ta length:sizeof ta atIndex:3];
+        [e dispatchThreadgroups:MTLSizeMake((nmax + 4095) / 4096, n, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    set_ps(m, e, "k_tk_select");
+    [e setBuffer:m->tk_hist offset:0 atIndex:0];
+    [e setBuffer:m->tk_sel offset:0 atIndex:1];
+    [e setBytes:&ta length:sizeof ta atIndex:2];
+    [e dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+    const int chunks = (nmax + 1023) / 1024;
+    if (chunks > 1) {
+        set_ps(m, e, "k_tk_count");
+        [e setBuffer:score offset:0 atIndex:0];
+        [e setBuffer:keep_in offset:0 atIndex:1];
+        [e setBuffer:m->tk_sel offset:0 atIndex:2];
+        [e setBuffer:m->tk_cnt offset:0 atIndex:3];
+        [e setBytes:&ta length:sizeof ta atIndex:4];
+        [e dispatchThreadgroups:MTLSizeMake(chunks, n, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    set_ps(m, e, "k_tk_emit");
+    [e setBuffer:score offset:0 atIndex:0];
+    [e setBuffer:keep_in offset:0 atIndex:1];
+    [e setBuffer:m->tk_sel offset:0 atIndex:2];
+    [e setBuffer:m->tk_cnt offset:0 atIndex:3];
+    [e setBuffer:(picks ? picks : m->picks) offset:0 atIndex:4];
+    [e setBuffer:(keep_out ? keep_out : m->keep) offset:0 atIndex:5];
+    [e setBytes:&ta length:sizeof ta atIndex:6];
+    [e dispatchThreadgroups:MTLSizeMake(chunks, n, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
 void attn_cand_blocks(AttnModule *m, id<MTLComputeCommandEncoder> e, id<MTLBuffer> score, size_t sstride, id<MTLBuffer> keep,
                       size_t kstride, int pos0, int ratio, int n) {
-    const TopkArgs ta = topk_args(m, sstride, kstride, false, 0, pos0, ratio);
-    set_ps(m, e, "k_cand_blocks");
-    [e setBuffer:score offset:0 atIndex:0];
-    [e setBuffer:keep offset:0 atIndex:1];
-    [e setBytes:&ta length:sizeof ta atIndex:2];
-    [e dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+    topk(m, e, 1, score, sstride, keep, keep, kstride, false, nil, 0, pos0, ratio, n);
 }
 
 void attn_index_topk(AttnModule *m, id<MTLComputeCommandEncoder> e, id<MTLBuffer> score, size_t sstride, id<MTLBuffer> keep,
                      size_t kstride, bool use_mask, id<MTLBuffer> picks, size_t pstride, int pos0, int ratio, int n) {
-    const TopkArgs ta = topk_args(m, sstride, kstride, use_mask, pstride, pos0, ratio);
-    set_ps(m, e, "k_index_topk");
-    [e setBuffer:score offset:0 atIndex:0];
-    [e setBuffer:picks offset:0 atIndex:1];
-    [e setBuffer:keep offset:0 atIndex:2];
-    [e setBytes:&ta length:sizeof ta atIndex:3];
-    [e dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+    topk(m, e, 0, score, sstride, keep, keep, kstride, use_mask, picks, pstride, pos0, ratio, n);
 }
 
 void attn_sparse(AttnModule *m, id<MTLComputeCommandEncoder> e, id<MTLBuffer> q, id<MTLBuffer> win, id<MTLBuffer> comp,
@@ -359,7 +407,7 @@ void attn_sparse(AttnModule *m, id<MTLComputeCommandEncoder> e, id<MTLBuffer> q,
     const AttnConfig &c = m->c;
     const int hd = c.head_dim, last = pos + n - 1;
     const int cnt = std::min(c.window, last + 1) + (ratio ? std::min(c.index_topk, (last + 1) / ratio) : 0);
-    AttnArgs aa{(uint32_t)c.heads, (uint32_t)hd, pos, (uint32_t)c.window, (uint32_t)kRing, ratio,
+    AttnArgs aa{(uint32_t)c.heads, (uint32_t)hd, (uint32_t)c.rope, pos, (uint32_t)c.window, (uint32_t)kRing, ratio,
                 (uint32_t)c.index_topk, (uint32_t)c.index_topk, (uint32_t)m->lmax, (float)(1.0 / sqrt((double)hd))};
     set_ps(m, e, "k_attn_scores");
     [e setBuffer:q offset:0 atIndex:0];
@@ -369,15 +417,27 @@ void attn_sparse(AttnModule *m, id<MTLComputeCommandEncoder> e, id<MTLBuffer> q,
     [e setBuffer:m->asc offset:0 atIndex:4];
     [e setBytes:&aa length:sizeof aa atIndex:5];
     [e dispatchThreadgroups:MTLSizeMake((cnt + 31) / 32, c.heads / 8, n) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    set_ps(m, e, "k_attn_out");
+    set_ps(m, e, "k_attn_soft");
+    [e setBuffer:m->asc offset:0 atIndex:0];
+    [e setBuffer:sinks.buf offset:sinks.off atIndex:1];
+    [e setBuffer:m->aden offset:0 atIndex:2];
+    [e setBytes:&aa length:sizeof aa atIndex:3];
+    [e dispatchThreadgroups:MTLSizeMake(c.heads / 4, n, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    set_ps(m, e, "k_attn_pv");
     [e setBuffer:m->asc offset:0 atIndex:0];
     [e setBuffer:win offset:0 atIndex:1];
     [e setBuffer:comp offset:0 atIndex:2];
     [e setBuffer:picks offset:0 atIndex:3];
-    [e setBuffer:sinks.buf offset:sinks.off atIndex:4];
-    [e setBuffer:out offset:0 atIndex:5];
-    [e setBytes:&aa length:sizeof aa atIndex:6];
-    [e dispatchThreadgroups:MTLSizeMake(hd / 128, c.heads / 4, n) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [e setBuffer:m->apart offset:0 atIndex:4];
+    [e setBytes:&aa length:sizeof aa atIndex:5];
+    [e dispatchThreadgroups:MTLSizeMake(hd / 128, c.heads / 4, 4 * n) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    set_ps(m, e, "k_attn_comb");
+    [e setBuffer:m->apart offset:0 atIndex:0];
+    [e setBuffer:m->aden offset:0 atIndex:1];
+    [e setBuffer:out offset:0 atIndex:2];
+    [e setBytes:&aa length:sizeof aa atIndex:3];
+    [e setBuffer:(ratio ? m->rope_comp : m->rope_plain) offset:0 atIndex:4];
+    [e dispatchThreadgroups:MTLSizeMake(c.heads, n, 1) threadsPerThreadgroup:MTLSizeMake(hd, 1, 1)];
 }
 
 // ---- one layer -------------------------------------------------------------------------------------------------------
@@ -399,49 +459,39 @@ void attn_encode(AttnModule *m, id<MTLComputeCommandEncoder> e, int il, int pos,
     // q and the window KV (official Attention.forward, _window_kv)
     attn_act_quant_fp8(m, e, B(x, x_off), B(m->xq), n * c.hidden);
     attn_linear(m, e, w.wq_a, w.wq_a_s, c.q_rank, c.hidden, 1, B(m->xq), c.hidden, B(m->qa), c.q_rank, n, true);
-    attn_rms_norm(m, e, m->qa, m->qr, w.q_norm, c.q_rank, n, pos, 0);
-    attn_act_quant_fp8(m, e, B(m->qr), B(m->qrq), n * c.q_rank);
+    attn_rms_norm(m, e, m->qa, m->qr, w.q_norm, c.q_rank, n, pos, 0, m->qrq);  // qr, and its FP8 copy for wq_b
     attn_linear(m, e, w.wkv, w.wkv_s, hd, c.hidden, 1, B(m->xq), c.hidden, B(m->kvs), hd, n, true);
-    attn_rms_norm(m, e, m->kvs, m->kvs, w.kv_norm, hd, n, pos, 0);
-    attn_rope_quant(m, e, m->kvs, ratio, 1, hd, pos, 0, 0, QM_FP8, ST_RING, l.win, 0, hd, n);
+    attn_rope_quant(m, e, m->kvs, ratio, 1, hd, pos, 0, 0, QM_FP8, ST_RING, l.win, 0, hd, n, &w.kv_norm, false);
     attn_linear(m, e, w.wq_b, w.wq_b_s, (int)qd, c.q_rank, 1, B(m->qrq), c.q_rank, B(m->q), qd, n, true);
-    attn_rope_quant(m, e, m->q, ratio, c.heads, hd, pos, 0, 0, QM_NONE, ST_INPLACE, nil, 0, 0, n);
+    attn_rope_quant(m, e, m->q, ratio, c.heads, hd, pos, 0, 0, QM_NONE, ST_INPLACE, nil, 0, 0, n, nullptr, false);
 
     if (ratio) {
-        if (kv_src) {  // Compressor: the latent of every completed group, before RoPE, in lat
-            if (ratio == 1) {
-                attn_linear(m, e, w.c_wkv, AttnTensor{}, hd, c.hidden, 1, B(x, x_off), c.hidden, B(m->ck), hd, n, true);
-                attn_rms_norm(m, e, m->ck, m->lat, w.c_norm, hd, n, pos, 0);
-            } else {
-                attn_linear(m, e, w.c_wkv, AttnTensor{}, hd, c.hidden, 1, B(x, x_off), c.hidden, B(m->ck), hd, n, false);
+        if (kv_src) {  // Compressor: the latent of every completed group, before RoPE, in lat; RoPE + FP4 into the cache
+            attn_linear(m, e, w.c_wkv, AttnTensor{}, hd, c.hidden, 1, B(x, x_off), c.hidden, B(m->ck), hd, n, ratio == 1);
+            if (ratio > 1)
                 attn_linear(m, e, w.c_wgate, AttnTensor{}, hd, c.hidden, 1, B(x, x_off), c.hidden, B(m->cg), hd, n, false);
-                CompArgs ca{(uint32_t)hd, pos, ratio, (uint32_t)kRing};
-                set_ps(m, e, "k_comp_state");
-                [e setBuffer:m->ck offset:0 atIndex:0];
-                [e setBuffer:m->cg offset:0 atIndex:1];
-                [e setBuffer:l.skv offset:0 atIndex:2];
-                [e setBuffer:l.ssc offset:0 atIndex:3];
-                [e setBytes:&ca length:sizeof ca atIndex:4];
-                [e dispatchThreads:MTLSizeMake(hd, n, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                set_ps(m, e, "k_comp_pool");
-                [e setBuffer:l.skv offset:0 atIndex:0];
-                [e setBuffer:l.ssc offset:0 atIndex:1];
-                [e setBuffer:m->lat offset:0 atIndex:2];
-                [e setBytes:&ca length:sizeof ca atIndex:3];
-                [e dispatchThreads:MTLSizeMake(hd, n, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                attn_rms_norm(m, e, m->lat, m->lat, w.c_norm, hd, n, pos, ratio);
-            }
+            CompArgs ca{(uint32_t)hd, pos, ratio, (uint32_t)kRing, c.eps, w.c_norm.dt == ATTN_BF16 ? 1 : 0, (uint32_t)c.rope};
+            set_ps(m, e, "k_comp_finish");
+            [e setBuffer:m->ck offset:0 atIndex:0];
+            [e setBuffer:m->cg offset:0 atIndex:1];
+            [e setBuffer:(l.skv ? l.skv : m->ck) offset:0 atIndex:2];
+            [e setBuffer:(l.ssc ? l.ssc : m->cg) offset:0 atIndex:3];
+            [e setBuffer:m->lat offset:0 atIndex:4];
+            [e setBuffer:l.comp offset:0 atIndex:5];
+            [e setBuffer:w.c_norm.buf offset:w.c_norm.off atIndex:6];
+            [e setBuffer:m->rope_comp offset:0 atIndex:7];
+            [e setBytes:&ca length:sizeof ca atIndex:8];
+            [e dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(hd, 1, 1)];
             if (idx_src) {  // Indexer: index keys from the latent before its RoPE
                 attn_linear(m, e, w.i_wk, AttnTensor{}, c.idx_dim, hd, 1, B(m->lat), hd, B(m->ik), c.idx_dim, n, true);
-                attn_rms_norm(m, e, m->ik, m->ik, w.i_k_norm, c.idx_dim, n, pos, ratio);
-                attn_rope_quant(m, e, m->ik, ratio, 1, c.idx_dim, pos, 1 - ratio, 0, QM_FP4_32, ST_COMP, l.idxk, ratio, c.idx_dim, n);
+                attn_rope_quant(m, e, m->ik, ratio, 1, c.idx_dim, pos, 1 - ratio, 0, QM_FP4_32, ST_COMP, l.idxk, ratio, c.idx_dim, n,
+                                &w.i_k_norm, false);
             }
-            attn_rope_quant(m, e, m->lat, ratio, 1, hd, pos, 1 - ratio, 0, QM_FP4_16, ST_COMP, l.comp, ratio, hd, n);
         }
         if (idx_src) {  // Indexer: this layer's scores over the owner's keys, candidate blocks, top-k picks
             const int iqd = c.idx_heads * c.idx_dim;
             attn_linear(m, e, w.i_wq_b, w.i_wq_b_s, iqd, c.q_rank, 1, B(m->qrq), c.q_rank, B(m->iq), iqd, n, true);
-            attn_rope_quant(m, e, m->iq, ratio, c.idx_heads, c.idx_dim, pos, 0, 0, QM_FP4_32, ST_INPLACE, nil, 0, 0, n);
+            attn_rope_quant(m, e, m->iq, ratio, c.idx_heads, c.idx_dim, pos, 0, 0, QM_FP4_32, ST_INPLACE, nil, 0, 0, n, nullptr, false);
             attn_linear(m, e, w.i_proj, AttnTensor{}, c.idx_heads, c.hidden, 1, B(x, x_off), c.hidden, B(m->iw), c.idx_heads, n, true);
             if ((pos + n) / ratio > 0) {
                 attn_index_score(m, e, m->iq, own.idxk, m->iw, m->iscore, m->sstride, pos, ratio, n);
@@ -452,11 +502,11 @@ void attn_encode(AttnModule *m, id<MTLComputeCommandEncoder> e, int il, int pos,
         }
     }
 
-    // sparse attention over the window and the picked compressed rows (official sparse_attn)
+    // sparse attention over the window and the picked compressed rows (official sparse_attn), then o's RoPE removed
+    // and FP8 per 32
     attn_sparse(m, e, m->q, l.win, ratio ? own.comp : l.win, m->picks, w.sinks, m->o, pos, ratio, n);
 
-    // output: RoPE removed, FP8 per 32, grouped wo_a (block-diagonal einsum), FP8, wo_b
-    attn_rope_quant(m, e, m->o, ratio, c.heads, hd, pos, 0, 1, QM_FP8, ST_INPLACE, nil, 0, 0, n);
+    // output: grouped wo_a (block-diagonal einsum), FP8, wo_b
     const int lo = c.o_groups * c.o_rank;
     attn_linear(m, e, w.wo_a, w.wo_a_s, lo, (int)qd / c.o_groups, c.o_groups, B(m->o), qd, B(m->low), lo, n, true);
     attn_act_quant_fp8(m, e, B(m->low), B(m->lowq), n * lo);

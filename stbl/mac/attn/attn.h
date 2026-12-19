@@ -42,6 +42,9 @@ bool restore(Attn *a, int pos, const uint8_t *src, size_t len, std::string &err)
 // For tests and other modules: the AttnConfig of a ModelCfg, and the tensors attention layer il of that config needs,
 // read from checkpoint layer ckpt_layer into one new buffer (bytes: its size).
 AttnConfig config_of(const ModelCfg &cfg);
+// The kernels' module under an Attn: its caches (attn_window_cache, attn_comp_cache, attn_index_keys, attn_state_ring),
+// attn_set_filled after writing them (the prefill), the pieces (attn_internal.h).
+AttnModule *core(Attn *a);
 bool read_layer(Ctx *c, st::Model *k, const AttnConfig &cfg, int il, int ckpt_layer, AttnLayerWeights &w, id<MTLBuffer> *buf,
                 std::string &err);
 

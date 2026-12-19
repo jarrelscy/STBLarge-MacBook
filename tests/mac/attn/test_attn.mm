@@ -478,13 +478,18 @@ static void test_unit() {
                 for (int p = std::max(0, pos - 127); p <= pos; p++) rows.push_back(winf.data() + (size_t)(p % ring) * 512);
                 if (ratio)
                     for (int i = 0; i < std::min(512, (pos + 1) / ratio); i++) rows.push_back(compf.data() + (size_t)picks[(size_t)j * 512 + i] * 512);
-                const auto want = ref::sparse_attn(q.data() + (size_t)j * 64 * 512, 64, 512, rows, sk.data(), 1.0 / std::sqrt(512.0));
+                auto want = ref::sparse_attn(q.data() + (size_t)j * 64 * 512, 64, 512, rows, sk.data(), 1.0 / std::sqrt(512.0));
+                // then o's RoPE removed and FP8 per 32 (wo_a's input)
+                const auto fc = ratio ? ref::freqs_cis(64, pos, c.yarn_orig, c.comp_rope_theta, c.yarn_factor, c.beta_fast, c.beta_slow)
+                                      : ref::freqs_cis(64, pos, 0, c.rope_theta, 1, 0, 0);
+                for (int h = 0; h < 64; h++) ref::rotary(want.data() + h * 512 + 448, fc, 64, true);
+                ref::act_quant_fp8(want.data(), (int)want.size());
                 const Cmp cm = compare((float *)[bo contents] + (size_t)j * 64 * 512, want.data(), want.size());
                 worst = std::max(worst, cm.rel), diff += cm.ndiff;
             }
-            printf("  sparse_attn pos %d (%s): rel err %.2e, %zu of %d values differ\n", pos0, ratio ? "window + 512 picks" : "window",
-                   worst, diff, n * 64 * 512);
-            CHECK(worst < 2e-4, "sparse_attn");
+            printf("  sparse_attn + inverse RoPE + FP8, pos %d (%s): rel err %.2e, %zu of %d values differ\n", pos0,
+                   ratio ? "window + 512 picks" : "window", worst, diff, n * 64 * 512);
+            CHECK(worst < 2e-3 && diff * 200 < (size_t)n * 64 * 512, "sparse_attn");
         }
     }
     attn_destroy(m);
@@ -804,30 +809,24 @@ static void test_api() {
 // ---- timings ----------------------------------------------------------------------------------------------------------------
 
 static void bench() {
-    printf("== bench: decode µs per layer (GPU time of one command buffer; synthetic weights of the real sizes)\n");
-    printf("  GPU utilization before: %d%%\n", wait_gpu_idle());
-    AttnConfig c = attn_config_default();
+    namespace A = stbl::mac::attn;
+    printf("== bench: decode µs per layer, the checkpoint's weights (GPU time of one command buffer)\n");
+    if (!open_ckpt()) return;
+    const stbl::mac::ModelCfg mc = model_cfg();
     const int max_ctx = 32768 + 64;
-    // three sets of the per-layer projections (so consecutive layers do not hit a cache), plus each layer's extras
-    std::vector<AttnLayerWeights> base;
-    for (int i = 0; i < 3; i++) base.push_back(gen_layer(c, 0, 900 + i));
-    std::vector<AttnLayerWeights> W(c.layers);
-    for (int il = 0; il < c.layers; il++) {
-        const AttnLayerWeights extra = (c.ratio[il] && (std::count(c.kv_source.begin(), c.kv_source.end(), il) ||
-                                                        std::count(c.index_source.begin(), c.index_source.end(), il)))
-                                           ? gen_layer(c, il, 1000 + il) : AttnLayerWeights{};
-        W[il] = base[il % 3];
-        W[il].c_wkv = extra.c_wkv, W[il].c_wgate = extra.c_wgate, W[il].c_norm = extra.c_norm;
-        W[il].i_wk = extra.i_wk, W[il].i_k_norm = extra.i_k_norm;
-        W[il].i_wq_b = extra.i_wq_b, W[il].i_wq_b_s = extra.i_wq_b_s, W[il].i_proj = extra.i_proj;
+    std::string err;
+    A::Attn *a = A::load(g_ctx, g_ckpt, mc, max_ctx, err);
+    if (!a) {
+        printf("  load: %s\n", err.c_str());
+        g_fail++;
+        return;
     }
-    AttnModule *m = attn_create(g_dev, c, max_ctx);
-    for (int il = 0; il < c.layers; il++) attn_set_layer(m, il, W[il]);
-    printf("  resident: %.1f MB (caches for %d positions, rope tables, scratch); KV bytes per token: %zu\n",
-           attn_resident_bytes(m) / 1e6, max_ctx, attn_kv_bytes_per_token(c));
-    // fill the caches with bf16 noise
+    AttnModule *m = A::core(a);
+    const AttnConfig &c = attn_config(m);
+    printf("  weights %.2f GB; caches + RoPE tables + scratch %.1f MB at %d positions; KV bytes per token %zu\n",
+           A::resident_bytes(a) / 1e9, A::cache_bytes(a) / 1e6, max_ctx, attn_kv_bytes_per_token(c));
     Rng r(3);
-    auto fill = [&](id<MTLBuffer> b) {
+    auto fill = [&](id<MTLBuffer> b) {  // bf16 noise
         if (!b) return;
         uint16_t *p = (uint16_t *)[b contents];
         for (size_t i = 0; i < [b length] / 2; i++) p[i] = bf16_bits(r.normal());
@@ -850,45 +849,42 @@ static void bench() {
                           {"ratio 1 kv + index + candidate source (20)", 20, 1},
                           {"ratio 1 reader (15 layers)", 21, 15},
                           {"ratio 1 index source with candidates (24, 28, 32, 36)", 24, 4}};
+    printf("  GPU utilization before: %d%%\n", wait_gpu_idle());
     for (int ctx : {1024, 8192, 32768}) {
         const int pos = ctx - 1;
         printf("  context %d (decode at position %d):\n", ctx, pos);
         double total = 0;
         for (const Kind &k : kinds) {
             std::vector<double> t;
-            for (int rep = 0; rep < 12; rep++) {
+            for (int rep = 0; rep < 9; rep++) {
                 attn_set_filled(m, pos);
-                // the layers before it, so the shared picks exist (not timed)
-                t.push_back(run_gpu([&](id<MTLComputeCommandEncoder> e) { attn_encode(m, e, k.layer, pos, 1, bx, 0, bo, 0); }));
+                // the layer 4 times in one command buffer (GPU clocks up; the weights are 127 MB, past the caches)
+                t.push_back(run_gpu([&](id<MTLComputeCommandEncoder> e) {
+                    for (int i = 0; i < 4; i++) attn_encode(m, e, k.layer, pos, 1, bx, 0, bo, 0);
+                }) / 4);
             }
             std::sort(t.begin(), t.end());
             const double us = t[t.size() / 2] * 1e3;
             total += us * k.count;
             printf("    %-55s %7.1f µs\n", k.name, us);
         }
-        // the 40 layers in one command buffer
-        std::vector<double> t;
-        for (int rep = 0; rep < 5; rep++) {
-            attn_set_filled(m, pos);
-            t.push_back(run_gpu([&](id<MTLComputeCommandEncoder> e) {
-                for (int il = 0; il < c.layers; il++) attn_encode(m, e, il, pos, 1, bx, 0, bo, 0);
-            }));
+        for (int n : {1, 8}) {
+            std::vector<double> t;
+            for (int rep = 0; rep < 5; rep++) {
+                attn_set_filled(m, pos + 1 - n);
+                t.push_back(run_gpu([&](id<MTLComputeCommandEncoder> e) {
+                    for (int il = 0; il < c.layers; il++) attn_encode(m, e, il, pos + 1 - n, n, bx, 0, bo, 0);
+                }));
+            }
+            std::sort(t.begin(), t.end());
+            if (n == 1)
+                printf("    40 layers: sum of the kinds %.0f µs; in one command buffer %.0f µs (%.1f µs per layer)\n", total, t[2] * 1e3,
+                       t[2] * 1e3 / 40);
+            else
+                printf("    verify of %d rows, 40 layers in one command buffer: %.0f µs (%.1f µs per layer)\n", n, t[2] * 1e3, t[2] * 1e3 / 40);
         }
-        std::sort(t.begin(), t.end());
-        printf("    sum over the 40 layers of the per-kind medians: %.0f µs; the 40 layers in one command buffer: %.0f µs (%.1f µs/layer)\n",
-               total, t[2] * 1e3, t[2] * 1e3 / 40);
-        // verify of 8 rows
-        t.clear();
-        for (int rep = 0; rep < 5; rep++) {
-            attn_set_filled(m, pos - 7);
-            t.push_back(run_gpu([&](id<MTLComputeCommandEncoder> e) {
-                for (int il = 0; il < c.layers; il++) attn_encode(m, e, il, pos - 7, 8, bx, 0, bo, 0);
-            }));
-        }
-        std::sort(t.begin(), t.end());
-        printf("    verify of 8 rows, 40 layers: %.0f µs (%.1f µs/layer)\n", t[2] * 1e3, t[2] * 1e3 / 40);
     }
-    attn_destroy(m);
+    A::unload(a);
 }
 
 // GPU time of single pieces (median of 9 command buffers, each the piece `reps` times)

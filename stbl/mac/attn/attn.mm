@@ -144,6 +144,7 @@ void unload(Attn *a) {
 }
 
 size_t resident_bytes(const Attn *a) { return a->wbytes; }
+AttnModule *core(Attn *a) { return a->m; }
 size_t cache_bytes(const Attn *a) { return attn_resident_bytes(a->m); }
 
 void forward(Attn *a, Step &s, int il, int pos0, int n, const Acts &acts) {

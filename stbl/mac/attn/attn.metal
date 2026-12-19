@@ -80,46 +80,74 @@ struct RopeQuantArgs {
     uint ring;                 // ST_RING: slots
     int ratio;                 // ST_COMP
     uint cstride;              // ushorts between cache rows
+    int norm;                  // RMSNorm the row first (heads == 1; weight at buffer 4)
+    float eps;
+    int wbf16;                 // the norm weight is bf16 (else f32)
+    int write_back;            // store the normed row (before RoPE) back into x
 };
 
-// One threadgroup per (head, row) with `width` threads (a multiple of 32): RoPE on the tail (adjacent pairs as complex
-// numbers, rounded to bf16 as apply_rotary_emb's copy back), then the quantization, then the store.
-kernel void k_rope_quant(device float *x [[buffer(0)]], device const float *table [[buffer(1)]],
-                         device ushort *cache [[buffer(2)]], constant RopeQuantArgs &a [[buffer(3)]],
-                         uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    const uint h = tg.x, row = tg.y;
-    const int pos = a.pos0 + int(row);
-    if (a.smode == ST_COMP && ((pos + 1) % a.ratio) != 0) return;
-    device float *v = x + row * a.xstride + h * a.width;
-    const uint base = a.width - a.rope;
-    float val = v[tid];
-    // pair (even, odd): the partner through the simdgroup (pairs never straddle a simdgroup)
-    const float other = simd_shuffle_xor(val, 1);
+// Thread `tid` of a row of `width` (lanes of a simdgroup on 32 consecutive values): RoPE of the tail at position rp
+// (adjacent pairs as complex numbers, bf16 as apply_rotary_emb's copy back), then the quantization. Every lane calls it.
+inline float rope_quant_val(float val, uint tid, uint width, uint rope, device const float *table, int rp, int inverse, int qmode) {
+    const uint base = width - rope;
+    const float other = simd_shuffle_xor(val, 1);  // the pair's partner (pairs never straddle a simdgroup)
     if (tid >= base) {
         const uint j = tid - base, p = j >> 1;
-        const int rp = pos + a.pos_shift;
-        const float c = table[(uint(rp) * (a.rope / 2) + p) * 2], s0 = table[(uint(rp) * (a.rope / 2) + p) * 2 + 1];
-        const float s = a.inverse ? -s0 : s0;
+        const float c = table[(uint(rp) * (rope / 2) + p) * 2], s0 = table[(uint(rp) * (rope / 2) + p) * 2 + 1];
+        const float s = inverse ? -s0 : s0;
         const float re = (j & 1) ? other : val, im = (j & 1) ? val : other;
         val = (j & 1) ? bf16r(re * s + im * c) : bf16r(re * c - im * s);
     } else {
         val = bf16r(val);
     }
-    if (a.qmode == QM_FP8) {
+    if (qmode == QM_FP8) {
         const float amax = max(simd_max(fabs(val)), 1e-4f);
         const float sc = pow2_ceil(amax * (1.0f / 448.0f));
         val = bf16r(e4m3_round(clamp(val / sc, -448.0f, 448.0f)) * sc);
-    } else if (a.qmode == QM_FP4_32) {
-        float amax = max(simd_max(fabs(val)), 6.0f * exp2(-126.0f));
+    } else if (qmode == QM_FP4_32) {
+        const float amax = max(simd_max(fabs(val)), 6.0f * exp2(-126.0f));
         const float sc = pow2_ceil(amax * (1.0f / 6.0f));
         val = bf16r(fp4_round(clamp(val / sc, -6.0f, 6.0f)) * sc);
-    } else if (a.qmode == QM_FP4_16) {
+    } else if (qmode == QM_FP4_16) {
         float amax = fabs(val);
         for (ushort o = 8; o > 0; o >>= 1) amax = max(amax, simd_shuffle_xor(amax, o));
         amax = max(amax, 6.0f * exp2(-9.0f));
         const float sc = e4m3_round(amax / 6.0f);
         val = bf16r(fp4_round(clamp(val / sc, -6.0f, 6.0f)) * sc);
     }
+    return val;
+}
+
+// RMSNorm of a row held one value per thread (official RMSNorm: fp32, weight * (x * rsqrt(mean(x^2) + eps)), bf16).
+inline float row_norm(float val, uint tid, uint width, device const void *w, int wbf16, float eps, threadgroup float *part,
+                      uint sg, uint lane) {
+    float s = simd_sum(val * val);
+    if (lane == 0) part[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float t = 0.0f;
+    for (uint v = 0; v < width / 32; v++) t += part[v];
+    const float r = 1.0f / sqrt(t / float(width) + eps);
+    const float wi = wbf16 ? bf16_val(((device const ushort *)w)[tid]) : ((device const float *)w)[tid];
+    return bf16r(wi * (val * r));
+}
+
+// One threadgroup per (head, row) with `width` threads (a multiple of 32): [RMSNorm,] RoPE, quantization, store.
+kernel void k_rope_quant(device float *x [[buffer(0)]], device const float *table [[buffer(1)]],
+                         device ushort *cache [[buffer(2)]], constant RopeQuantArgs &a [[buffer(3)]],
+                         device const void *nw [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float part[32];
+    const uint h = tg.x, row = tg.y;
+    const int pos = a.pos0 + int(row);
+    if (a.smode == ST_COMP && ((pos + 1) % a.ratio) != 0) return;
+    device float *v = x + row * a.xstride + h * a.width;
+    float val = v[tid];
+    if (a.norm) {
+        val = row_norm(val, tid, a.width, nw, a.wbf16, a.eps, part, sg, lane);
+        if (a.write_back) v[tid] = val;
+    }
+    val = rope_quant_val(val, tid, a.width, a.rope, table, pos + a.pos_shift, a.inverse, a.qmode);
     if (a.smode == ST_INPLACE) {
         v[tid] = val;
     } else if (a.smode == ST_RING) {
@@ -136,9 +164,10 @@ struct NormArgs {
     float eps;
     int wbf16;      // weight dtype: 1 bf16, 0 f32
     int pos0, ratio;  // ratio > 0: only rows with (pos0 + row + 1) % ratio == 0
+    int fp8;        // also write act_quant(y) (FP8 per 32) to buffer 4 (dim a multiple of the threadgroup size)
 };
 kernel void k_rms_norm(device const float *x [[buffer(0)]], device float *y [[buffer(1)]],
-                       device const void *w [[buffer(2)]], constant NormArgs &a [[buffer(3)]],
+                       device const void *w [[buffer(2)]], constant NormArgs &a [[buffer(3)]], device float *yq [[buffer(4)]],
                        uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                        uint nt [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
                        uint lane [[thread_index_in_simdgroup]]) {
@@ -160,7 +189,13 @@ kernel void k_rms_norm(device const float *x [[buffer(0)]], device float *y [[bu
     device float *yr = y + row * a.ystride;
     for (uint i = tid; i < a.dim; i += nt) {
         const float wi = a.wbf16 ? bf16_val(((device const ushort *)w)[i]) : ((device const float *)w)[i];
-        yr[i] = bf16r(wi * (xr[i] * r));
+        const float v = bf16r(wi * (xr[i] * r));
+        yr[i] = v;
+        if (a.fp8) {  // lanes of a simdgroup hold one block of 32
+            const float amax = max(simd_max(fabs(v)), 1e-4f);
+            const float s = pow2_ceil(amax * (1.0f / 448.0f));
+            yq[row * a.ystride + i] = bf16r(e4m3_round(clamp(v / s, -448.0f, 448.0f)) * s);
+        }
     }
 }
 
@@ -237,35 +272,51 @@ struct CompArgs {
     uint width;      // head_dim
     int pos0, ratio;
     uint ring;       // slots of the per-position state ring
+    float eps;
+    int wbf16;       // the norm weight is bf16
+    uint rope;
 };
-// Row j's wkv / wgate outputs (fp32) into the state ring slot (pos0 + j) % ring. grid (width, n).
-kernel void k_comp_state(device const float *kv [[buffer(0)]], device const float *sc [[buffer(1)]],
-                         device float *skv [[buffer(2)]], device float *ssc [[buffer(3)]], constant CompArgs &a [[buffer(4)]],
-                         uint2 gid [[thread_position_in_grid]]) {
-    const uint c = gid.x, j = gid.y;
-    if (c >= a.width) return;
-    const uint slot = uint(a.pos0 + int(j)) % a.ring;
-    skv[slot * a.width + c] = kv[j * a.width + c];
-    ssc[slot * a.width + c] = sc[j * a.width + c];
-}
-// Rows whose group completes: lat[j][c] = bf16(sum_r kv[r][c] * softmax_r(score[.][c])) over the group's `ratio`
-// positions (official Compressor: fp32 pooling, then .to(bf16) before the norm). grid (width, n).
-kernel void k_comp_pool(device const float *skv [[buffer(0)]], device const float *ssc [[buffer(1)]],
-                        device float *lat [[buffer(2)]], constant CompArgs &a [[buffer(3)]],
-                        uint2 gid [[thread_position_in_grid]]) {
-    const uint c = gid.x, j = gid.y;
+// The Compressor of row j (official Compressor.forward, decode), one threadgroup of `width` threads per row:
+//   ratio 1: lat = norm(wkv x) (bf16 Linear);
+//   ratio r > 1: the row's fp32 wkv / wgate outputs into the state ring (slot pos % ring); when the group completes,
+//   pooled = bf16(sum_r kv_r * softmax_r(score_r)) over its r positions (this call's rows from kv / sc, earlier ones from
+//   the ring), lat = norm(pooled).
+// Then, for completed groups: lat (before RoPE, for the index keys) into lat[j], and RoPE at the group's first position,
+// FP4 per 16 with E4M3 scales, into the compressed cache row pos / r.
+kernel void k_comp_finish(device const float *kv [[buffer(0)]], device const float *sc [[buffer(1)]],
+                          device float *skv [[buffer(2)]], device float *ssc [[buffer(3)]], device float *lat [[buffer(4)]],
+                          device ushort *comp [[buffer(5)]], device const void *nw [[buffer(6)]],
+                          device const float *table [[buffer(7)]], constant CompArgs &a [[buffer(8)]],
+                          uint j [[threadgroup_position_in_grid]], uint c [[thread_index_in_threadgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float part[32];
     const int pos = a.pos0 + int(j);
-    if (c >= a.width || ((pos + 1) % a.ratio) != 0) return;
-    float mx = -INFINITY;
-    for (int r = 0; r < a.ratio; r++) mx = max(mx, ssc[(uint(pos - a.ratio + 1 + r) % a.ring) * a.width + c]);
-    float sum = 0.0f;
-    for (int r = 0; r < a.ratio; r++) sum += exp(ssc[(uint(pos - a.ratio + 1 + r) % a.ring) * a.width + c] - mx);
-    float acc = 0.0f;
-    for (int r = 0; r < a.ratio; r++) {
-        const uint s = uint(pos - a.ratio + 1 + r) % a.ring;
-        acc += skv[s * a.width + c] * (exp(ssc[s * a.width + c] - mx) / sum);
+    float x;
+    if (a.ratio == 1) {
+        x = kv[j * a.width + c];
+    } else {
+        const uint slot = uint(pos) % a.ring;
+        skv[slot * a.width + c] = kv[j * a.width + c];
+        ssc[slot * a.width + c] = sc[j * a.width + c];
+        if (((pos + 1) % a.ratio) != 0) return;
+        float kr[8], sr[8];
+        float mx = -INFINITY;
+        for (int r = 0; r < a.ratio; r++) {
+            const int p = pos - a.ratio + 1 + r;
+            if (p >= a.pos0) kr[r] = kv[uint(p - a.pos0) * a.width + c], sr[r] = sc[uint(p - a.pos0) * a.width + c];
+            else kr[r] = skv[(uint(p) % a.ring) * a.width + c], sr[r] = ssc[(uint(p) % a.ring) * a.width + c];
+            mx = max(mx, sr[r]);
+        }
+        float sum = 0.0f;
+        for (int r = 0; r < a.ratio; r++) sum += exp(sr[r] - mx);
+        float acc = 0.0f;
+        for (int r = 0; r < a.ratio; r++) acc += kr[r] * (exp(sr[r] - mx) / sum);
+        x = bf16r(acc);
     }
-    lat[j * a.width + c] = bf16r(acc);
+    x = row_norm(x, c, a.width, nw, a.wbf16, a.eps, part, sg, lane);
+    lat[j * a.width + c] = x;
+    x = rope_quant_val(x, c, a.width, a.rope, table, pos + 1 - a.ratio, 0, QM_FP4_16);
+    comp[uint(pos / a.ratio) * a.width + c] = bf16_bits(x);
 }
 
 // ---- indexer -------------------------------------------------------------------------------------------------------
@@ -309,106 +360,34 @@ kernel void k_index_score(device const float *q [[buffer(0)]], device const usho
     score[j * a.sstride + t] = bf16r(s);
 }
 
-// Radix select over n keys (one threadgroup of 1024 threads): the k-th largest key T and how many keys equal to T are
-// kept (the lowest indices first). KEY(i) is the key of element i.
-#define RADIX_SELECT(KEY, N, K, T_OUT, QUOTA_OUT)                                                          \
-    {                                                                                                     \
-        if (tid == 0) prefix = 0u, need = (K);                                                            \
-        for (int shift = 24; shift >= 0; shift -= 8) {                                                    \
-            for (uint b = tid; b < 256; b += nt) atomic_store_explicit(&hist[b], 0u, memory_order_relaxed); \
-            threadgroup_barrier(mem_flags::mem_threadgroup);                                              \
-            const uint hi = shift == 24 ? 0u : (0xffffffffu << uint(shift + 8));                          \
-            const uint pf = prefix;                                                                       \
-            for (uint i0 = 0; i0 < (N); i0 += nt) {                                                       \
-                const uint i = i0 + tid;                                                                  \
-                uint bin = 0xffffffffu;                                                                   \
-                if (i < (N)) {                                                                            \
-                    const uint key = KEY(i);                                                              \
-                    if ((key & hi) == pf) bin = (key >> uint(shift)) & 255u;                              \
-                }                                                                                         \
-                /* clustered scores share a bin: one add per simdgroup for the first lane's bin */         \
-                const uint first = simd_broadcast_first(bin);                                             \
-                const uint same = simd_sum(bin == first ? 1u : 0u);                                       \
-                if (lane == 0 && first != 0xffffffffu)                                                    \
-                    atomic_fetch_add_explicit(&hist[first], same, memory_order_relaxed);                  \
-                if (bin != first && bin != 0xffffffffu)                                                   \
-                    atomic_fetch_add_explicit(&hist[bin], 1u, memory_order_relaxed);                      \
-            }                                                                                             \
-            threadgroup_barrier(mem_flags::mem_threadgroup);                                              \
-            if (tid == 0) {                                                                               \
-                int b = 255;                                                                              \
-                uint nd = need;                                                                           \
-                while (atomic_load_explicit(&hist[b], memory_order_relaxed) < nd) nd -= atomic_load_explicit(&hist[b--], memory_order_relaxed); \
-                need = nd;                                                                                \
-                prefix = pf | (uint(b) << uint(shift));                                                   \
-            }                                                                                             \
-            threadgroup_barrier(mem_flags::mem_threadgroup);                                              \
-        }                                                                                                 \
-        T_OUT = prefix;                                                                                   \
-        QUOTA_OUT = need;                                                                                 \
-    }
+// ---- top-k (the indexer's picks, the candidate blocks) ------------------------------------------------------------------
+// The keys are bf16 values (the scores are rounded to bf16; a block's key is its best score, or +inf for the newest),
+// so the top 16 bits of the float's order key decide the order exactly. Four dispatches over all rows j:
+//   k_tk_hist    histogram of the 16-bit keys (65,536 bins per row, device atomics, one add per simdgroup for a shared bin)
+//   k_tk_select  one threadgroup per row: the bin T of the k-th largest and how many keys equal to T are kept (the
+//                lowest indices first), from the top; then it clears the histogram for the next use
+//   k_tk_count   per chunk of 1024 elements: keys above T, keys equal to T
+//   k_tk_emit    per chunk: the kept elements' ranks in index order -> picks (ascending) or the candidate keep flags
+// Rows with no more than k elements keep them all (T = 0 is below every key).
 
-// The ordered pass: element i is kept when key > T, or key == T among the first `quota` such; EMIT(i, slot) with slot
-// its rank in index order among the kept ones.
-#define ORDERED_PASS(KEY, N, T, QUOTA, EMIT)                                                             \
-    {                                                                                                     \
-        uint base_g = 0, base_e = 0;                                                                      \
-        for (uint c0 = 0; c0 < (N); c0 += nt) {                                                           \
-            const uint i = c0 + tid;                                                                      \
-            const uint key = i < (N) ? KEY(i) : 0u;                                                       \
-            const uint gt = (i < (N) && key > (T)) ? 1u : 0u, eq = (i < (N) && key == (T)) ? 1u : 0u;     \
-            const uint pg = simd_prefix_exclusive_sum(gt), pe = simd_prefix_exclusive_sum(eq);            \
-            const uint sg_g = simd_sum(gt), sg_e = simd_sum(eq);                                          \
-            if (lane == 0) wg[sg] = sg_g, we[sg] = sg_e;                                                  \
-            threadgroup_barrier(mem_flags::mem_threadgroup);                                              \
-            uint g = base_g, e = base_e;                                                                  \
-            for (uint v = 0; v < sg; v++) g += wg[v], e += we[v];                                         \
-            g += pg, e += pe;                                                                             \
-            if (gt || (eq && e < (QUOTA))) { EMIT(i, g + min(e, (QUOTA))); }                             \
-            for (uint v = 0; v < nsg; v++) base_g += wg[v], base_e += we[v];                              \
-            threadgroup_barrier(mem_flags::mem_threadgroup);                                              \
-        }                                                                                                 \
-    }
-
-struct TopkArgs {
+struct TkArgs {
     int pos0, ratio;       // row j has n = (pos0 + j + 1) / ratio scores
     uint sstride;          // floats between score rows
-    uint k;                // index_topk
+    uint k;                // elements to keep: index_topk (picks) or candidate_topk_blocks (blocks)
     uint pstride;          // ints between pick rows
-    int use_mask;          // 1: scores outside the candidate blocks are -inf
+    int use_mask;          // picks: scores outside the candidate blocks are -inf (when there are more blocks than cand_k)
     uint block;            // candidate block size
     uint kstride;          // bytes between keep rows
     uint cand_k;           // candidate_topk_blocks
+    int mode;              // 0 picks from the scores, 1 candidate blocks
+    uint cstride;          // chunks per row in the count scratch
 };
 
-// Row j's picks: the indices of its min(k, n) largest scores in ascending order (lowest index first among equal
-// scores), as official topk(...).indices.sort(). One threadgroup of 1024 per row.
-kernel void k_index_topk(device const float *score [[buffer(0)]], device int *picks [[buffer(1)]],
-                         device const uchar *keep [[buffer(2)]], constant TopkArgs &a [[buffer(3)]],
-                         uint j [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                         uint nt [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
-                         uint lane [[thread_index_in_simdgroup]], uint nsg [[simdgroups_per_threadgroup]]) {
-    threadgroup atomic_uint hist[256];
-    threadgroup uint prefix, need;
-    threadgroup uint wg[32], we[32];
-    const uint n = uint((a.pos0 + int(j) + 1) / a.ratio);
-    device const float *s = score + j * a.sstride;
-    device int *pk = picks + j * a.pstride;
-    device const uchar *kp = keep + j * a.kstride;
-    const bool masked = a.use_mask && (n + a.block - 1) / a.block > a.cand_k;
-    if (n <= a.k) {
-        for (uint i = tid; i < n; i += nt) pk[i] = int(i);
-        return;
-    }
-#define IKEY(i) fkey((masked && !kp[(i) / a.block]) ? -INFINITY : s[(i)])
-    uint T, quota;
-    RADIX_SELECT(IKEY, n, a.k, T, quota)
-#define IEMIT(i, slot) pk[(slot)] = int(i)
-    ORDERED_PASS(IKEY, n, T, quota, IEMIT)
-#undef IKEY
-#undef IEMIT
+inline uint tk_scores(constant TkArgs &a, uint j) { return uint((a.pos0 + int(j) + 1) / a.ratio); }
+inline uint tk_n(constant TkArgs &a, uint j) {
+    const uint n = tk_scores(a, j);
+    return a.mode ? (n + a.block - 1) / a.block : n;
 }
-
 // A block's key: its best score; the block of the newest position pinned at +inf.
 inline uint bkey(device const float *s, uint n, uint block, uint last, uint b) {
     if (b == last) return fkey(INFINITY);
@@ -416,41 +395,145 @@ inline uint bkey(device const float *s, uint n, uint block, uint last, uint b) {
     for (uint i = b * block; i < min(n, (b + 1) * block); i++) m = max(m, s[i]);
     return fkey(m);
 }
+inline uint tk_key(constant TkArgs &a, device const float *s, device const uchar *kp, uint ns, bool masked, uint i) {
+    if (a.mode == 0) return fkey((masked && !kp[i / a.block]) ? -INFINITY : s[i]) >> 16;
+    return bkey(s, ns, a.block, (ns - 1) / a.block, i) >> 16;
+}
+inline bool tk_masked(constant TkArgs &a, uint ns) { return a.mode == 0 && a.use_mask && (ns + a.block - 1) / a.block > a.cand_k; }
 
-// The candidate source layer: keep[j][b] = 1 for the cand_k blocks of `block` scores with the highest best score, the
-// block of the newest position pinned (official select_candidate_blocks); all blocks when there are no more than cand_k.
-kernel void k_cand_blocks(device const float *score [[buffer(0)]], device uchar *keep [[buffer(1)]],
-                          constant TopkArgs &a [[buffer(2)]], uint j [[threadgroup_position_in_grid]],
-                          uint tid [[thread_index_in_threadgroup]], uint nt [[threads_per_threadgroup]],
-                          uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
-                          uint nsg [[simdgroups_per_threadgroup]]) {
-    threadgroup atomic_uint hist[256];
-    threadgroup uint prefix, need;
-    threadgroup uint wg[32], we[32];
-    const uint n = uint((a.pos0 + int(j) + 1) / a.ratio);
-    const uint nb = (n + a.block - 1) / a.block;
+// grid (ceil(max n / 4096), rows), 256 threads: 16 elements each
+kernel void k_tk_hist(device const float *score [[buffer(0)]], device const uchar *keep [[buffer(1)]],
+                      device atomic_uint *hist [[buffer(2)]], constant TkArgs &a [[buffer(3)]],
+                      uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]]) {
+    const uint j = tg.y, n = tk_n(a, j), ns = tk_scores(a, j);
+    if (n <= a.k || tg.x * 4096 >= n) return;
     device const float *s = score + j * a.sstride;
-    device uchar *kp = keep + j * a.kstride;
-    if (nb <= a.cand_k) {
-        for (uint b = tid; b < nb; b += nt) kp[b] = 1;
+    device const uchar *kp = keep + j * a.kstride;
+    device atomic_uint *h = hist + j * 65536;
+    const bool masked = tk_masked(a, ns);
+    for (uint e = 0; e < 16; e++) {
+        const uint i = tg.x * 4096 + e * 256 + tid;
+        const uint bin = i < n ? tk_key(a, s, kp, ns, masked, i) : 0xffffffffu;
+        const uint first = simd_broadcast_first(bin);
+        const uint same = simd_sum(bin == first ? 1u : 0u);
+        if (lane == 0 && first != 0xffffffffu) atomic_fetch_add_explicit(&h[first], same, memory_order_relaxed);
+        if (bin != first && bin != 0xffffffffu) atomic_fetch_add_explicit(&h[bin], 1u, memory_order_relaxed);
+    }
+}
+
+// grid (rows), 1024 threads: thread t sums bins 65535 - 64 t - 63 .. 65535 - 64 t
+kernel void k_tk_select(device uint *hist [[buffer(0)]], device uint *sel [[buffer(1)]], constant TkArgs &a [[buffer(2)]],
+                        uint j [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint tot[32];
+    const uint n = tk_n(a, j);
+    if (n <= a.k) {
+        if (tid == 0) sel[2 * j] = 0, sel[2 * j + 1] = 0;
         return;
     }
-    for (uint b = tid; b < nb; b += nt) kp[b] = 0;
+    device uint *h = hist + j * 65536;
+    const int top = 65535 - 64 * int(tid);
+    uint sum = 0;
+    for (int b = top; b > top - 64; b--) sum += h[b];
+    const uint px = simd_prefix_exclusive_sum(sum), st = simd_sum(sum);
+    if (lane == 0) tot[sg] = st;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint before = px;
+    for (uint v = 0; v < sg; v++) before += tot[v];
+    if (before < a.k && before + sum >= a.k) {
+        uint c = before;
+        for (int b = top; b > top - 64; b--) {
+            const uint hb = h[b];
+            if (c + hb >= a.k) {
+                sel[2 * j] = uint(b), sel[2 * j + 1] = a.k - c;
+                break;
+            }
+            c += hb;
+        }
+    }
     threadgroup_barrier(mem_flags::mem_device);
-    const uint last = (n - 1) / a.block;
-#define BKEY(b) bkey(s, n, a.block, last, (b))
-    uint T, quota;
-    RADIX_SELECT(BKEY, nb, a.cand_k, T, quota)
-#define BEMIT(b, slot) kp[(b)] = 1
-    ORDERED_PASS(BKEY, nb, T, quota, BEMIT)
-#undef BKEY
-#undef BEMIT
+    for (int b = top; b > top - 64; b--) h[b] = 0;
+}
+
+// grid (ceil(max n / 1024), rows), 256 threads: 4 consecutive elements each
+kernel void k_tk_count(device const float *score [[buffer(0)]], device const uchar *keep [[buffer(1)]],
+                       device const uint *sel [[buffer(2)]], device uint *cnt [[buffer(3)]], constant TkArgs &a [[buffer(4)]],
+                       uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint tg_g[8], tg_e[8];
+    const uint j = tg.y, n = tk_n(a, j), ns = tk_scores(a, j);
+    if (tg.x * 1024 >= n) return;
+    device const float *s = score + j * a.sstride;
+    device const uchar *kp = keep + j * a.kstride;
+    const bool masked = tk_masked(a, ns);
+    const uint T = sel[2 * j];
+    uint g = 0, e = 0;
+    for (uint u = 0; u < 4; u++) {
+        const uint i = tg.x * 1024 + 4 * tid + u;
+        if (i >= n) break;
+        const uint key = n <= a.k ? 0xffffffffu : tk_key(a, s, kp, ns, masked, i);
+        g += key > T ? 1u : 0u, e += key == T ? 1u : 0u;
+    }
+    g = simd_sum(g), e = simd_sum(e);
+    if (lane == 0) tg_g[sg] = g, tg_e[sg] = e;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        uint G = 0, E = 0;
+        for (uint v = 0; v < 8; v++) G += tg_g[v], E += tg_e[v];
+        cnt[(j * a.cstride + tg.x) * 2] = G, cnt[(j * a.cstride + tg.x) * 2 + 1] = E;
+    }
+}
+
+kernel void k_tk_emit(device const float *score [[buffer(0)]], device const uchar *keep_in [[buffer(1)]],
+                      device const uint *sel [[buffer(2)]], device const uint *cnt [[buffer(3)]], device int *picks [[buffer(4)]],
+                      device uchar *keep_out [[buffer(5)]], constant TkArgs &a [[buffer(6)]],
+                      uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint tg_g[8], tg_e[8], base[2];
+    const uint j = tg.y, n = tk_n(a, j), ns = tk_scores(a, j);
+    if (tg.x * 1024 >= n) return;
+    device const float *s = score + j * a.sstride;
+    device const uchar *kp = keep_in + j * a.kstride;
+    const bool masked = tk_masked(a, ns);
+    const uint T = sel[2 * j], quota = sel[2 * j + 1];
+    if (sg == 0) {  // the kept ones of the earlier chunks
+        uint G = 0, E = 0;
+        for (uint c = lane; c < tg.x; c += 32) G += cnt[(j * a.cstride + c) * 2], E += cnt[(j * a.cstride + c) * 2 + 1];
+        G = simd_sum(G), E = simd_sum(E);
+        if (lane == 0) base[0] = G, base[1] = E;
+    }
+    uint key[4], g = 0, e = 0;
+    for (uint u = 0; u < 4; u++) {
+        const uint i = tg.x * 1024 + 4 * tid + u;
+        key[u] = i >= n ? 0u : (n <= a.k ? 0xffffffffu : tk_key(a, s, kp, ns, masked, i));
+        if (i < n) g += key[u] > T ? 1u : 0u, e += key[u] == T ? 1u : 0u;
+    }
+    const uint pg = simd_prefix_exclusive_sum(g), pe = simd_prefix_exclusive_sum(e);
+    const uint sgg = simd_sum(g), sge = simd_sum(e);
+    if (lane == 0) tg_g[sg] = sgg, tg_e[sg] = sge;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint G = base[0] + pg, E = base[1] + pe;
+    for (uint v = 0; v < sg; v++) G += tg_g[v], E += tg_e[v];
+    for (uint u = 0; u < 4; u++) {
+        const uint i = tg.x * 1024 + 4 * tid + u;
+        if (i >= n) break;
+        const bool gt = key[u] > T, eq = key[u] == T;
+        const bool kept = gt || (eq && E < quota);
+        if (a.mode == 0) {
+            if (kept) picks[j * a.pstride + G + min(E, quota)] = int(i);
+        } else {
+            keep_out[j * a.kstride + i] = kept ? 1 : 0;
+        }
+        G += gt ? 1u : 0u, E += eq ? 1u : 0u;
+    }
 }
 
 // ---- sparse attention (official sparse_attn over the window and the picked compressed rows, with the sink) ----------
 
 struct AttnArgs {
     uint heads, d;         // 64, 512
+    uint rope;
     int pos0;
     uint window, ring;     // window positions; the window cache's slots (ring >= window + rows)
     int ratio;             // 0: no compressed rows
@@ -502,78 +585,90 @@ kernel void k_attn_scores(device const float *q [[buffer(0)]], device const usho
     }
 }
 
-// Softmax with the sink and the weighted sum of the rows, as official sparse_attn_kernel does it: the list in blocks of
-// 64 (the official list: the 128 window slots oldest first, unfilled ones -1, then the picks), a running max m_b over
-// the blocks, probabilities rounded to bf16 against the running max of their block, fp32 sums:
-//   out[j][h][i] = bf16(sum_t bf16(exp(s_t - m_b(t))) e^(m_b(t) - m) v_t[i] / (sum_t exp(s_t - m_b(t)) e^(m_b(t) - m)
-//                       + exp(sink_h - m))), m the last running max.
-// 4 heads x 128 dims per threadgroup of 128 threads; grid (d / 128, heads / 4, n).
-kernel void k_attn_out(device const float *sc [[buffer(0)]], device const ushort *win [[buffer(1)]],
-                       device const ushort *comp [[buffer(2)]], device const int *picks [[buffer(3)]],
-                       device const float *sink [[buffer(4)]], device float *out [[buffer(5)]],
-                       constant AttnArgs &a [[buffer(6)]], uint3 tg [[threadgroup_position_in_grid]],
-                       uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
-                       uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float4 pr[640];
-    threadgroup uint rowoff[640];
-    threadgroup float red[4];
-    threadgroup float mb[4][16];  // running max after block b
-    const uint j = tg.z, h0 = tg.y * 4, i = tg.x * 128 + tid;
+// Softmax with the sink, as official sparse_attn_kernel does it: the list in blocks of 64 (the official list: the 128
+// window slots oldest first, unfilled ones -1, then the picks), a running max m_b over the blocks, probabilities rounded
+// to bf16 against the running max of their block, fp32 sums. In place over the scores:
+//   p_t = bf16(exp(s_t - m_b(t))) e^(m_b(t) - m),  den = sum_t exp(s_t - m_b(t)) e^(m_b(t) - m) + exp(sink - m)
+// with m the last running max. One simdgroup per head; grid (heads / 4, n), 128 threads.
+kernel void k_attn_soft(device float *sc [[buffer(0)]], device const float *sink [[buffer(1)]], device float *den [[buffer(2)]],
+                        constant AttnArgs &a [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]],
+                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint j = tg.y, h = tg.x * 4 + sg;
     const int pos = a.pos0 + int(j);
     uint nwin;
     const uint cnt = attn_count(a, pos, nwin);
     const uint off = a.window - nwin;  // list entry t is entry t + off of the official list
     const uint nblk = (off + cnt + 63) / 64;
-    device const float *s = sc + ((size_t)j * a.heads + h0) * a.lmax;
-    {  // simdgroup hh: the running maxima and the sum of head h0 + hh
-        const uint hh = sg;
-        device const float *sh = s + hh * a.lmax;
-        float m = -1e30f;
-        for (uint b = 0; b < nblk; b++) {
-            const int t0 = int(b * 64) - int(off);
-            float bm = -INFINITY;
-            for (int t = t0 + int(lane); t < t0 + 64; t += 32)
-                if (t >= 0 && t < int(cnt)) bm = max(bm, sh[t]);
-            m = max(m, simd_max(bm));
-            if (lane == 0) mb[hh][b] = m;
-        }
-        float sum = 0.0f;
-        for (uint t = lane; t < cnt; t += 32) {
-            const float m_b = mb[hh][(t + off) / 64];
-            sum += exp(sh[t] - m_b) * exp(m_b - m);
-        }
-        sum = simd_sum(sum);
-        if (lane == 0) red[hh] = sum + exp(sink[h0 + hh] - m);
+    device float *sh = sc + ((size_t)j * a.heads + h) * a.lmax;
+    float mb[16];
+    float m = -1e30f;
+    for (uint b = 0; b < nblk; b++) {
+        const int t0 = int(b * 64) - int(off);
+        float bm = -INFINITY;
+        for (int t = t0 + int(lane); t < t0 + 64; t += 32)
+            if (t >= 0 && t < int(cnt)) bm = max(bm, sh[t]);
+        m = max(m, simd_max(bm));
+        mb[b] = m;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint last = nblk - 1;
+    float sum = 0.0f;
+    for (uint t = lane; t < cnt; t += 32) {
+        const float m_b = mb[(t + off) / 64];
+        const float e = exp(sh[t] - m_b), f = exp(m_b - m);
+        sum += e * f;
+        sh[t] = bf16r(e) * f;
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) den[j * a.heads + h] = sum + exp(sink[h] - m);
+}
+
+// The weighted sum of the rows over a quarter of the list: part[j][q][h][i] = sum_t p_t v_t[i] for t in quarter q.
+// 4 heads x 128 dims per threadgroup of 128 threads; grid (d / 128, heads / 4, 4 n).
+kernel void k_attn_pv(device const float *sc [[buffer(0)]], device const ushort *win [[buffer(1)]],
+                      device const ushort *comp [[buffer(2)]], device const int *picks [[buffer(3)]],
+                      device float *part [[buffer(4)]], constant AttnArgs &a [[buffer(5)]],
+                      uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float4 pr[160];
+    threadgroup uint rowoff[160];
+    const uint j = tg.z / 4, q = tg.z % 4, h0 = tg.y * 4, i = tg.x * 128 + tid;
+    const int pos = a.pos0 + int(j);
+    uint nwin;
+    const uint cnt = attn_count(a, pos, nwin);
+    const uint len = (cnt + 3) / 4, t0 = q * len, t1 = min(cnt, t0 + len);
+    device const float *s = sc + ((size_t)j * a.heads + h0) * a.lmax;
     device const int *pk = picks + j * a.pstride;
-    for (uint t = tid; t < cnt; t += 128) {
-        const uint b = (t + off) / 64;
-        float4 p;
-        for (uint hh = 0; hh < 4; hh++)
-            p[hh] = bf16r(exp(s[hh * a.lmax + t] - mb[hh][b])) * exp(mb[hh][b] - mb[hh][last]);
-        pr[t] = p;
-        rowoff[t] = t < nwin ? (uint(pos - int(nwin) + 1 + int(t)) % a.ring) * a.d : uint(pk[t - nwin]) * a.d;
+    for (uint t = t0 + tid; t < t1; t += 128) {
+        pr[t - t0] = float4(s[t], s[a.lmax + t], s[2 * a.lmax + t], s[3 * a.lmax + t]);
+        rowoff[t - t0] = t < nwin ? (uint(pos - int(nwin) + 1 + int(t)) % a.ring) * a.d : uint(pk[t - nwin]) * a.d;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float4 acc = 0.0f;
-    uint t = 0;
-    for (; t + 8 <= nwin; t += 8) {
+    uint t = t0;
+    const uint w1 = min(t1, max(t0, nwin));  // window rows t0 .. w1 - 1, then compressed rows
+    for (; t + 8 <= w1; t += 8) {
         float v[8];
-        for (uint u = 0; u < 8; u++) v[u] = bf16_val(win[rowoff[t + u] + i]);
-        for (uint u = 0; u < 8; u++) acc += pr[t + u] * v[u];
+        for (uint u = 0; u < 8; u++) v[u] = bf16_val(win[rowoff[t - t0 + u] + i]);
+        for (uint u = 0; u < 8; u++) acc += pr[t - t0 + u] * v[u];
     }
-    for (; t < nwin; t++) acc += pr[t] * bf16_val(win[rowoff[t] + i]);
-    for (; t + 8 <= cnt; t += 8) {
+    for (; t < w1; t++) acc += pr[t - t0] * bf16_val(win[rowoff[t - t0] + i]);
+    for (; t + 8 <= t1; t += 8) {
         float v[8];
-        for (uint u = 0; u < 8; u++) v[u] = bf16_val(comp[rowoff[t + u] + i]);
-        for (uint u = 0; u < 8; u++) acc += pr[t + u] * v[u];
+        for (uint u = 0; u < 8; u++) v[u] = bf16_val(comp[rowoff[t - t0 + u] + i]);
+        for (uint u = 0; u < 8; u++) acc += pr[t - t0 + u] * v[u];
     }
-    for (; t < cnt; t++) acc += pr[t] * bf16_val(comp[rowoff[t] + i]);
-    device float *o = out + ((size_t)j * a.heads + h0) * a.d + i;
-    o[0] = bf16r(acc.x / red[0]);
-    o[a.d] = bf16r(acc.y / red[1]);
-    o[2 * a.d] = bf16r(acc.z / red[2]);
-    o[3 * a.d] = bf16r(acc.w / red[3]);
+    for (; t < t1; t++) acc += pr[t - t0] * bf16_val(comp[rowoff[t - t0] + i]);
+    device float *o = part + (((size_t)j * 4 + q) * a.heads + h0) * a.d + i;
+    o[0] = acc.x, o[a.d] = acc.y, o[2 * a.d] = acc.z, o[3 * a.d] = acc.w;
+}
+
+// o[j][h] = act_quant(rope^-1(bf16((part_0 + part_1 + part_2 + part_3) / den[j][h]))): the attention's output, its RoPE
+// removed at the row's position and FP8 per 32 (official: o, apply_rotary_emb(inverse), act_quant before wo_a).
+// One threadgroup of d threads per (head, row).
+kernel void k_attn_comb(device const float *part [[buffer(0)]], device const float *den [[buffer(1)]],
+                        device float *out [[buffer(2)]], constant AttnArgs &a [[buffer(3)]], device const float *table [[buffer(4)]],
+                        uint2 tg [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]]) {
+    const uint h = tg.x, j = tg.y, hd = a.heads * a.d;
+    device const float *p = part + (size_t)j * 4 * hd + h * a.d + i;
+    float v = bf16r((((p[0] + p[hd]) + p[2 * hd]) + p[3 * hd]) / den[j * a.heads + h]);
+    v = rope_quant_val(v, i, a.d, a.rope, table, a.pos0 + int(j), 1, QM_FP8);
+    out[(size_t)j * hd + h * a.d + i] = v;
 }
