@@ -196,6 +196,20 @@ int main(int argc, char **argv) {
         // linear's kernels sum in another order at 1 row (row-dot) than at 3+ (simdgroup matrix), so a row's bits depend on
         // n since the switch to them; the token must not
         T.check(buf_as<int>(a.top)[0] == top_scr[0], "n=1 forward's token == row 0 of n=4's", "logits %.6f / %.6f", buf_as<float>(a.top)[P], val_scr[0]);
+        {  // run to run: the same forward twice gives the same final xn and greedy tokens, bit for bit
+            int bad = 0;
+            for (int nn : {1, 8}) {
+                set_tokens(nn, 0);
+                forward(nn, false);
+                std::vector<float> x1(buf_as<float>(a.xn), buf_as<float>(a.xn) + (size_t)nn * D);
+                std::vector<int> t1(buf_as<int>(a.top), buf_as<int>(a.top) + nn);
+                for (int rep = 0; rep < 3; rep++) {
+                    forward(nn, false);
+                    bad += memcmp(x1.data(), a.xn.contents, x1.size() * 4) != 0 || memcmp(t1.data(), a.top.contents, nn * 4) != 0;
+                }
+            }
+            T.check(bad == 0, "deterministic: 4 forwards of the same tokens give the same bits (n = 1, 8)", "%g differ", bad);
+        }
         for (int nn : {1, 2, 4, 8}) {
             set_tokens(nn, 0);
             double best_s = 1e30, best_f = 1e30;

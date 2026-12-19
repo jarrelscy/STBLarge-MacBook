@@ -41,7 +41,7 @@ int main(int argc, char **argv) {
             if (s >= 2) total_ms += ms, total_steps++;  // the first steps of a prompt warm caches
         }
         printf("\n");
-        if (tok < 0) return fprintf(stderr, "step failed\n"), 1;
+        if (tok < 0) return fprintf(stderr, "step failed: %s\n", stbl_error(m)), 1;
     }
     printf("mean step %.2f ms over %d steps\n", total_ms / total_steps, total_steps);
     stbl_close(m);

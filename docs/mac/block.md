@@ -124,6 +124,15 @@ prompts. So the screen pays at every row count. The head alone, GPU time, with f
 | 4 | 1.33 to 1.41 ms | 2.43 to 2.62 ms | 1.51 ms | 2.39 ms |
 | 8 | 1.48 ms | 2.59 ms | 3.12 to 4.96 ms | 3.00 to 4.08 ms |
 
+Two later runs of `make screen-real`, while other agents ran two engines and the ref job (12% memory free):
+
+- One run went through prompts 0 to 2 and stopped in prompt 3 at "the GPU did not reach its routing (timeout)", the
+  engine's host wait. Its prompt 2 tokens left the first run's after 33 tokens.
+- The other failed at prompt 0 the same way.
+
+The block path is deterministic: test_api's 4 forwards of the same tokens give the same bits at n = 1 and 8. So that
+divergence comes from elsewhere in the step (for the engine to look at; the CUDA engine is deterministic).
+
 `head(full=false)` is therefore screened at every n (`STBL_MAC_SCREEN_ROWS=k` limits it to k rows; with the own kernels
 the default is 4).
 
@@ -217,6 +226,10 @@ The embedding is shared: `block::embed_buffer(b)` (below) lets dspark drop its o
 ## Requests to other modules
 
 - **engine**:
+  - Two greedy runs of the same prompt through libstbl.dylib (`make screen-real`, under heavy load from other jobs)
+    diverged after 33 tokens, and a later run hit "the GPU did not reach its routing (timeout)". The block module is
+    deterministic run to run (test_api), so please check the step's determinism under load: expert reads landing,
+    events, Engram rows.
   - `combine` adds the routed outputs in ascending expert id, the official `MoE.forward` order. That is bit for bit the
     reference's, given the same expert outputs. The engine's doc says rank order, the CUDA engine's; `STBL_MAC_MOE_SUM=rank`
     gives that.
