@@ -17,6 +17,16 @@
 #include "dspark/formats.h"
 #include "dspark/st_reader.h"
 
+// dspark.mm's streamed-expert server (DSPARK_STREAM=1) calls the expert store; this test links no store and never streams
+#include "experts/experts.h"
+namespace stbl::mac::experts {
+int resolve(Store *, int, const Route &) { throw std::runtime_error("test: no expert store"); }
+bool wait(Store *, int, uint64_t, std::string &) { return false; }
+void release(Store *, int) {}
+id<MTLBuffer> pool(const Store *) { return nil; }
+size_t expert_bytes(const Store *, int) { return 0; }
+}  // namespace stbl::mac::experts
+
 // the library's embedded Metal table: none in this test (the drafter reads dspark.metal from its path)
 struct StblMetalSource {
     const char *name, *text;

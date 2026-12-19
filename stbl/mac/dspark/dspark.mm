@@ -4,12 +4,14 @@
 
 #include <string.h>
 
+#include <chrono>
 #include <memory>
 #include <stdexcept>
 
 #include "block/block.h"
 #include "core/safetensors.h"
 #include "dspark/drafter.h"
+#include "experts/experts.h"
 
 // the modules' Metal sources embedded in the library (stbl/mac/Makefile, engine/embed_metal.py)
 struct StblMetalSource {
@@ -61,8 +63,66 @@ std::string embedded_source() {
 
 }  // namespace
 
+// DSPARK_STREAM=1: the drafter's routed experts from the engine's expert store (groups layers .. layers + blocks - 1),
+// sharing its cache with the main model's experts instead of 6.7 GiB of resident copies.
+struct StoreServer : ExpertServer {
+    const Modules *m;
+    std::vector<Route> r;
+    uint64_t serves = 0, missed = 0;  // STBL_MAC_PROFILE: blocks served, those that waited for reads, and the wait
+    double wait_s = 0, serve_s = 0;
+    ~StoreServer() override {
+        if (getenv("STBL_MAC_PROFILE"))
+            fprintf(stderr, "stbl: profile: drafter experts: %llu blocks served (%.3f ms each), %llu waited for reads (%.2f ms each)\n",
+                    (unsigned long long)serves, serves ? serve_s * 1e3 / serves : 0.0, (unsigned long long)missed,
+                    missed ? wait_s * 1e3 / missed : 0.0);
+    }
+    explicit StoreServer(const Modules *mods, int blocks) : m(mods), r(blocks) {
+        id<MTLDevice> dev = mods->ctx->dev;
+        auto b = [&](size_t n) {
+            id<MTLBuffer> x = [dev newBufferWithLength:n * 4 options:MTLResourceStorageModeShared];
+            if (!x) throw std::runtime_error("dspark: cannot allocate a route");
+            memset([x contents], 0, n * 4);
+            return x;
+        };
+        for (int i = 0; i < blocks; i++) {
+            r[i].group = mods->cfg->layers + i;
+            r[i].ids = b(kMaxPos * kMaxTopk), r[i].w = b(kMaxPos * kMaxTopk), r[i].hit = b(kMaxPos * kMaxTopk);
+            r[i].slot = b(kMaxPos * kMaxTopk), r[i].miss = b(1 + kMaxPos * kMaxTopk), r[i].guess = b(1 + kMaxGuess);
+        }
+    }
+    void serve(int blk, const int *ids, int n, int topk, int *slots) override {
+        if (!m->experts) throw std::runtime_error("dspark: streamed experts before the expert store opened");
+        const auto t0 = std::chrono::steady_clock::now();
+        serves++;
+        Route &rt = r[blk];
+        int32_t *ri = (int32_t *)[rt.ids contents];
+        for (int j = 0; j < n; j++)
+            for (int k = 0; k < topk; k++) ri[j * kMaxTopk + k] = ids[j * topk + k];
+        ((int32_t *)[rt.guess contents])[0] = 0;
+        const int pending = experts::resolve(m->experts, n, rt);
+        if (pending < 0) throw std::runtime_error("dspark: the expert store has no free slot");
+        if (pending > 0) {
+            const auto tw = std::chrono::steady_clock::now();
+            std::string e;
+            if (!experts::wait(m->experts, rt.group, 30ull * 1000000000ull, e)) throw std::runtime_error("dspark: expert read: " + e);
+            missed++, wait_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - tw).count();
+        }
+        const int32_t *rs = (const int32_t *)[rt.slot contents];
+        for (int j = 0; j < n; j++)
+            for (int k = 0; k < topk; k++) slots[j * topk + k] = rs[j * kMaxTopk + k];
+        serve_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    }
+    void release() override {
+        if (!m->experts) return;
+        for (const Route &x : r) experts::release(m->experts, x.group);
+    }
+    id<MTLBuffer> pool() override { return experts::pool(m->experts); }
+    size_t stride() override { return experts::expert_bytes(m->experts, m->cfg->layers); }
+};
+
 struct Dspark {
     std::unique_ptr<Drafter> d;
+    std::unique_ptr<StoreServer> server;
     const Modules *m = nullptr;
     int batch_pos0 = 0;
 };
@@ -81,10 +141,16 @@ Dspark *load(const Modules &m, std::string &err) {
             // the block module's BF16 embedding table, shared (block loads before the drafter)
             id<MTLBuffer> emb = m.block ? block::embed_buffer(m.block) : nil;
             if (const char *v = getenv("DSPARK_OWN_EMBED"); v && v[0] && atoi(v)) emb = nil;
-            x->d = Drafter::open(src, c, ctx, m.ctx->dev, m.ctx->queue, embedded_source(), emb, 0);
+            // in the engine (it gives its routes; the expert store opens after the drafter) the routed experts are streamed
+            // through the store by default (DSPARK_STREAM=0: resident, 6.7 GiB more fixed and that much less cache)
+            x->d = Drafter::open(src, c, ctx, m.ctx->dev, m.ctx->queue, embedded_source(), emb, 0, m.routes != nullptr);
         }
         // the rule's switches as the CUDA engine reads them (core/engine_load.cu): STBL_CONF_MARGIN (1), STBL_CONF_DYN_VER (1;
         // STBL_CONF_PRICE its older name)
+        if (x->d->streams()) {
+            x->server = std::make_unique<StoreServer>(&m, c.blocks);
+            x->d->set_server(x->server.get());
+        }
         RuleSwitches &sw = x->d->switches();
         if (const char *v = getenv("STBL_CONF_MARGIN"); v && v[0]) sw.margin = atoi(v) != 0;
         const char *dv = getenv("STBL_CONF_DYN_VER");

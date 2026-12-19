@@ -61,6 +61,20 @@ struct DraftTiming {
     int steps = 0, flushed = 0;
 };
 
+#ifdef __OBJC__
+// The routed experts served from a shared expert cache instead of resident copies (DSPARK_STREAM=1 when the drafter is
+// opened; the engine's expert store, groups layers .. layers + 2). Per block, once its routing is done, serve() gets the
+// block's expert ids (n x topk, row-major) and writes each one's slot in pool() (slot s at s * stride()); it returns once
+// they have landed. release() follows the draft's GPU work.
+struct ExpertServer {
+    virtual ~ExpertServer() = default;
+    virtual void serve(int block, const int *ids, int n, int topk, int *slots) = 0;
+    virtual void release() = 0;
+    virtual id<MTLBuffer> pool() = 0;
+    virtual size_t stride() = 0;
+};
+#endif
+
 class Drafter {
    public:
     ~Drafter();
@@ -75,7 +89,8 @@ class Drafter {
     // embed: the main model's BF16 embedding table [vocab][dim] at byte offset embed_off, shared (the block module's), in
     // place of a copy of embed.weight of its own (1.32 GB); nil: its own copy.
     static std::unique_ptr<Drafter> open(const TensorSource &src, const Config &c, int ctx, id<MTLDevice> dev, id<MTLCommandQueue> q,
-                                         const std::string &metal, id<MTLBuffer> embed = nil, size_t embed_off = 0);
+                                         const std::string &metal, id<MTLBuffer> embed = nil, size_t embed_off = 0,
+                                         bool stream = false);  // stream: no resident routed experts (set_server; DSPARK_STREAM overrides)
     static std::unique_ptr<Drafter> synthetic(uint64_t seed, int ctx, const Config &c, id<MTLDevice> dev, id<MTLCommandQueue> q,
                                               const std::string &metal);
     // The target side: the BF16 mean of the hc copies of the stream h (rows [n][hc][dim] at byte offset off) for target layer
@@ -83,7 +98,9 @@ class Drafter {
     // positions). Encoded on the engine's encoder; forward_done follows.
     void encode_capture(id<MTLComputeCommandEncoder> enc, int t, id<MTLBuffer> h, size_t off, int pos0, int n);
     id<MTLDevice> device() const;
+    void set_server(ExpertServer *s);  // required before the first draft when streams()
 #endif
+    bool streams() const;  // opened with DSPARK_STREAM=1: no resident routed experts
     const Config &config() const;
     DraftCalib &calib();
     RuleState &rule_state();

@@ -120,6 +120,12 @@ struct Drafter::Impl {
     // the linear module's kernels for every weight-heavy product (DSPARK_OWN=1: this module's own, for comparison)
     linear::Linear lin;
     bool own = false;
+    // DSPARK_STREAM=1: the routed experts come from `server` (the engine's expert store); a block's routing then ends the
+    // command buffer (cur_cb, run_blocks's), the host serves the ids, and a new one continues
+    bool stream = false;
+    ExpertServer *server = nullptr;
+    id<MTLCommandBuffer> __strong *cur_cb = nullptr;
+    std::vector<id<MTLBuffer>> sslot_b;  // each block's slots in the server's pool [kMaxPos][topk]
     std::vector<id<MTLBuffer>> rids_b, rwts_b;  // each block's routing (linear's routed reads them from offset 0)
 
     std::vector<Block> B;
@@ -201,7 +207,7 @@ struct Drafter::Impl {
         scores = fbuf((size_t)c.blocks * M * c.experts), rids = fbuf((size_t)c.blocks * M * c.topk), rwts = fbuf((size_t)c.blocks * M * c.topk);
         ones = fbuf(M * c.topk), shscr = fbuf(M * 2 * c.inter);
         for (size_t i = 0; i < M * c.topk; i++) ((int *)[ones contents])[i] = 1;
-        for (int b = 0; b < c.blocks; b++) rids_b.push_back(fbuf(M * c.topk)), rwts_b.push_back(fbuf(M * c.topk));
+        for (int b = 0; b < c.blocks; b++) rids_b.push_back(fbuf(M * c.topk)), rwts_b.push_back(fbuf(M * c.topk)), sslot_b.push_back(fbuf(M * c.topk));
         groups = fbuf((size_t)c.blocks * kGroupInts), xqm = fbuf(M * D), gsh = fbuf(M * c.inter), ush = fbuf(M * c.inter), midsh = fbuf(M * c.inter);
         mid = fbuf(M * c.topk * c.inter), eo = fbuf(M * c.topk * D), shout = fbuf(M * D);
         logits = fbuf(M * (size_t)c.vocab), emb = fbuf(c.rank), top2 = fbuf(M * 2), pick = fbuf(M), toks = fbuf(M), cs = fbuf(M * c.rope);
@@ -378,7 +384,7 @@ struct Drafter::Impl {
         linear(e, b.wo_b, low, 0, sub, 0, n);
     }
     // DSpark MoE: 128 experts top 3 and the shared expert, x = xn -> sub
-    void moe(id<MTLComputeCommandEncoder> e, Block &b, int n) {
+    void moe(__strong id<MTLComputeCommandEncoder> &e, Block &b, int n) {
         const size_t ro = (size_t)(&b - B.data()) * kMaxPos * c.topk * 4;  // each block's routing kept apart (tests read it)
         const size_t so = (size_t)(&b - B.data()) * kMaxPos * c.experts;
         gemv(e, b.gate, xn, 0, c.dim, scores, so, c.experts, n, false);
@@ -397,8 +403,21 @@ struct Drafter::Impl {
         if (!own) {
             // linear's routed experts on the resident slots (slot = expert id; all hits): each distinct expert read once,
             // gate + up + SwiGLU + weight + FP8 quant, then down, row j * topk + k of eo
-            linear::routed_encode(e, c.dim, c.inter, c.swiglu_limit, c.topk, b.experts, slot->bytes, c.topk, xn, eo, n, rwts_b[bi], ones,
-                                  rids_b[bi], 0);
+            if (stream) {  // the routing on the host: end this command buffer, serve the ids, continue in a new one
+                if (!server || !cur_cb) throw std::runtime_error("dspark: streamed experts without a server or a command buffer");
+                [e endEncoding];
+                [*cur_cb commit];
+                [*cur_cb waitUntilCompleted];
+                if ([*cur_cb status] == MTLCommandBufferStatusError) throw std::runtime_error("dspark: a block's command buffer failed");
+                server->serve(bi, (const int *)[rids_b[bi] contents], n, c.topk, (int *)[sslot_b[bi] contents]);
+                *cur_cb = [q commandBuffer];
+                e = [*cur_cb computeCommandEncoder];
+                linear::routed_encode(e, c.dim, c.inter, c.swiglu_limit, c.topk, server->pool(), server->stride(), c.topk, xn, eo, n,
+                                      rwts_b[bi], ones, sslot_b[bi], 0);
+            } else {
+                linear::routed_encode(e, c.dim, c.inter, c.swiglu_limit, c.topk, b.experts, slot->bytes, c.topk, xn, eo, n, rwts_b[bi],
+                                      ones, rids_b[bi], 0);
+            }
             // the shared expert: gate + up + SwiGLU + FP8 quant on the quantized input, then down
             act_quant(e, xn, 0, xq, 0, (uint32_t)(n * c.dim));
             act_quant(e, xn, 0, xqm, 0, (uint32_t)(n * c.dim));  // (kept for the tests: the experts' input)
@@ -484,7 +503,7 @@ struct Drafter::Impl {
     }
 
     // the blocks of the n-position draft block after `token`, head input in xn, features in t0
-    void blocks(id<MTLComputeCommandEncoder> e, int token, int n, int shift) {
+    void blocks(__strong id<MTLComputeCommandEncoder> &e, int token, int n, int shift) {
         const int i = pos - 1, r0 = i + 1 + shift, nwin = std::min(c.window, i + 1);
         int *tk = (int *)[toks contents];
         for (int j = 0; j < n; j++) tk[j] = j == 0 ? token : c.noise;
@@ -683,14 +702,45 @@ struct Drafter::Impl {
         id<MTLCommandBuffer> cb = [q commandBuffer];
         id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
         tm.flushed = flush(e);
-        blocks(e, token, n, 0);
+        cur_cb = &cb;
+        try {
+            blocks(e, token, n, 0);
+        } catch (...) {
+            cur_cb = nullptr;
+            [e endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (stream && server) server->release();
+            throw;
+        }
+        cur_cb = nullptr;
         [e endEncoding];
         tm.encode_us = us_since(t);
         [cb commit];
         [cb waitUntilCompleted];
+        if (stream && server) server->release();
         tm.blocks_us = us_since(t);
         tm.blocks_gpu_us = ([cb GPUEndTime] - [cb GPUStartTime]) * 1e6;
         last_n = n;
+        static const char *tally_path = getenv("STBL_DSPARK_TALLY");  // measuring: each block's routed experts, counted
+        if (tally_path && *tally_path) {
+            static std::vector<uint64_t> tally;
+            static uint64_t calls = 0;
+            tally.resize((size_t)c.blocks * c.experts);
+            for (int b = 0; b < c.blocks; b++) {
+                const int *ids = (const int *)[rids_b[b] contents];
+                for (int i = 0; i < n * c.topk; i++)
+                    if (ids[i] >= 0 && ids[i] < c.experts) tally[(size_t)b * c.experts + ids[i]]++;
+            }
+            if (++calls % 50 == 0)
+                if (FILE *f = fopen(tally_path, "w")) {
+                    for (int b = 0; b < c.blocks; b++) {
+                        for (int x = 0; x < c.experts; x++) fprintf(f, "%llu ", (unsigned long long)tally[(size_t)b * c.experts + x]);
+                        fprintf(f, "\n");
+                    }
+                    fclose(f);
+                }
+        }
     }
     void flush_now() {
         if (ds_pos >= pos) return;
@@ -896,12 +946,15 @@ std::unique_ptr<Drafter> Drafter::open(const std::string &dir, int ctx) {
 }
 
 std::unique_ptr<Drafter> Drafter::open(const TensorSource &source, const Config &cfg, int ctx, id<MTLDevice> dev, id<MTLCommandQueue> q,
-                                       const std::string &metal, id<MTLBuffer> embed, size_t embed_off) {
+                                       const std::string &metal, id<MTLBuffer> embed, size_t embed_off, bool stream) {
     std::unique_ptr<Drafter> d(new Drafter());
     Impl &I = *d->p_;
     I.c = cfg;
     I.ctx = ctx;
+    I.stream = stream;
+    if (const char *v = getenv("DSPARK_STREAM"); v && v[0]) I.stream = atoi(v) != 0;
     I.init_metal(dev, q, metal);
+    if (I.stream && I.own) throw std::runtime_error("dspark: DSPARK_STREAM needs the linear module's kernels (not DSPARK_OWN)");
     const Config &c = I.c;
     I.slot.reset(new SlotLayout(c));
     const Src f{source};
@@ -933,7 +986,8 @@ std::unique_ptr<Drafter> Drafter::open(const TensorSource &source, const Config 
         b.sh1 = load_lin(I, f, p + "ffn.shared_experts.w1", c.inter, c.dim);
         b.sh3 = load_lin(I, f, p + "ffn.shared_experts.w3", c.inter, c.dim);
         b.sh2 = load_lin(I, f, p + "ffn.shared_experts.w2", c.dim, c.inter);
-        // the routed experts, resident: [expert][slot] in one buffer per block
+        // the routed experts, resident: [expert][slot] in one buffer per block (none when streamed)
+        if (I.stream) continue;
         const SlotLayout &L = *I.slot;
         b.experts = I.buf((size_t)c.experts * L.bytes);
         uint8_t *base = (uint8_t *)[b.experts contents];
@@ -990,7 +1044,7 @@ std::unique_ptr<Drafter> Drafter::open(const TensorSource &source, const Config 
     }
     I.head8 = quant_head(I, f);
     finish_setup(I);
-    warm_up(*d);
+    if (!I.stream) warm_up(*d);  // streamed: the expert store opens after the drafter
     return d;
 }
 
@@ -1079,6 +1133,8 @@ RuleSwitches &Drafter::switches() { return p_->sw; }
 const DraftTiming &Drafter::timing() const { return p_->tm; }
 int Drafter::pos() const { return p_->pos; }
 size_t Drafter::resident_bytes() const { return p_->resident; }
+bool Drafter::streams() const { return p_->stream; }
+void Drafter::set_server(ExpertServer *s) { p_->server = s; }
 bool Drafter::shares_embedding() const { return p_->embed_shared; }
 uint64_t Drafter::expert_slot_bytes() const { return p_->slot->bytes; }
 Drafter::ExpertOffsets Drafter::expert_offsets() const {
