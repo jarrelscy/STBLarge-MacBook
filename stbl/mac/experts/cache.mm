@@ -1,0 +1,439 @@
+// The expert cache: see experts.h for the contract and docs/mac/experts.md for the design and measurements.
+#import <Metal/Metal.h>
+
+#include "experts.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+namespace stbl::mac::experts {
+
+static double now_s() {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+std::string CacheStats::str() const {
+  char b[640];
+  snprintf(b, sizeof b,
+           "lookups %llu hits %llu (%.2f%%) misses %llu | guesses %llu: hit %llu late %llu demoted %llu "
+           "abandoned %llu cancelled %llu | evictions %llu | read %.3f GB in %llu pieces, %llu errors | "
+           "wait %.3f ms total over %llu waits (%llu blocked)",
+           (unsigned long long)lookups, (unsigned long long)hits, lookups ? 100.0 * hits / lookups : 0.0,
+           (unsigned long long)misses, (unsigned long long)guesses, (unsigned long long)guess_hits,
+           (unsigned long long)guess_late, (unsigned long long)guess_demoted, (unsigned long long)guess_abandoned,
+           (unsigned long long)guess_cancelled, (unsigned long long)evictions, bytes_read / 1e9,
+           (unsigned long long)pieces_read, (unsigned long long)read_errors, wait_seconds * 1e3,
+           (unsigned long long)waits, (unsigned long long)waits_blocked);
+  return b;
+}
+
+// ---- ShardSource ----
+
+ShardSource::ShardSource(const CheckpointMap& map, bool nocache) : map_(map) {
+  for (size_t i = 0; i < map.files.size(); ++i) {
+    int fd = map.file_complete[i] ? open(map.files[i].c_str(), O_RDONLY) : -1;
+    if (fd >= 0) {
+      fcntl(fd, F_NOCACHE, nocache ? 1 : 0);
+      fcntl(fd, F_RDAHEAD, 0);
+    }
+    fds_.push_back(fd);
+  }
+}
+
+ShardSource::~ShardSource() {
+  for (int fd : fds_)
+    if (fd >= 0) close(fd);
+}
+
+std::vector<Extent> ShardSource::extents(int layer, int expert) const {
+  const ExpertExtents* x = map_.find(layer, expert);
+  if (!x) return {};
+  for (auto& e : x->ext)
+    if (fds_[e.file] < 0) return {};  // shard not complete
+  return x->ext;
+}
+
+// ---- ExpertCache ----
+
+ExpertCache::ExpertCache(const CacheConfig& cfg, const ExpertSource* src) : cfg_(cfg), src_(src) {}
+
+std::unique_ptr<ExpertCache> ExpertCache::create(const CacheConfig& cfg, const ExpertSource* src, std::string* err) {
+  if (cfg.slots < 2 || cfg.readers < 1 || cfg.piece_bytes < kPage || cfg.max_buffer_bytes < kSlotBytes || !src) {
+    *err = "bad cache config";
+    return nullptr;
+  }
+  std::unique_ptr<ExpertCache> c(new ExpertCache(cfg, src));
+  c->slots_per_buf_ = (uint32_t)std::min<uint64_t>(cfg.slots, cfg.max_buffer_bytes / kSlotBytes);
+  id<MTLDevice> dev = nil;
+  if (cfg.allocate_metal) {
+    dev = MTLCreateSystemDefaultDevice();
+    if (!dev) { *err = "no Metal device"; return nullptr; }
+    if ((uint64_t)c->slots_per_buf_ * kSlotBytes > dev.maxBufferLength)
+      c->slots_per_buf_ = (uint32_t)(dev.maxBufferLength / kSlotBytes);
+  }
+  for (uint32_t done = 0; done < cfg.slots; done += c->slots_per_buf_) {
+    uint32_t n = std::min(c->slots_per_buf_, cfg.slots - done);
+    Buf b;
+    b.bytes = (uint64_t)n * kSlotBytes;
+    if (cfg.allocate_metal) {
+      id<MTLBuffer> mb = [dev newBufferWithLength:b.bytes options:MTLResourceStorageModeShared];
+      if (!mb) { *err = "MTLBuffer allocation of " + std::to_string(b.bytes) + " bytes failed"; return nullptr; }
+      b.base = (uint8_t*)mb.contents;
+      b.mtl = (void*)CFBridgingRetain(mb);
+    } else {
+      void* p = mmap(nullptr, b.bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+      if (p == MAP_FAILED) { *err = "mmap failed"; return nullptr; }
+      b.base = (uint8_t*)p;
+      b.host = true;
+    }
+    c->bufs_.push_back(b);
+  }
+  c->slots_.reset(new Slot[cfg.slots]);
+  c->where_.assign((size_t)cfg.max_layers * cfg.max_experts, -1);
+  c->heat_.assign(c->where_.size(), 0.0);
+  for (int i = 0; i < cfg.readers; ++i) c->readers_.emplace_back([p = c.get()] { p->reader_main(); });
+  return c;
+}
+
+ExpertCache::~ExpertCache() {
+  {
+    std::lock_guard<std::mutex> g(mu_);
+    stop_ = true;
+  }
+  cv_readers_.notify_all();
+  for (auto& t : readers_) t.join();
+  for (auto& b : bufs_) {
+    if (b.host) munmap(b.base, b.bytes);
+    else if (b.mtl) CFRelease(b.mtl);
+  }
+}
+
+uint8_t* ExpertCache::slot_data(int slot) const {
+  return bufs_[slot / slots_per_buf_].base + (uint64_t)(slot % slots_per_buf_) * kSlotBytes;
+}
+
+SlotRef ExpertCache::slot_ref(int slot) const {
+  return {(uint32_t)(slot / slots_per_buf_), (uint64_t)(slot % slots_per_buf_) * kSlotBytes};
+}
+
+void ExpertCache::begin_step(int64_t position) {
+  std::lock_guard<std::mutex> g(mu_);
+  position_ = position;
+}
+
+void ExpertCache::note_route_locked(int k) {
+  double x = (double)(position_ - pos0_) / cfg_.half_life;
+  if (x > 600) {  // renormalise: counts are relative, only their order matters
+    double f = std::exp(-x);
+    for (auto& h : heat_) h *= f;
+    pos0_ = position_;
+    x = 0;
+  }
+  heat_[k] += std::exp(x);
+}
+
+int ExpertCache::take_slot_locked() {
+  if (!free_.empty()) {
+    int s = free_.back();
+    free_.pop_back();
+    return s;
+  }
+  if (next_unused_ < cfg_.slots) return (int)next_unused_++;
+  // Evictable: landed (or failed) and not pinned. Among the coldest tail by last use, the lowest decayed count.
+  std::vector<std::pair<uint64_t, int>> ev;
+  ev.reserve(cfg_.slots);
+  for (uint32_t s = 0; s < cfg_.slots; ++s) {
+    const Slot& x = slots_[s];
+    if (x.pins == 0 && (x.st == St::Ready || x.st == St::Failed)) ev.push_back({x.last_use, (int)s});
+  }
+  if (ev.empty()) return -1;
+  size_t tail = std::max<size_t>(1, (size_t)(cfg_.tail_frac * ev.size()));
+  if (tail < ev.size()) std::nth_element(ev.begin(), ev.begin() + tail, ev.end());
+  int best = -1;
+  double best_h = 0;
+  for (size_t i = 0; i < std::min(tail, ev.size()); ++i) {
+    const Slot& x = slots_[ev[i].second];
+    double h = x.key >= 0 ? heat_[x.key] : -1;
+    if (best < 0 || h < best_h || (h == best_h && x.last_use < slots_[best].last_use)) {
+      best = ev[i].second;
+      best_h = h;
+    }
+  }
+  Slot& v = slots_[best];
+  if (v.key >= 0 && where_[v.key] == best) where_[v.key] = -1;
+  if (v.guess) {
+    v.guess = false;
+    guessed_.erase(std::find(guessed_.begin(), guessed_.end(), best));
+  }
+  v.key = -1;
+  v.st = St::Free;
+  ++st_.evictions;
+  return best;
+}
+
+bool ExpertCache::start_read_locked(int s, int k, bool demand) {
+  std::vector<Extent> ext = src_->extents(k / cfg_.max_experts, k % cfg_.max_experts);
+  if (ext.empty()) return false;
+  std::vector<Extent> pieces;
+  for (auto& e : ext)
+    for (uint64_t o = 0; o < e.len; o += cfg_.piece_bytes)
+      pieces.push_back({e.file, e.off + o, std::min(cfg_.piece_bytes, e.len - o), e.dst + o});
+  Slot& x = slots_[s];
+  x.key = k;
+  x.st = St::Reading;
+  x.guess = !demand;
+  x.abandoned = false;
+  x.demand = demand;
+  ++x.gen;
+  x.pieces.reset(new Piece[pieces.size()]);
+  x.n_pieces = (int)pieces.size();
+  for (size_t i = 0; i < pieces.size(); ++i) x.pieces[i].e = pieces[i];
+  x.pending = (int)pieces.size();
+  x.failed = false;
+  where_[k] = s;
+  auto& q = demand ? demand_q_ : guess_q_;
+  for (int i = 0; i < x.n_pieces; ++i) q.push_back({s, x.gen, i});
+  cv_readers_.notify_all();
+  return true;
+}
+
+void ExpertCache::promote_locked(int s) {
+  Slot& x = slots_[s];
+  if (x.demand) return;
+  x.demand = true;
+  for (int i = 0; i < x.n_pieces; ++i)
+    if (!x.pieces[i].claimed) demand_q_.push_back({s, x.gen, i});
+  cv_readers_.notify_all();
+}
+
+void ExpertCache::drop_guess_locked(int s) {
+  Slot& x = slots_[s];
+  x.guess = false;
+  guessed_.erase(std::find(guessed_.begin(), guessed_.end(), s));
+  if (x.st == St::Ready) {
+    x.last_use = 0;  // demoted to the cold end
+    ++st_.guess_demoted;
+    return;
+  }
+  if (x.st != St::Reading) return;
+  int claimed_now = 0;
+  for (int i = 0; i < x.n_pieces; ++i)
+    if (!x.pieces[i].claimed) {
+      x.pieces[i].claimed = 1;
+      ++claimed_now;
+    }
+  x.pending -= claimed_now;
+  where_[x.key] = -1;
+  if (x.pending == 0) {  // nothing in flight: cancelled
+    x.key = -1;
+    x.st = St::Free;
+    free_.push_back(s);
+    ++st_.guess_cancelled;
+  } else {  // pieces in flight: the slot is freed when they land
+    x.abandoned = true;
+    ++st_.guess_abandoned;
+  }
+}
+
+void ExpertCache::finish_slot_locked(int s) {
+  Slot& x = slots_[s];
+  if (x.abandoned) {
+    x.abandoned = false;
+    x.key = -1;
+    x.st = St::Free;
+    free_.push_back(s);
+  } else if (x.failed) {
+    if (x.key >= 0 && where_[x.key] == s) where_[x.key] = -1;
+    x.st = St::Failed;
+    if (x.guess) {
+      x.guess = false;
+      guessed_.erase(std::find(guessed_.begin(), guessed_.end(), s));
+    }
+  } else {
+    x.st = St::Ready;
+  }
+  cv_done_.notify_all();
+}
+
+void ExpertCache::reader_main() {
+  std::unique_lock<std::mutex> lk(mu_);
+  for (;;) {
+    cv_readers_.wait(lk, [&] { return stop_ || !demand_q_.empty() || !guess_q_.empty(); });
+    if (stop_) return;
+    auto& q = !demand_q_.empty() ? demand_q_ : guess_q_;
+    Job j = q.front();
+    q.pop_front();
+    Slot& x = slots_[j.slot];
+    if (x.gen != j.gen || x.st != St::Reading || x.pieces[j.piece].claimed) continue;
+    x.pieces[j.piece].claimed = 1;
+    Extent e = x.pieces[j.piece].e;
+    uint8_t* dst = slot_data(j.slot) + e.dst;
+    int fd = src_->fd(e.file);
+    lk.unlock();
+    uint64_t got = 0;
+    bool ok = true;
+    while (got < e.len) {
+      ssize_t r = pread(fd, dst + got, e.len - got, e.off + got);
+      if (r <= 0) { ok = false; break; }
+      got += r;
+    }
+    lk.lock();
+    st_.bytes_read += got;
+    ++st_.pieces_read;
+    if (!ok) {
+      x.failed = true;
+      ++st_.read_errors;
+    }
+    if (--x.pending == 0) finish_slot_locked(j.slot);
+  }
+}
+
+int ExpertCache::prefetch(int layer, const int* experts, int n) {
+  std::lock_guard<std::mutex> g(mu_);
+  // Replace this layer's earlier, unrouted guesses that are not guessed again.
+  std::vector<int> old;
+  for (int s : guessed_)
+    if (slots_[s].key / cfg_.max_experts == layer) old.push_back(s);
+  for (int s : old) {
+    bool again = false;
+    for (int i = 0; i < n; ++i) again = again || key(layer, experts[i]) == slots_[s].key;
+    if (!again) drop_guess_locked(s);
+  }
+  int issued = 0;
+  for (int i = 0; i < n; ++i) {
+    if (layer < 0 || layer >= cfg_.max_layers || experts[i] < 0 || experts[i] >= cfg_.max_experts) continue;
+    int k = key(layer, experts[i]);
+    if (where_[k] >= 0) continue;
+    int s = take_slot_locked();
+    if (s < 0) break;
+    if (!start_read_locked(s, k, false)) {
+      free_.push_back(s);
+      continue;
+    }
+    slots_[s].last_use = tick_;
+    guessed_.push_back(s);
+    ++st_.guesses;
+    ++issued;
+  }
+  return issued;
+}
+
+Lease ExpertCache::acquire(int layer, const int* experts, int n) {
+  std::lock_guard<std::mutex> g(mu_);
+  ++tick_;
+  Lease l;
+  l.experts.assign(experts, experts + n);
+  l.slots.assign(n, -1);
+  for (int i = 0; i < n; ++i) {
+    int e = experts[i];
+    if (layer < 0 || layer >= cfg_.max_layers || e < 0 || e >= cfg_.max_experts) goto fail;
+    int k = key(layer, e);
+    int dup = -1;
+    for (int j = 0; j < i; ++j)
+      if (experts[j] == e) dup = l.slots[j];
+    int s = dup >= 0 ? dup : where_[k];
+    if (dup < 0) {
+      ++st_.lookups;
+      note_route_locked(k);
+      if (s >= 0 && slots_[s].st == St::Ready) {
+        ++st_.hits;
+        if (slots_[s].guess) {
+          ++st_.guess_hits;
+          slots_[s].guess = false;
+          guessed_.erase(std::find(guessed_.begin(), guessed_.end(), s));
+        }
+      } else if (s >= 0 && slots_[s].st == St::Reading) {
+        ++st_.misses;
+        if (slots_[s].guess) {
+          ++st_.guess_late;
+          slots_[s].guess = false;
+          guessed_.erase(std::find(guessed_.begin(), guessed_.end(), s));
+        }
+        promote_locked(s);
+      } else {
+        ++st_.misses;
+        s = take_slot_locked();
+        if (s < 0) goto fail;
+        if (!start_read_locked(s, k, true)) {
+          free_.push_back(s);
+          goto fail;
+        }
+      }
+    }
+    slots_[s].pins++;
+    slots_[s].last_use = tick_;
+    l.slots[i] = s;
+  }
+  {
+    // This layer's guesses that it did not route to.
+    std::vector<int> old;
+    for (int s : guessed_)
+      if (slots_[s].key / cfg_.max_experts == layer) old.push_back(s);
+    for (int s : old) drop_guess_locked(s);
+  }
+  l.layer = layer;
+  return l;
+fail:
+  for (int s : l.slots)
+    if (s >= 0) slots_[s].pins--;
+  return Lease{};
+}
+
+bool ExpertCache::wait(const Lease& l) {
+  if (!l.valid()) return false;
+  std::unique_lock<std::mutex> lk(mu_);
+  double t0 = now_s();
+  bool blocked = false, ok = true;
+  for (;;) {
+    bool all = true;
+    for (int s : l.slots) {
+      if (slots_[s].st == St::Failed) ok = false;
+      all = all && slots_[s].st != St::Reading;
+    }
+    if (all) break;
+    blocked = true;
+    cv_done_.wait(lk);
+  }
+  ++st_.waits;
+  if (blocked) {
+    ++st_.waits_blocked;
+    st_.wait_seconds += now_s() - t0;
+  }
+  return ok;
+}
+
+void ExpertCache::slot_refs(const Lease& l, SlotRef* out) const {
+  for (size_t i = 0; i < l.slots.size(); ++i) out[i] = slot_ref(l.slots[i]);
+}
+
+void ExpertCache::release(Lease& l) {
+  if (!l.valid()) return;
+  std::lock_guard<std::mutex> g(mu_);
+  for (int s : l.slots) slots_[s].pins--;
+  l.layer = -1;
+}
+
+bool ExpertCache::cached(int layer, int expert) const {
+  std::lock_guard<std::mutex> g(mu_);
+  int s = where_[key(layer, expert)];
+  return s >= 0 && slots_[s].st == St::Ready;
+}
+
+CacheStats ExpertCache::stats() const {
+  std::lock_guard<std::mutex> g(mu_);
+  return st_;
+}
+
+void ExpertCache::reset_stats() {
+  std::lock_guard<std::mutex> g(mu_);
+  st_ = CacheStats{};
+}
+
+}  // namespace stbl::mac::experts
