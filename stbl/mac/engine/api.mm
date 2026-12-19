@@ -355,7 +355,9 @@ int stbl_top1(const stbl_model *m, float *out) {
     return m->top1_n;
 }
 
-int stbl_logit_at(stbl_model *m, int, const int *, const int *, float *) { return unsupported(m, "stbl_logit_at (needs the screened head)"); }
+// -2 (cannot, as stbl_sample_gpu's): serve.py asks with count 0 at load and then takes the full logits for the lenient knob
+// (with -1 it chose the screened path, and every request with draft_accept_ratio < 1 failed)
+int stbl_logit_at(stbl_model *m, int, const int *, const int *, float *) { return unsupported(m, "stbl_logit_at (needs the screened head)", -2); }
 
 int stbl_sample_gpu(stbl_model *m, int n, const int64_t *, uint64_t, uint64_t, double, int, int *, int *, float *, double *, int *) {
     if (n == 0) return -2;  // serve.py: no GPU sampling, it samples from the full logits

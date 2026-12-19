@@ -17,7 +17,7 @@ start)
     mkdir -p "$state"
     STBL_DSPARK=${STBL_DSPARK:-0} STBL_MEM_CAP_GIB=${STBL_MEM_CAP_GIB:-90} nohup "$HERE/.venv/bin/python" "$HERE/stbl/serve.py" \
         --model "$HOME/models/DeepSeek-V4.1-Flash-1214" --lib "$HERE/stbl/libstbl.dylib" --port "$port" --state-dir "$state" \
-        --no-warm "$@" >"$log" 2>&1 &
+        ${NO_WARM---no-warm} "$@" >"$log" 2>&1 &
     pid=$!
     for _ in $(seq 1 900); do
         if ! kill -0 $pid 2>/dev/null; then

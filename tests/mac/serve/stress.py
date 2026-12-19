@@ -32,7 +32,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-HOST, PORT = "127.0.0.1", 8123
+HOST, PORT, PID = "127.0.0.1", 8123, None
 FAILS = []
 
 
@@ -159,6 +159,20 @@ def up():
         return False
 
 
+def idle_check(tag):
+    """The engine's state between requests (/v1/stbl/stats engine_idle, the Mac engine's stbl_mac_idle): nothing pinned or
+    leased in the expert store, at most the last forward's Engram ticket, no draft round open, the sequence whole."""
+    st, _, b = http("GET", "/v1/stbl/stats", timeout=600)
+    if st != 200:
+        say(False, f"idle[{tag}]", f"/v1/stbl/stats {st} {b[:200]!r}")
+        return None
+    js = json.loads(b)
+    e = js.get("engine_idle")
+    ok = e is not None and e["pinned"] == 0 and e["leases"] == 0 and e["engram_tickets"] <= 1 and not e["round_open"] and not e["seq_bad"]
+    say(ok, f"idle[{tag}]", f"{e}; sessions {js.get('sessions')}, stored {js.get('stored_mib')} MiB, free slots {js.get('free_cache_slots')}")
+    return js
+
+
 # ---- the fixed prompts (greedy): their ids on a fresh server are the reference
 FIXED = [
     {"messages": [{"role": "user", "content": "Write a limerick about a cat who learns to code."}], "max_tokens": 80},
@@ -249,7 +263,7 @@ def case_prefill(n, words=3000):
     for i in range(n):
         s = connect(300)
         body = {"messages": [{"role": "user", "content": long_text(words, 1000 + i + random.getrandbits(20)) + "\nSummarize the above."}],
-                "max_tokens": 50, "stream": random.random() < 0.7}
+                "max_tokens": 50, "stream": random.random() < 0.7 or i == n - 1}
         s.sendall(request_bytes("POST", "/v1/chat/completions", body))
         time.sleep(random.uniform(1, 8))
         (rst_close if random.random() < 0.5 else socket.socket.close)(s)
@@ -258,6 +272,13 @@ def case_prefill(n, words=3000):
     t0 = time.time()
     st, js = post("/v1/chat/completions", {"messages": [{"role": "user", "content": "Say hi."}], "max_tokens": 8})
     say(st == 200, "prefill.next", f"status {st} after {time.time() - t0:.1f}s")
+    # the last prompt (its prefill cut) again: going on from what the cut turn left (anonymous: a kept session or its
+    # checkpoint) gives the same ids as a fresh sequence (a new conversation id)
+    req = {"messages": body["messages"], "max_tokens": 30, "stbl_ids": True}
+    st1, a = post("/v1/chat/completions", req)
+    st2, b = post("/v1/chat/completions", {**req, "conversation_id": f"fresh-{random.getrandbits(40):x}"})
+    same = st1 == st2 == 200 and a["stbl"]["ids"] == b["stbl"]["ids"]
+    say(same, "prefill.resume_same", f"{a['stbl']['how'] if st1 == 200 else st1} vs {b['stbl']['how'] if st2 == 200 else st2}: ids equal {same}")
 
 
 CLIENT = r"""
@@ -482,8 +503,58 @@ def case_side(n):
     say(all(max(v) < 2 for v in lat.values()), "side.latency", "under 2 s each")
 
 
+def case_mix(n, every=25):
+    """n cycles, each one misbehaving client picked at random (a stream cut, a killed client, a malformed request, a burst of
+    connections, a request left while queued); the server's resources every `every` cycles."""
+    bad = [b for b in bad_requests() if b[0] not in ("prompt_over_ctx", "prompt_over_ctx_stream", "tools", "tools_stream")]
+    rows = []
+    for i in range(n):
+        k = random.choice(["stream", "kill9", "bad", "churn", "queue"])
+        if k == "stream":
+            s = connect(300)
+            s.sendall(stream_req(max_tokens=500, content=f"Tell me about rivers, part {i % 9}."))
+            got, want = 0, random.randint(1, 30)
+            while got < want:
+                d = s.recv(4096)
+                if not d:
+                    break
+                got += d.count(b"data: ")
+            (rst_close if random.random() < 0.5 else socket.socket.close)(s)
+        elif k == "kill9":
+            p = subprocess.Popen([sys.executable, "-c", CLIENT, str(PORT), f"Describe a city, part {i % 5}.", str(i % 2)])
+            time.sleep(random.uniform(0.3, 3))
+            os.kill(p.pid, signal.SIGKILL)
+            p.wait()
+        elif k == "bad":
+            name, method, path, body, hdrs, ok = random.choice(bad)
+            http(method, path, None if isinstance(body, bytes) else body, headers=hdrs, raw_body=body if isinstance(body, bytes) else None)
+        elif k == "churn":
+            for _ in range(20):
+                s = connect(5)
+                if random.random() < 0.5:
+                    s.sendall(stream_req(max_tokens=20)[:random.randint(1, 200)])
+                rst_close(s)
+        else:
+            a = connect(60)
+            a.sendall(stream_req(max_tokens=40, content="List four animals."))
+            b = connect(60)
+            b.sendall(stream_req(max_tokens=40, content="List four plants."))
+            time.sleep(random.uniform(0.2, 1.5))
+            b.close()  # left while queued (or at once)
+            read_all(a)
+            a.close()
+        if PID and (i + 1) % every == 0:
+            r = resources(PID)
+            rows.append(r)
+            print(f"  cycle {i + 1}: {json.dumps(r)}", flush=True)
+    say(up(), "mix.up", f"{n} cycles")
+    if len(rows) >= 2:
+        a, b = rows[0], rows[-1]
+        print("  growth from cycle", every, "to", n, {k: (round(b[k] - a[k], 1) if a.get(k) is not None and b.get(k) is not None else None) for k in a})
+
+
 def main():
-    global HOST, PORT
+    global HOST, PORT, PID
     ap = argparse.ArgumentParser()
     ap.add_argument("case")
     ap.add_argument("--url", default="http://127.0.0.1:8123")
@@ -493,7 +564,7 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
     u = urlsplit(a.url)
-    HOST, PORT = u.hostname, u.port
+    HOST, PORT, PID = u.hostname, u.port, a.pid
     random.seed(a.seed or time.time())
     r0 = resources(a.pid) if a.pid else None
     if r0:
@@ -506,12 +577,13 @@ def main():
     elif a.case == "check":
         check_fixed(a.ref)
     elif a.case == "res":
-        pass
+        idle_check("res")
     else:
         {"stream": case_stream, "prefill": case_prefill, "kill9": case_kill9, "churn": case_churn, "bad": case_bad,
-         "side": case_side}[a.case](a.n)
+         "side": case_side, "mix": case_mix}[a.case](a.n)
         if a.ref:
             check_fixed(a.ref, a.case)
+        idle_check(a.case)
     if a.pid:
         r1 = resources(a.pid)
         print("resources after: ", json.dumps(r1), f"({time.time() - t0:.0f}s)", flush=True)

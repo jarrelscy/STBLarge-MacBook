@@ -32,7 +32,8 @@ int stbl_head_screen_mode(const stbl_model *m);
 // or -1 when the last forward was not screened.
 int stbl_top1(const stbl_model *m, float *out);
 // After a screened stbl_step_n, before anything else runs: out[i] = token tokens[i]'s logit at position rows[i] of that forward,
-// the value the full output head would give (bit for bit), at most 2 tokens a position (core/logit_at.cu); returns 0, or -1.
+// the value the full output head would give (bit for bit), at most 2 tokens a position (core/logit_at.cu); returns 0, or -1;
+// -2 (at any count) from a library that cannot (the Mac engine): the caller takes the full logits.
 int stbl_logit_at(stbl_model *m, int count, const int *rows, const int *tokens, float *out);
 // After a stbl_step_n of n positions, before anything else runs: for serve.py's Sampler at temperature T, top_k (0: none; at most
 // 512) and key (seed, choice), row j's token taking position pos[j]: a set of tokens holding every token its pick can give, cnt[j]

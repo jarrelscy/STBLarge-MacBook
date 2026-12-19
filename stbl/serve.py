@@ -843,6 +843,8 @@ class Engine:
         self.draft = dsp not in ("", "0")  # the draft head loaded (core/engine_load.cu: STBL_DSPARK set and not 0)
         self.lazy = bool(lib.stbl_draft_lazy(self.m))
         self.screen = lib.stbl_head_screen_mode(self.m) == 1
+        if self.logit_at is not None and self.logit_at(self.m, 0, None, None, None) == -2:  # a library that cannot (the Mac
+            self.logit_at = None  # engine): the lenient knob takes the full logits (light() was every such request's 500)
         self.sg_cap = self.sgpu(self.m, 0, None, 0, 0, 1.0, 0, None, None, None, None, None) if self.sgpu else -2
         if self.sg_cap > 0:  # stbl_sample_gpu's buffers: [8][cap] tokens, logits, uniforms
             self.sg_buf = (np.empty(8, np.int32), np.empty(8 * self.sg_cap, np.int32), np.empty(8 * self.sg_cap, np.float32),

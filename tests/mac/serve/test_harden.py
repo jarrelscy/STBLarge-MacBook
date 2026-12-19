@@ -85,6 +85,7 @@ def main():
 
     # connections that send nothing, or a body cut short: closed after Handler.timeout (was: a thread each, for good)
     keep = serve.Handler.timeout
+    say("timeout_default", keep is not None and keep > 0, f"Handler.timeout {keep} (--io-timeout-s)")
     serve.Handler.timeout = 1.0
     n0 = threading.active_count()
     socks = [socket.create_connection(("127.0.0.1", port)) for _ in range(10)]
@@ -140,6 +141,21 @@ def main():
     c, js = h.post("/v1/chat/completions", {"messages": U, "max_tokens": 3})
     say("after_cut", c == 200, str(c))
     h.close()
+
+    # a library whose stbl_logit_at cannot (the Mac engine: -2 at any count): the lenient knob takes the full logits (was:
+    # light() chose the screened path and every request with draft_accept_ratio < 1 got a 500)
+    keep_la = test_serve.FakeLib.stbl_logit_at
+    test_serve.FakeLib.stbl_logit_at = lambda self, *a: -2
+    try:
+        e2 = test_serve.make_engine(ckpt)
+        r = test_serve.run(lambda: e2.chat({"messages": U, "max_tokens": 20, "draft_accept_ratio": 0.5}, "la", None))
+        say("logit_at_cannot", e2.logit_at is None and isinstance(r, tuple) and r[1].get("draft_accept_ratio") == 0.5,
+            f"logit_at {e2.logit_at}, {r if isinstance(r, str) else r[1].get('lenient_tokens')}")
+    finally:
+        test_serve.FakeLib.stbl_logit_at = keep_la
+    e3 = test_serve.make_engine(ckpt)  # a library that can (-1 at count 0: not screened yet): the screened path stays
+    say("logit_at_can", e3.logit_at is not None and e3.light(type("C", (), {"r": 0.5, "s": None, "k": None, "cons": None, "proc": None})()),
+        f"logit_at {e3.logit_at}")
     print(f"test_harden: {len(FAILS)} failed {FAILS}")
     sys.exit(1 if FAILS else 0)
 
