@@ -1,0 +1,218 @@
+// The engine-facing expert store (experts.h) on top of ExpertCache (cache.h).
+#import <Metal/Metal.h>
+
+#include "experts.h"
+
+#include <algorithm>
+#include <memory>
+#include <vector>
+
+#include "cache.h"
+#include "layout.h"
+
+namespace stbl::mac::experts {
+
+namespace {
+
+const char* kLookupSrc = R"(
+#include <metal_stdlib>
+using namespace metal;
+struct LookupArgs { int n, topk, stride, base; };
+// One thread: n * topk <= 64 lookups, and the miss list needs them in order without duplicates.
+kernel void experts_lookup(device const int* ids [[buffer(0)]], device int* hit [[buffer(1)]],
+                           device int* slot [[buffer(2)]], device int* miss [[buffer(3)]],
+                           device const int* table [[buffer(4)]], constant LookupArgs& a [[buffer(5)]],
+                           uint tid [[thread_position_in_grid]]) {
+  if (tid != 0) return;
+  int nm = 0;
+  for (int j = 0; j < a.n; ++j)
+    for (int k = 0; k < a.topk; ++k) {
+      int i = j * a.stride + k;
+      int e = ids[i];
+      int s = table[a.base + e];
+      hit[i] = s >= 0 ? 1 : 0;
+      slot[i] = s;
+      if (s < 0) {
+        bool seen = false;
+        for (int m = 0; m < nm; ++m) seen = seen || miss[1 + m] == e;
+        if (!seen) miss[1 + nm++] = e;
+      }
+    }
+  miss[0] = nm;
+}
+)";
+
+struct LookupArgs {
+  int n, topk, stride, base;
+};
+
+}  // namespace
+
+struct Store {
+  Ctx* ctx = nullptr;
+  ModelCfg cfg;
+  int groups = 0;
+  CheckpointMap map;
+  std::unique_ptr<ShardSource> src;
+  std::unique_ptr<ExpertCache> cache;
+  id<MTLBuffer> table = nil;  // int32 [groups][kExperts]
+  id<MTLComputePipelineState> lookup = nil;
+  std::vector<Lease> leases;  // per group
+  int64_t position = 0;       // the eviction count's clock: positions served by the main model's first layer
+  int topk(int group) const { return group < cfg.layers ? cfg.topk : cfg.ds_topk; }
+  int n_experts(int group) const { return group < cfg.layers ? cfg.experts : cfg.ds_experts; }
+};
+
+Store* open(Ctx* c, st::Model* k, const ModelCfg& cfg, int64_t cache_bytes, std::string& err) {
+  (void)k;  // the store reads the shards' headers itself (layout.cpp) and keeps its own F_NOCACHE descriptors
+  auto x = std::make_unique<Store>();
+  x->ctx = c;
+  x->cfg = cfg;
+  x->groups = cfg.layers + cfg.ds_layers;
+  if (cfg.inter != kInter || cfg.dim != kHidden || cfg.experts > kExperts || cfg.ds_experts > kExperts) {
+    err = "experts: the store is built for hidden 5120, moe_intermediate 2304, <= 384 experts";
+    return nullptr;
+  }
+  x->map = scan_checkpoint(cfg.dir);
+  for (int g = 0; g < x->groups; ++g) {
+    for (int e = 0; e < x->n_experts(g); ++e) {
+      const ExpertExtents* ex = x->map.find(g, e);
+      if (!ex || !x->map.file_complete[ex->ext[0].file]) {
+        err = "experts: group " + std::to_string(g) + " expert " + std::to_string(e) +
+              " is not in a complete shard of " + cfg.dir;
+        return nullptr;
+      }
+    }
+  }
+  uint64_t max_slots = [c->dev maxBufferLength] / kSlotBytes;
+  uint64_t want = cache_bytes < 0 ? (uint64_t)(-cache_bytes) : (uint64_t)cache_bytes / kSlotBytes;
+  CacheConfig cc;
+  cc.slots = (uint32_t)std::min(want, max_slots);
+  if (cc.slots < (uint32_t)(2 * kMaxPos * kMaxTopk)) {
+    err = "experts: " + std::to_string(cc.slots) + " slots is too few (a verify forward pins up to " +
+          std::to_string(2 * kMaxPos * kMaxTopk) + ")";
+    return nullptr;
+  }
+  cc.max_buffer_bytes = (uint64_t)cc.slots * kSlotBytes;  // one buffer: the engine binds a single pool
+  cc.max_layers = x->groups;
+  cc.max_experts = kExperts;
+  cc.readers = 4;  // 4 x 4 MiB in flight reach the SSD's 13.7 GB/s; more only queues deeper (and delays Engram's rows)
+  cc.metal_device = (__bridge void*)c->dev;
+  x->table = ctx_alloc(c, sizeof(int32_t) * x->groups * kExperts, "experts slot table");
+  std::fill_n(buf_as<int32_t>(x->table), x->groups * kExperts, -1);
+  cc.device_table = buf_as<int32_t>(x->table);
+  x->src = std::make_unique<ShardSource>(x->map, cc.nocache);
+  x->cache = ExpertCache::create(cc, x->src.get(), &err);
+  if (!x->cache) return nullptr;
+  if (x->cache->buffer_count() != 1) {
+    err = "experts: the pool did not fit one MTLBuffer";
+    return nullptr;
+  }
+  try {
+    x->lookup = ctx_pipeline(c, ctx_library_source(c, "experts_lookup", kLookupSrc), "experts_lookup");
+  } catch (std::exception& e) {
+    err = std::string("experts: ") + e.what();
+    return nullptr;
+  }
+  x->leases.resize(x->groups);
+  return x.release();
+}
+
+void close(Store* x) { delete x; }
+int slots(const Store* x) { return (int)x->cache->config().slots; }
+int free_slots(const Store* x) { return x->cache->free_slots(); }
+size_t expert_bytes(const Store*, int) { return kSlotBytes; }
+id<MTLBuffer> pool(const Store* x) { return (__bridge id<MTLBuffer>)x->cache->metal_buffer(0); }
+
+void lookup(Store* x, Step& s, int n, const Route& r) {
+  id<MTLComputeCommandEncoder> e = step_encoder(s);
+  [e setComputePipelineState:x->lookup];
+  set_buffers(e, {r.ids, r.hit, r.slot, r.miss, x->table});
+  LookupArgs a{n, x->topk(r.group), kMaxTopk, r.group * kExperts};
+  set_value(e, a, 5);
+  [e dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+}
+
+int resolve(Store* x, int n, const Route& r) {
+  const int g = r.group, tk = x->topk(g);
+  const int32_t* ids = buf_as<int32_t>(r.ids);
+  int32_t* slot = buf_as<int32_t>(r.slot);
+  // Distinct experts in position-then-rank order.
+  std::vector<int> distinct;
+  for (int j = 0; j < n; ++j)
+    for (int k = 0; k < tk; ++k) {
+      int e = ids[j * kMaxTopk + k];
+      if (std::find(distinct.begin(), distinct.end(), e) == distinct.end()) distinct.push_back(e);
+    }
+  if (g == 0) {
+    x->position += n;
+    x->cache->begin_step(x->position);
+  }
+  Lease& l = x->leases[g];
+  if (l.valid()) x->cache->release(l);  // a group served twice without release: the earlier pins go
+  l = x->cache->acquire(g, distinct.data(), (int)distinct.size());
+  if (!l.valid()) return -1;  // cannot happen with >= 2 * kMaxPos * kMaxTopk slots and only two groups pinned
+  const uint64_t stride = kSlotBytes;
+  for (int j = 0; j < n; ++j)
+    for (int k = 0; k < tk; ++k) {
+      int e = ids[j * kMaxTopk + k];
+      size_t i = std::find(distinct.begin(), distinct.end(), e) - distinct.begin();
+      SlotRef ref = x->cache->slot_ref(l.slots[i]);
+      slot[j * kMaxTopk + k] = (int32_t)(ref.offset / stride);
+    }
+  int pending = x->cache->pending(l);
+  // The next group's guesses (block::guess), within the same model (main layers or drafter layers).
+  const int32_t* guess = buf_as<int32_t>(r.guess);
+  int ng = std::min<int>(guess[0], kMaxGuess);
+  int next = g + 1;
+  bool same_family = (g < x->cfg.layers) == (next < x->cfg.layers) && next < x->groups;
+  if (ng > 0 && same_family) x->cache->prefetch(next, guess + 1, ng);
+  return pending;
+}
+
+bool wait(Store* x, int group, uint64_t timeout_ns, std::string& err) {
+  const Lease& l = x->leases[group];
+  if (!l.valid()) return true;
+  return x->cache->wait_for(l, timeout_ns, &err);
+}
+
+void release(Store* x, int group) {
+  if (group < 0 || group >= x->groups) return;
+  x->cache->release(x->leases[group]);
+}
+
+void stats(const Store* x, uint64_t* hits, uint64_t* misses) {
+  CacheStats s = x->cache->stats();
+  *hits = s.hits;
+  *misses = s.misses;
+}
+
+int keys(const Store* x, uint64_t* out, int cap) { return x->cache->keys(out, cap); }
+
+int warm(Store* x, const uint64_t* k, int n) {
+  std::vector<int> layers(n), experts(n);
+  for (int i = 0; i < n; ++i) {
+    layers[i] = (int)(k[i] >> 32);
+    experts[i] = (int)(k[i] & 0xffffffffu);
+  }
+  return x->cache->warm(layers.data(), experts.data(), n);
+}
+
+void prefetch_stats(const Store* x, uint64_t out[4]) {
+  CacheStats s = x->cache->stats();
+  out[0] = s.guesses;
+  out[1] = s.guess_hits;
+  out[2] = s.guess_late;
+  out[3] = s.guess_demoted + s.guess_abandoned + s.guess_cancelled;
+}
+
+void hold(Store* x, bool on) { x->cache->hold_guesses(on); }
+
+void io_stats(const Store* x, uint64_t* bytes, double* wait_s, uint64_t* blocking) {
+  CacheStats s = x->cache->stats();
+  *bytes = s.bytes_read;
+  *wait_s = s.wait_seconds;
+  *blocking = s.waits_blocked;
+}
+
+}  // namespace stbl::mac::experts

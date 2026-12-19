@@ -1,0 +1,59 @@
+// stbl/mac/experts/experts.h: the expert store the engine uses (docs/mac/engine.md, docs/mac/experts.md).
+// Objective-C++ (ARC). The engine's protocol for one routed layer (engine/step.mm): the GPU routes (block::router), looks
+// its experts up in the device slot table (lookup) and signals; the host reads the route from shared memory (resolve:
+// hits pinned, misses given slots and their reads started, the next group's guesses prefetched), waits for the misses
+// only when there are any (wait), and signals the GPU on, which meanwhile computed the shared expert and the hits.
+//
+// Underneath: ExpertCache (cache.h): slots in one shared MTLBuffer (the pool), reader threads doing F_NOCACHE pread of
+// 4 KiB-aligned ranges of the checkpoint's shards, eviction by decayed routing count among the coldest half (as
+// stbl/core/expert_store.cu), guesses settled as the CUDA engine does. A slot holds one expert at the fixed offsets of
+// SlotOffsets (layout.h): w1 | w2 | w3 (FP4, [rows][cols/2]), then 16 KiB on, s1 | s2 | s3 (UE8M0, [rows][cols/32]).
+#pragma once
+#include <cstdint>
+#include <string>
+
+#include "engine/types.h"
+
+namespace stbl::mac::experts {
+
+struct Store;
+
+// groups: the main model's layers (0 .. layers - 1), then the drafter's (layers .. layers + ds_layers - 1).
+// cache_bytes >= 0: the slots may take that many bytes; < 0: -cache_bytes slots. Either is clamped to one MTLBuffer
+// (the device's maxBufferLength: 86.59 GB on the M5 Max = 4,599 slots of 18,825,216 bytes, 80.6 GiB).
+Store *open(Ctx *c, st::Model *k, const ModelCfg &cfg, int64_t cache_bytes, std::string &err);
+void close(Store *x);
+int slots(const Store *x);
+int free_slots(const Store *x);
+size_t expert_bytes(const Store *x, int group);  // the slot stride: slot s starts at s * expert_bytes in pool()
+id<MTLBuffer> pool(const Store *x);
+
+// GPU: for the n positions, r.ids -> r.slot (the slot, or -1) and r.hit (1/0) through the device slot table, and
+// r.miss = {count, distinct missing ids by position then rank}. One thread; encodes into step_encoder(s).
+void lookup(Store *x, Step &s, int n, const Route &r);
+
+// Host, after the layer's routed event: pins the route's experts (the hits the GPU's pass 0 reads among them), gives
+// each miss a slot (evicting only unpinned landed slots) and starts its read, writes every entry's slot into r.slot,
+// and starts reads of r.guess for group + 1 (within the main layers, or within the drafter's). Returns how many of the
+// route's experts are still being read (0: no need to wait).
+int resolve(Store *x, int n, const Route &r);
+// Until the group's reads have landed and the slot table has them. false with err on a failed read or a timeout
+// (timeout_ns 0: none).
+bool wait(Store *x, int group, uint64_t timeout_ns, std::string &err);
+// The GPU is past the group's experts: its pins go.
+void release(Store *x, int group);
+
+void stats(const Store *x, uint64_t *hits, uint64_t *misses);
+int keys(const Store *x, uint64_t *keys, int cap);  // layer << 32 | expert, the most used first
+int warm(Store *x, const uint64_t *keys, int n);    // reads listed experts into free slots (never evicts)
+// {guesses read, guesses routed and landed in time, guesses routed but still reading, guesses not routed}
+void prefetch_stats(const Store *x, uint64_t out[4]);
+// Engram's rows first (docs/mac/engram.md asks for it): between hold(x, true) and hold(x, false) the store starts no
+// guessed reads and keeps at most one demand piece (4 MiB) in flight. The engine calls hold(true) right before
+// engram::begin queues a token's rows and hold(false) at rows_ready. (Not in the engine's expected header yet.)
+void hold(Store *x, bool on);
+// For stbl_io_bytes / stbl_read_wait / stbl_blocking: bytes read from the SSD, seconds blocked in wait, waits that
+// blocked. (Not in the engine's expected header yet: docs/mac/experts.md, requests.)
+void io_stats(const Store *x, uint64_t *bytes, double *wait_s, uint64_t *blocking);
+
+}  // namespace stbl::mac::experts
