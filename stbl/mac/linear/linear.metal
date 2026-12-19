@@ -1,0 +1,717 @@
+// stbl/mac/linear/linear.metal: the matrix-vector kernels of decode and of the speculative verify (1 to 16 rows) on the
+// checkpoint's stored formats, no requantization. Compiled at load (linear.mm) with fast math off.
+//
+// Formats (one "block" = 32 consecutive values of a weight row along K):
+//   FP8   E4M3 codes [rows][k], UE8M0 scales [ceil(rows/32)][k/32] (32x32 blocks)        32 bytes per block
+//   FP4   E2M1 codes [rows][k/2] (value 2i in the low nibble of byte i), UE8M0 scales
+//         [rows][k/32] (1x32 blocks)                                                      16 bytes per block
+//   BF16  [rows][k]                                                                       64 bytes per block
+//   F32   [rows][k]                                                                      128 bytes per block
+//
+// Arithmetic: a decoded weight times its block scale is exact (the scale is a power of two), so each product
+// w * s * x rounds as the official w * x then * s does. Each lane keeps 4 FP32 FMA chains per (row, column) over its
+// blocks (values i, i+4, .. of a 32-block in chain i % 4 ... see linear.md), adds them pairwise, then the lanes sharing a
+// row are added by an xor butterfly. Outputs are FP32, optionally rounded to BF16 (the official GEMMs output BF16).
+#include <metal_stdlib>
+using namespace metal;
+
+#ifndef LIN_MMA_BULK
+#define LIN_MMA_BULK 1  // simdgroup-matrix kernels: decode a thread's weights once per chunk (0: two per step)
+#endif
+
+// ---- helpers ------------------------------------------------------------------------------------------------------
+
+inline float bf16r(float x) {  // round to nearest even BF16, returned as FP32
+    uint b = as_type<uint>(x);
+    if ((b & 0x7f800000u) == 0x7f800000u) return x;  // inf / nan unchanged
+    b += 0x7fffu + ((b >> 16) & 1u);
+    return as_type<float>(b & 0xffff0000u);
+}
+
+inline float e8m0f(uint s) { return as_type<float>(s << 23); }  // 2^(s-127); code 0 gives 0 as the CUDA engine's
+
+// E4M3 value of a code, exactly (RNE grid, no NaN handling: codes 0x7f / 0xff decode to +-480)
+inline float e4m3_value(uint c) {
+    const uint h = ((c & 0x7fu) << 7) | ((c & 0x80u) << 8);
+    return float(as_type<half>(ushort(h))) * 256.0f;
+}
+
+// 4 E4M3 codes (the bytes of w, byte 0 first) as float4, each value / 256 (exact: halves hold the E4M3 grid / 256)
+inline float4 fp8x4(uint w) {
+    const uint a = ((w & 0x007f007fu) << 7) | ((w & 0x00800080u) << 8);                // bytes 0 and 2
+    const uint b = (((w >> 8) & 0x007f007fu) << 7) | (((w >> 8) & 0x00800080u) << 8);  // bytes 1 and 3
+    const half2 ha = as_type<half2>(a), hb = as_type<half2>(b);
+    return float4(float(ha.x), float(hb.x), float(ha.y), float(hb.y));
+}
+
+// 8 E2M1 codes (nibble i of w = value i) as two float4, each value / 16384 (exact)
+inline void fp4x8(uint w, thread float4 &lo, thread float4 &hi) {
+    const uint ev = w & 0x0f0f0f0fu, od = (w >> 4) & 0x0f0f0f0fu;  // values 0,2,4,6 / 1,3,5,7 in bytes 0..3
+    const uint a = ((ev & 0x00070007u) << 9) | ((ev & 0x00080008u) << 12);                // values 0, 4
+    const uint b = (((ev >> 8) & 0x00070007u) << 9) | (((ev >> 8) & 0x00080008u) << 12);  // values 2, 6
+    const uint c = ((od & 0x00070007u) << 9) | ((od & 0x00080008u) << 12);                // values 1, 5
+    const uint d = (((od >> 8) & 0x00070007u) << 9) | (((od >> 8) & 0x00080008u) << 12);  // values 3, 7
+    const half2 ha = as_type<half2>(a), hb = as_type<half2>(b), hc = as_type<half2>(c), hd = as_type<half2>(d);
+    lo = float4(float(ha.x), float(hc.x), float(hb.x), float(hd.x));
+    hi = float4(float(ha.y), float(hc.y), float(hb.y), float(hd.y));
+}
+
+inline float4 bf16x2x2(uint a, uint b) {  // values 0,1 from a, 2,3 from b
+    return float4(as_type<float>(a << 16), as_type<float>(a & 0xffff0000u), as_type<float>(b << 16),
+                  as_type<float>(b & 0xffff0000u));
+}
+
+// E4M3 round to nearest even of x within [-448, 448] (subnormals step 2^-9)
+inline float e4m3_round(float x) {
+    const float a = fabs(x);
+    if (a == 0.0f) return x;
+    int e = int((as_type<uint>(a) >> 23) & 0xffu) - 127;
+    e = max(e, -6);
+    const float step = as_type<float>(uint(e - 3 + 127) << 23);
+    return copysign(rint(a / step) * step, x);  // a / step: division by a power of two, exact
+}
+
+inline float pow2_ceil(float t) {  // 2^ceil(log2 t), t positive normal (the official fast_log2_ceil)
+    const uint b = as_type<uint>(t);
+    const int e = int((b >> 23) & 0xffu) - 127 + ((b & 0x7fffffu) != 0u ? 1 : 0);
+    return as_type<float>(uint(e + 127) << 23);
+}
+
+// ---- the job table --------------------------------------------------------------------------------------------------
+// A job: one matrix (rows: its own when nonzero, else a.rows; k a.k) at byte offsets woff / soff of the weight / scale buffers (plus the kernel's own
+// offsets), applied to ncol <= 16 input rows. Column c reads x[xrow[c] * x_stride + xoff ..] and writes
+// y[yrow[c] * y_stride + yoff + r]; weight[c] is the routing weight (gate/up kernel only).
+struct LinJob {
+    ulong woff, soff;
+    uint ncol, yoff, xoff, rows;  // xoff: floats added to every column's x; rows: 0 = a.rows
+    uint xrow[16];
+    uint yrow[16];
+    float weight[16];
+};
+
+struct GemvArgs {
+    ulong w_base, s_base;  // added to every job's woff / soff
+    uint rows, k, nblk;    // nblk = k / 32
+    uint x_stride, y_stride;
+    uint round_out;        // 1: round outputs to BF16
+    uint srow_stride;      // FP8: scale bytes per 32-row block (nblk); FP4: per row (nblk)
+    uint x_by_yrow;        // 1: column c reads x row yrow[c] (the routed down projection reads its pair's mid)
+};
+
+// ---- formats --------------------------------------------------------------------------------------------------------
+// Each format loads one row's block kb into W words and returns its q-th float4 (values 4q .. 4q+3), times sc.
+
+enum { F_FP8 = 0, F_FP4 = 1, F_BF16 = 2, F_F32 = 3 };
+
+template <int F> struct Fmt;
+
+template <> struct Fmt<F_FP8> {
+    static constant constexpr int W = 8, BYTES = 32;
+    static inline void load(device const uchar *row, uint kb, thread uint (&w)[8]) {
+        device const uint4 *p = (device const uint4 *)(row + kb * 32u);
+        const uint4 a = p[0], b = p[1];
+        w[0] = a.x, w[1] = a.y, w[2] = a.z, w[3] = a.w, w[4] = b.x, w[5] = b.y, w[6] = b.z, w[7] = b.w;
+    }
+    static inline float scale(device const uchar *s, uint row, uint kb, uint stride) {
+        return e8m0f(s[(row >> 5) * stride + kb]) * 256.0f;
+    }
+};
+template <> struct Fmt<F_FP4> {
+    static constant constexpr int W = 4, BYTES = 16;
+    static inline void load(device const uchar *row, uint kb, thread uint (&w)[4]) {
+        const uint4 a = *(device const uint4 *)(row + kb * 16u);
+        w[0] = a.x, w[1] = a.y, w[2] = a.z, w[3] = a.w;
+    }
+    static inline float scale(device const uchar *s, uint row, uint kb, uint stride) {
+        return e8m0f(s[row * stride + kb]) * 16384.0f;
+    }
+};
+template <> struct Fmt<F_BF16> {
+    static constant constexpr int W = 16, BYTES = 64;
+    static inline void load(device const uchar *row, uint kb, thread uint (&w)[16]) {
+        device const uint4 *p = (device const uint4 *)(row + kb * 64u);
+        for (int i = 0; i < 4; i++) {
+            const uint4 a = p[i];
+            w[4 * i] = a.x, w[4 * i + 1] = a.y, w[4 * i + 2] = a.z, w[4 * i + 3] = a.w;
+        }
+    }
+    static inline float scale(device const uchar *, uint, uint, uint) { return 1.0f; }
+};
+template <> struct Fmt<F_F32> {
+    static constant constexpr int W = 32, BYTES = 128;
+    static inline void load(device const uchar *row, uint kb, thread uint (&w)[32]) {
+        device const uint4 *p = (device const uint4 *)(row + kb * 128u);
+        for (int i = 0; i < 8; i++) {
+            const uint4 a = p[i];
+            w[4 * i] = a.x, w[4 * i + 1] = a.y, w[4 * i + 2] = a.z, w[4 * i + 3] = a.w;
+        }
+    }
+    static inline float scale(device const uchar *, uint, uint, uint) { return 1.0f; }
+};
+
+// the 8 float4 of a loaded block, times sc, handed to f(q, value4)
+template <int F> struct Dec;
+template <> struct Dec<F_FP8> {
+    template <class Fn> static inline void each(thread const uint (&w)[8], float sc, Fn f) {
+        for (int q = 0; q < 8; q++) f(q, fp8x4(w[q]) * sc);
+    }
+};
+template <> struct Dec<F_FP4> {
+    template <class Fn> static inline void each(thread const uint (&w)[4], float sc, Fn f) {
+        for (int q = 0; q < 4; q++) {
+            float4 lo, hi;
+            fp4x8(w[q], lo, hi);
+            f(2 * q, lo * sc);
+            f(2 * q + 1, hi * sc);
+        }
+    }
+};
+template <> struct Dec<F_BF16> {
+    template <class Fn> static inline void each(thread const uint (&w)[16], float, Fn f) {
+        for (int q = 0; q < 8; q++) f(q, bf16x2x2(w[2 * q], w[2 * q + 1]));
+    }
+};
+template <> struct Dec<F_F32> {
+    template <class Fn> static inline void each(thread const uint (&w)[32], float, Fn f) {
+        for (int q = 0; q < 8; q++)
+            f(q, float4(as_type<float>(w[4 * q]), as_type<float>(w[4 * q + 1]), as_type<float>(w[4 * q + 2]),
+                        as_type<float>(w[4 * q + 3])));
+    }
+};
+
+// ---- the row-dot core -----------------------------------------------------------------------------------------------
+// One simdgroup: G groups of L = 32 / G lanes; group g owns rows row0 + g*RS .. + RS-1 (row0 for the simdgroup);
+// lane li of a group takes blocks li, li + L, ... Returns, in every lane of a group, the full sums of its rows by
+// column (after the butterfly), in out[r][c].
+template <int F, int G, int RS, int NC>
+inline void rows_dot(device const uchar *wbase, device const uchar *sbase, uint row_g, uint rows, uint k, uint nblk,
+                     uint sstride, thread device const float *(&xp)[NC], uint li, thread float (&out)[RS][NC]) {
+    constexpr int L = 32 / G;
+    using T = Fmt<F>;
+    device const uchar *wr[RS];
+    uint rr[RS];
+    for (int r = 0; r < RS; r++) {
+        rr[r] = min(row_g + uint(r), rows - 1u);
+        wr[r] = wbase + (ulong)rr[r] * (ulong)(nblk * T::BYTES);
+    }
+    float4 acc[RS][NC];
+    for (int r = 0; r < RS; r++)
+        for (int c = 0; c < NC; c++) acc[r][c] = float4(0.0f);
+    for (uint kb = li; kb < nblk; kb += L) {
+        uint w[RS][T::W];
+        float sc[RS];
+        for (int r = 0; r < RS; r++) {
+            T::load(wr[r], kb, w[r]);
+            sc[r] = T::scale(sbase, rr[r], kb, sstride);
+        }
+        for (int r = 0; r < RS; r++) {
+            Dec<F>::each(w[r], sc[r], [&](int q, float4 wv) {
+                for (int c = 0; c < NC; c++) {
+                    const float4 xv = *(device const float4 *)(xp[c] + kb * 32u + uint(q) * 4u);
+                    acc[r][c] = fma(wv, xv, acc[r][c]);
+                }
+            });
+        }
+    }
+    for (int r = 0; r < RS; r++)
+        for (int c = 0; c < NC; c++) {
+            float s = (acc[r][c].x + acc[r][c].y) + (acc[r][c].z + acc[r][c].w);
+            for (int o = L / 2; o > 0; o >>= 1) s += simd_shuffle_xor(s, ushort(o));
+            out[r][c] = s;
+        }
+}
+
+// ---- dense / job GEMV -----------------------------------------------------------------------------------------------
+// Grid: (ceil(rows / (NSG G RS)), njobs); threads NSG * 32.
+template <int F, int G, int RS, int NC>
+kernel void lin_gemv(device const uchar *Wb [[buffer(0)]], device const uchar *Sb [[buffer(1)]],
+                     device const float *X [[buffer(2)]], device float *Y [[buffer(3)]],
+                     constant GemvArgs &a [[buffer(4)]], device const LinJob *jobs [[buffer(5)]],
+                     uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                     uint nsg [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    constexpr int L = 32 / G;
+    device const LinJob &j = jobs[tg.y];
+    const uint ncol = j.ncol;
+    if (ncol == 0) return;
+    const uint g = lane / L, li = lane % L;
+    const uint rows = j.rows ? j.rows : a.rows;
+    const uint row_g = (tg.x * nsg + sg) * (G * RS) + g * RS;
+    if ((tg.x * nsg + sg) * (G * RS) >= rows) return;  // the whole simdgroup is past the end (no barriers here)
+    device const float *xp[NC];
+    for (int c = 0; c < NC; c++) {
+        const uint cc = uint(c) < ncol ? uint(c) : 0u;
+        xp[c] = X + (ulong)(a.x_by_yrow ? j.yrow[cc] : j.xrow[cc]) * a.x_stride + j.xoff;
+    }
+    float out[RS][NC];
+    rows_dot<F, G, RS, NC>(Wb + a.w_base + j.woff, Sb + a.s_base + j.soff, row_g, rows, a.k, a.nblk, a.srow_stride,
+                           xp, li, out);
+    if (li != 0) return;
+    for (int r = 0; r < RS; r++) {
+        const uint row = row_g + uint(r);
+        if (row >= rows) break;
+        for (int c = 0; c < NC; c++) {
+            if (uint(c) >= ncol) break;
+            const float v = out[r][c];
+            Y[(ulong)j.yrow[c] * a.y_stride + j.yoff + row] = a.round_out ? bf16r(v) : v;
+        }
+    }
+}
+
+// ---- the simdgroup-matrix row-dot (2 to 16 columns) -------------------------------------------------------------------
+// C[8 rows][8 columns] += A[8 rows][8 k] B[8 k][8 columns] by simdgroup_multiply_accumulate (FP32). Within a chunk of 8 S
+// values of k, step s (0 .. S-1) takes virtual k v (0..7) = actual k S v + s: so the thread holding A[fm][fn], A[fm][fn+1]
+// (lane layout as MLX's: fm = (q & 4) + (lane / 2) % 4, fn = (q & 2) * 2 + (lane % 2) * 2, q = lane / 4) needs the 2 S
+// consecutive weights from S fn of its row (16 bytes for FP8, S = 8, and FP4, S = 16; 32 for BF16, S = 8), and the
+// thread holding B[fm][fn], B[fm][fn+1] the S consecutive inputs from S fm of its two columns. The sum over k does not
+// depend on the order, so this is the same dot product; each product w s x rounds as w x then s (s a power of two).
+template <int F> struct Mma;
+template <> struct Mma<F_FP8> {
+    static constant constexpr int S = 8, CH = 64;
+    struct Raw { uint4 w; float sc; };
+    static inline Raw load(device const uchar *row, uint ch, uint fn, device const uchar *s, uint r, uint nblk) {
+        Raw o;
+        o.w = *(device const uint4 *)(row + ch * 64u + fn * 8u);
+        o.sc = e8m0f(s[(r >> 5) * nblk + ch * 2u + fn / 4u]) * 256.0f;
+        return o;
+    }
+    static inline void decode(thread const Raw &o, thread float4 (&v)[4]) {  // the 16 values, times the scale
+        v[0] = fp8x4(o.w.x) * o.sc, v[1] = fp8x4(o.w.y) * o.sc, v[2] = fp8x4(o.w.z) * o.sc, v[3] = fp8x4(o.w.w) * o.sc;
+    }
+    static inline float2 pair(thread const Raw &o, int st) {  // values st, 8 + st of the 16 bytes
+        const uint a = (st < 4 ? o.w.x : o.w.y) >> (8 * (st & 3)), b = (st < 4 ? o.w.z : o.w.w) >> (8 * (st & 3));
+        const uint h = ((a & 0x7fu) << 7) | ((a & 0x80u) << 8) | ((b & 0x7fu) << 23) | ((b & 0x80u) << 24);
+        return float2(as_type<half2>(h)) * o.sc;
+    }
+};
+template <> struct Mma<F_FP4> {
+    static constant constexpr int S = 16, CH = 128;
+    struct Raw { uint4 w; float sc; };
+    static inline Raw load(device const uchar *row, uint ch, uint fn, device const uchar *s, uint r, uint nblk) {
+        Raw o;
+        o.w = *(device const uint4 *)(row + ch * 64u + fn * 8u);
+        o.sc = e8m0f(s[r * nblk + ch * 4u + fn / 2u]) * 16384.0f;
+        return o;
+    }
+    static inline void decode(thread const Raw &o, thread float4 (&v)[8]) {  // the 32 values, times the scale
+        fp4x8(o.w.x, v[0], v[1]);
+        fp4x8(o.w.y, v[2], v[3]);
+        fp4x8(o.w.z, v[4], v[5]);
+        fp4x8(o.w.w, v[6], v[7]);
+        for (int i = 0; i < 8; i++) v[i] *= o.sc;
+    }
+    static inline float2 pair(thread const Raw &o, int st) {  // nibbles st, 16 + st of the 16 bytes
+        const uint a = (st < 8 ? o.w.x : o.w.y) >> (4 * (st & 7)), b = (st < 8 ? o.w.z : o.w.w) >> (4 * (st & 7));
+        const uint h = ((a & 7u) << 9) | ((a & 8u) << 12) | ((b & 7u) << 25) | ((b & 8u) << 28);
+        return float2(as_type<half2>(h)) * o.sc;
+    }
+};
+template <> struct Mma<F_BF16> {
+    static constant constexpr int S = 8, CH = 64;
+    struct Raw { uint4 a, b; float sc; };
+    static inline Raw load(device const uchar *row, uint ch, uint fn, device const uchar *, uint, uint) {
+        Raw o;
+        device const uint4 *p = (device const uint4 *)(row + ch * 128u + fn * 16u);
+        o.a = p[0], o.b = p[1], o.sc = 1.0f;
+        return o;
+    }
+    static inline void decode(thread const Raw &o, thread float4 (&v)[4]) {  // the 16 values
+        v[0] = bf16x2x2(o.a.x, o.a.y), v[1] = bf16x2x2(o.a.z, o.a.w), v[2] = bf16x2x2(o.b.x, o.b.y),
+        v[3] = bf16x2x2(o.b.z, o.b.w);
+    }
+    static inline float2 pair(thread const Raw &o, int st) {  // elements st, 8 + st of the 16
+        const uint wa = (st < 2 ? o.a.x : st < 4 ? o.a.y : st < 6 ? o.a.z : o.a.w);
+        const uint wb = (st < 2 ? o.b.x : st < 4 ? o.b.y : st < 6 ? o.b.z : o.b.w);
+        return float2(as_type<float>((st & 1) ? (wa & 0xffff0000u) : (wa << 16)),
+                      as_type<float>((st & 1) ? (wb & 0xffff0000u) : (wb << 16)));
+    }
+};
+
+// One simdgroup: R row tiles (rows row0 .. row0 + 8R - 1) x CT column tiles, chunks ch0, ch0 + cstep, ... of k.
+// acc[r][t]: the thread's elements of C tile (r, t): rows fm, columns fn, fn + 1 (+ 8 t).
+template <int F, int R, int CT>
+inline void rows_mma(device const uchar *wbase, device const uchar *sbase, uint row0, uint rows, uint nblk,
+                     thread device const float *(&xp)[2 * CT], uint ch0, uint cstep, uint lane,
+                     thread simdgroup_float8x8 (&acc)[R][CT]) {
+    using M = Mma<F>;
+    constexpr int S = M::S;
+    const uint q = lane / 4u;
+    const uint fm = (q & 4u) + (lane / 2u) % 4u, fn = (q & 2u) * 2u + (lane % 2u) * 2u;
+    const uint nch = nblk * 32u / uint(M::CH);
+    const uint rowbytes = F == F_FP4 ? nblk * 16u : F == F_FP8 ? nblk * 32u : nblk * 64u;
+    device const uchar *wr[R];
+    uint rr[R];
+    for (int r = 0; r < R; r++) {
+        rr[r] = min(row0 + 8u * uint(r) + fm, rows - 1u);
+        wr[r] = wbase + (ulong)rr[r] * rowbytes;
+    }
+    for (int r = 0; r < R; r++)
+        for (int t = 0; t < CT; t++) acc[r][t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint ch = ch0; ch < nch; ch += cstep) {
+        typename M::Raw raw[R];
+        for (int r = 0; r < R; r++) raw[r] = M::load(wr[r], ch, fn, sbase, rr[r], nblk);
+#if LIN_MMA_BULK
+        float4 dv[R][S / 2];  // the thread's 2 S weights of each row tile, decoded once per chunk
+        for (int r = 0; r < R; r++) M::decode(raw[r], dv[r]);
+#endif
+        for (int h = 0; h < S / 8; h++) {  // 8 steps at a time: the inputs of 8 steps in registers
+            float4 xv[2 * CT][2];
+            for (int c = 0; c < 2 * CT; c++) {
+                device const float4 *p = (device const float4 *)(xp[c] + ch * uint(M::CH) + fm * uint(S) + uint(h) * 8u);
+                xv[c][0] = p[0], xv[c][1] = p[1];
+            }
+            for (int st = 0; st < 8; st++) {
+                simdgroup_float8x8 b[CT];
+                for (int t = 0; t < CT; t++) {
+                    const float b0 = st < 4 ? xv[2 * t][0][st] : xv[2 * t][1][st - 4];
+                    const float b1 = st < 4 ? xv[2 * t + 1][0][st] : xv[2 * t + 1][1][st - 4];
+                    b[t].thread_elements()[0] = b0;
+                    b[t].thread_elements()[1] = b1;
+                }
+                for (int r = 0; r < R; r++) {
+                    simdgroup_float8x8 a;
+#if LIN_MMA_BULK
+                    const int i0 = h * 8 + st, i1 = S + h * 8 + st;
+                    const float2 w = float2(dv[r][i0 / 4][i0 % 4], dv[r][i1 / 4][i1 % 4]);
+#else
+                    const float2 w = M::pair(raw[r], h * 8 + st);
+#endif
+                    a.thread_elements()[0] = w.x;
+                    a.thread_elements()[1] = w.y;
+                    for (int t = 0; t < CT; t++) simdgroup_multiply_accumulate(acc[r][t], a, b[t], acc[r][t]);
+                }
+            }
+        }
+    }
+}
+
+// Grid: (ceil(rows / 8R), njobs); NSG simdgroups split the chunks of k and add their sums in simdgroup order.
+template <int F, int R, int CT>
+kernel void lin_gemv_mma(device const uchar *Wb [[buffer(0)]], device const uchar *Sb [[buffer(1)]],
+                         device const float *X [[buffer(2)]], device float *Y [[buffer(3)]],
+                         constant GemvArgs &a [[buffer(4)]], device const LinJob *jobs [[buffer(5)]],
+                         uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                         uint nsg [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float red[8][R][CT][32][2];  // NSG <= 8
+    device const LinJob &j = jobs[tg.y];
+    const uint ncol = j.ncol;
+    if (ncol == 0) return;
+    const uint q = lane / 4u;
+    const uint fm = (q & 4u) + (lane / 2u) % 4u, fn = (q & 2u) * 2u + (lane % 2u) * 2u;
+    device const float *xp[2 * CT];
+    for (int t = 0; t < CT; t++)
+        for (int e = 0; e < 2; e++) {
+            const uint c = fn + uint(e) + 8u * uint(t), cc = c < ncol ? c : 0u;
+            xp[2 * t + e] = X + (ulong)(a.x_by_yrow ? j.yrow[cc] : j.xrow[cc]) * a.x_stride + j.xoff;
+        }
+    const uint rows = j.rows ? j.rows : a.rows;
+    const uint row0 = tg.x * 8u * uint(R);
+    if (row0 >= rows) return;  // the whole threadgroup: no barrier is skipped by part of it
+    simdgroup_float8x8 acc[R][CT];
+    rows_mma<F, R, CT>(Wb + a.w_base + j.woff, Sb + a.s_base + j.soff, row0, rows, a.nblk, xp, sg, nsg, lane, acc);
+    for (int r = 0; r < R; r++)
+        for (int t = 0; t < CT; t++) {
+            red[sg][r][t][lane][0] = acc[r][t].thread_elements()[0];
+            red[sg][r][t][lane][1] = acc[r][t].thread_elements()[1];
+        }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0) return;
+    for (int r = 0; r < R; r++) {
+        const uint row = row0 + 8u * uint(r) + fm;
+        if (row >= rows) continue;
+        for (int t = 0; t < CT; t++)
+            for (int e = 0; e < 2; e++) {
+                const uint c = fn + uint(e) + 8u * uint(t);
+                if (c >= ncol) continue;
+                float v = red[0][r][t][lane][e];
+                for (uint k = 1; k < nsg; k++) v += red[k][r][t][lane][e];
+                Y[(ulong)j.yrow[c] * a.y_stride + j.yoff + row] = a.round_out ? bf16r(v) : v;
+            }
+    }
+}
+
+// ---- gate + up + SwiGLU (+ routing weight) + FP8 act quant ----------------------------------------------------------
+// One threadgroup: 32 consecutive intermediate rows m0 .. m0+31 of one job: gate rows (w1) and up rows (w3), 64 weight
+// rows over NSG = 64 / (G RS) simdgroups, all of the job's columns. Then per column, as the official Expert and the CUDA
+// engine's k_swiglu_q: g = bf16(gate), u = bf16(up); u = clamp(u, -limit, limit), g = min(g, limit) (limit > 0);
+// h = bf16(silu(g) * u * weight); mid = act_quant_fp8(h) over the 32 values (bf16(e4m3(h / s) * s)).
+// Optional debug output gu: [pair][2][inter] the unrounded gate / up sums.
+struct GateUpArgs {
+    ulong w1, s1, w3, s3;  // offsets added to each job's woff (codes) / soff (scales)
+    uint inter, k, nblk;   // inter rows, k = input width
+    uint x_stride, mid_stride;
+    uint srow_stride;
+    float limit;
+    uint debug;  // 1: also write the unrounded gate / up sums into gu
+};
+
+// The SwiGLU epilogue of the gate/up kernels: part[64][NCP] holds the 32 gate then the 32 up sums of rows m0 .. m0 + 31
+// by column; simdgroup sg takes columns sg, sg + nsg, ..
+template <int NCP>
+inline void swiglu_quant(threadgroup float (&part)[64][NCP], device const LinJob &j, constant GateUpArgs &a,
+                         device float *MID, device float *GU, uint m0, uint ncol, uint sg, uint nsg, uint lane) {
+    for (uint c = sg; c < ncol; c += nsg) {
+        const float gs = part[lane][c], us = part[32 + lane][c];
+        float gv = bf16r(gs), uv = bf16r(us);
+        if (a.limit > 0.0f) {
+            uv = min(max(uv, -a.limit), a.limit);
+            gv = min(gv, a.limit);
+        }
+        const float h = bf16r(gv / (1.0f + precise::exp(-gv)) * uv * j.weight[c]);
+        const float amax = max(simd_max(fabs(h)), 1e-4f);
+        const float s = pow2_ceil(amax * (1.0f / 448.0f));
+        const float q = bf16r(e4m3_round(min(max(h / s, -448.0f), 448.0f)) * s);
+        MID[(ulong)j.yrow[c] * a.mid_stride + m0 + lane] = q;
+        if (a.debug) {
+            GU[(ulong)j.yrow[c] * 2u * a.inter + m0 + lane] = gs;
+            GU[(ulong)j.yrow[c] * 2u * a.inter + a.inter + m0 + lane] = us;
+        }
+    }
+}
+
+template <int F, int G, int RS, int NC>
+kernel void lin_gate_up(device const uchar *Wb [[buffer(0)]], device const uchar *Sb [[buffer(1)]],
+                        device const float *X [[buffer(2)]], device float *MID [[buffer(3)]],
+                        constant GateUpArgs &a [[buffer(4)]], device const LinJob *jobs [[buffer(5)]],
+                        device float *GU [[buffer(6)]], device const uchar *W3b [[buffer(7)]],
+                        device const uchar *S3b [[buffer(8)]],
+                        uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                        uint nsg [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    constexpr int L = 32 / G;
+    threadgroup float part[64][NC];
+    device const LinJob &j = jobs[tg.y];
+    const uint ncol = j.ncol;
+    if (ncol == 0) return;
+    const uint g = lane / L, li = lane % L;
+    const uint m0 = tg.x * 32u;
+    const uint wrow = sg * (G * RS) + g * RS;  // 0..63: < 32 gate rows, >= 32 up rows (a group never straddles)
+    const bool up = wrow >= 32u;
+    device const float *xp[NC];
+    for (int c = 0; c < NC; c++) xp[c] = X + (ulong)j.xrow[uint(c) < ncol ? c : 0] * a.x_stride + j.xoff;
+    float out[RS][NC];
+    device const uchar *wb = (up ? W3b + a.w3 : Wb + a.w1) + j.woff;
+    device const uchar *sb = (up ? S3b + a.s3 : Sb + a.s1) + j.soff;
+    rows_dot<F, G, RS, NC>(wb, sb, m0 + (wrow & 31u), a.inter, a.k, a.nblk, a.srow_stride, xp, li, out);
+    if (li == 0)
+        for (int r = 0; r < RS; r++)
+            for (int c = 0; c < NC; c++) part[wrow + uint(r)][c] = out[r][c];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    swiglu_quant<NC>(part, j, a, MID, GU, m0, ncol, sg, nsg, lane);
+}
+
+// lin_gate_up with the simdgroup-matrix row-dot: the 64 weight rows are 8 tiles of 8 (4 gate, 4 up); (8 / R) KS
+// simdgroups, simdgroup sg takes tiles (sg % (8 / R)) R .. + R - 1 and the chunks of k congruent to sg / (8 / R) mod KS.
+template <int F, int R, int CT>
+kernel void lin_gate_up_mma(device const uchar *Wb [[buffer(0)]], device const uchar *Sb [[buffer(1)]],
+                            device const float *X [[buffer(2)]], device float *MID [[buffer(3)]],
+                            constant GateUpArgs &a [[buffer(4)]], device const LinJob *jobs [[buffer(5)]],
+                            device float *GU [[buffer(6)]], device const uchar *W3b [[buffer(7)]],
+                            device const uchar *S3b [[buffer(8)]],
+                            uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                            uint nsg [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    constexpr int NT = 8 / R;
+    threadgroup float red[4][64][8 * CT];  // KS <= 4
+    threadgroup float part[64][8 * CT];
+    device const LinJob &j = jobs[tg.y];
+    const uint ncol = j.ncol;
+    if (ncol == 0) return;
+    const uint ks = nsg / NT, kpart = sg / NT, t0 = (sg % NT) * R;  // first tile
+    const uint q = lane / 4u;
+    const uint fm = (q & 4u) + (lane / 2u) % 4u, fn = (q & 2u) * 2u + (lane % 2u) * 2u;
+    device const float *xp[2 * CT];
+    for (int t = 0; t < CT; t++)
+        for (int e = 0; e < 2; e++) {
+            const uint c = fn + uint(e) + 8u * uint(t), cc = c < ncol ? c : 0u;
+            xp[2 * t + e] = X + (ulong)j.xrow[cc] * a.x_stride + j.xoff;
+        }
+    const uint m0 = tg.x * 32u;
+    const bool up = t0 >= 4u;  // R <= 4: a simdgroup's tiles are all gate or all up
+    device const uchar *wb = (up ? W3b + a.w3 : Wb + a.w1) + j.woff;
+    device const uchar *sb = (up ? S3b + a.s3 : Sb + a.s1) + j.soff;
+    simdgroup_float8x8 acc[R][CT];
+    rows_mma<F, R, CT>(wb, sb, m0 + (t0 & 3u) * 8u, a.inter, a.nblk, xp, kpart, ks, lane, acc);
+    for (int r = 0; r < R; r++)
+        for (int t = 0; t < CT; t++)
+            for (int e = 0; e < 2; e++) red[kpart][(t0 + uint(r)) * 8u + fm][8u * uint(t) + fn + uint(e)] = acc[r][t].thread_elements()[e];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = sg * 32u + lane; i < 64u * 8u * CT; i += nsg * 32u) {
+        const uint rr = i / (8u * CT), cc = i % (8u * CT);
+        float v = red[0][rr][cc];
+        for (uint k = 1; k < ks; k++) v += red[k][rr][cc];
+        part[rr][cc] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    swiglu_quant<8 * CT>(part, j, a, MID, GU, m0, ncol, sg, nsg, lane);
+}
+
+// ---- SwiGLU + FP8 act quant on its own: gu [col][2][inter] (gate then up sums) -> mid [col][mid_stride] ---------------
+// The epilogue of the gate/up kernels for gate / up computed elsewhere (the shared expert through gemv_multi). Grid
+// (inter, ncol), 32-aligned simdgroups along inter. weight: 1.
+kernel void lin_swiglu_quant(device const float *GU [[buffer(0)]], device float *MID [[buffer(1)]],
+                             constant uint4 &a [[buffer(2)]],  // inter, mid_stride, -, limit bits
+                             uint2 i [[thread_position_in_grid]]) {
+    const uint inter = a.x, c = i.y, m = i.x;
+    const float limit = as_type<float>(a.w);
+    float gv = bf16r(GU[(ulong)c * 2u * inter + m]), uv = bf16r(GU[(ulong)c * 2u * inter + inter + m]);
+    if (limit > 0.0f) {
+        uv = min(max(uv, -limit), limit);
+        gv = min(gv, limit);
+    }
+    const float h = bf16r(gv / (1.0f + precise::exp(-gv)) * uv * 1.0f);
+    const float amax = max(simd_max(fabs(h)), 1e-4f);
+    const float s = pow2_ceil(amax * (1.0f / 448.0f));
+    MID[(ulong)c * a.y + m] = bf16r(e4m3_round(min(max(h / s, -448.0f), 448.0f)) * s);
+}
+
+// ---- the routed experts' job tables, built on the GPU from a layer's routing ------------------------------------------
+// Pairs (position j < n, rank k < topk) of ids / w / hit / slot ([.][kt] int32 / float). Pass 0 takes the pairs with
+// hit != 0, pass 1 the others. The pairs of one slot make one job (an expert read once), its columns in pair order:
+// column c = (j, k) reads x row j and writes row j kt + k (mid and output). Jobs with at least big_min columns (big_min >
+// 0) go to the second table (the simdgroup-matrix kernels), the others to the first; within a table jobs are numbered
+// in the order of their first pair. ind: 4 x MTLDispatchThreadgroupsIndirectArguments: (gu_x, small jobs, 1), (dn_small,
+// small jobs, 1), (gu_x, big jobs, 1), (dn_big, big jobs, 1). Threadgroup 0 (256 threads, n topk <= 256) builds; the
+// others (quant != 0) write xq = act_quant_fp8(x) of the n rows of dim values, 256 values each.
+struct PrepArgs {
+    ulong expert_bytes;
+    uint n, topk, kt, pass;
+    uint dim, quant, big_min, pad;
+    uint gu_x, dn_small, dn_big, pad2;
+};
+
+kernel void lin_route_prep(device const float *w [[buffer(0)]], device const int *hit [[buffer(1)]],
+                           device const int *slot [[buffer(2)]], device LinJob *jsmall [[buffer(3)]],
+                           device LinJob *jbig [[buffer(4)]], device uint *ind [[buffer(5)]],
+                           device const float *X [[buffer(6)]], device float *XQ [[buffer(7)]],
+                           constant PrepArgs &a [[buffer(8)]], uint tg [[threadgroup_position_in_grid]],
+                           uint t [[thread_index_in_threadgroup]]) {
+    if (tg > 0) {
+        const uint i = (tg - 1u) * 256u + t;
+        const bool in = i < a.n * a.dim;  // n dim % 32 == 0: whole simdgroups in or out
+        const float v = in ? X[i] : 0.0f;
+        const float amax = max(simd_max(fabs(v)), 1e-4f);
+        const float s = pow2_ceil(amax * (1.0f / 448.0f));
+        if (in) XQ[i] = bf16r(e4m3_round(min(max(v / s, -448.0f), 448.0f)) * s);
+        return;
+    }
+    threadgroup int ssl[256];
+    threadgroup uint ssel[256], slead[256], sbig[256], sfirst[256];
+    const uint np = a.n * a.topk;
+    const uint j = t / max(a.topk, 1u), k = t % max(a.topk, 1u);
+    bool sel = false;
+    int sl = -1;
+    if (t < np) {
+        sel = (hit[j * a.kt + k] != 0) == (a.pass == 0u);
+        sl = slot[j * a.kt + k];
+    }
+    ssel[t] = sel, ssl[t] = sl;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint col = 0, cnt = 0, first = t;
+    if (sel)
+        for (uint q = 0; q < np; q++)
+            if (ssel[q] && ssl[q] == sl) {
+                if (q < t) {
+                    if (col == 0) first = q;
+                    col++;
+                }
+                cnt++;
+            }
+    const bool big = a.big_min > 0u && cnt >= a.big_min;
+    slead[t] = sel && col == 0, sbig[t] = big, sfirst[t] = first;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t == 0) {
+        uint ns = 0, nb = 0;
+        for (uint q = 0; q < np; q++)
+            if (slead[q]) {
+                if (sbig[q]) nb++;
+                else ns++;
+            }
+        ind[0] = a.gu_x, ind[1] = ns, ind[2] = 1u;
+        ind[3] = a.dn_small, ind[4] = ns, ind[5] = 1u;
+        ind[6] = a.gu_x, ind[7] = nb, ind[8] = 1u;
+        ind[9] = a.dn_big, ind[10] = nb, ind[11] = 1u;
+    }
+    if (!sel) return;
+    uint ji = 0;  // the job's number: leaders of the same table before the group's first pair
+    for (uint q = 0; q < first; q++)
+        if (slead[q] && sbig[q] == uint(big)) ji++;
+    device LinJob &jb = big ? jbig[ji] : jsmall[ji];
+    if (col == 0) {
+        jb.woff = jb.soff = (ulong)sl * a.expert_bytes;
+        jb.ncol = cnt, jb.yoff = 0u, jb.xoff = 0u, jb.rows = 0u;
+    }
+    jb.xrow[col] = j;
+    jb.yrow[col] = j * a.kt + k;
+    jb.weight[col] = w[j * a.kt + k];
+}
+
+// ---- act_quant_fp8: per 32 values, s = 2^ceil(log2(max(amax, 1e-4) / 448)), v -> bf16(e4m3(v / s) * s) ------------
+kernel void lin_act_quant_fp8(device const float *src [[buffer(0)]], device float *dst [[buffer(1)]],
+                              constant uint &n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    const float v = i < n ? src[i] : 0.0f;  // n % 32 == 0: whole simdgroups are in or out
+    const float amax = max(simd_max(fabs(v)), 1e-4f);
+    const float s = pow2_ceil(amax * (1.0f / 448.0f));
+    if (i < n) dst[i] = bf16r(e4m3_round(min(max(v / s, -448.0f), 448.0f)) * s);
+}
+
+// ---- peak read bandwidth probe: each thread sums uint4 loads, strided over the grid ---------------------------------
+kernel void lin_bw_read(device const uint4 *src [[buffer(0)]], device uint *sink [[buffer(1)]],
+                        constant ulong &n4 [[buffer(2)]], uint i [[thread_position_in_grid]],
+                        uint nt [[threads_per_grid]]) {
+    uint4 acc = uint4(0);
+    for (ulong p = i; p < n4; p += nt * 4ul) {
+        const uint4 a = src[p];
+        const uint4 b = p + nt < n4 ? src[p + nt] : uint4(0);
+        const uint4 c = p + 2ul * nt < n4 ? src[p + 2ul * nt] : uint4(0);
+        const uint4 d = p + 3ul * nt < n4 ? src[p + 3ul * nt] : uint4(0);
+        acc ^= a ^ b ^ c ^ d;
+    }
+    if ((acc.x ^ acc.y ^ acc.z ^ acc.w) == 0x9e3779b9u) sink[0] = 1u;
+}
+// 128 contiguous bytes per thread and step (8 uint4), as a GEMV lane reading two 64-byte row pieces
+kernel void lin_bw_read8(device const uint4 *src [[buffer(0)]], device uint *sink [[buffer(1)]],
+                         constant ulong &n4 [[buffer(2)]], uint i [[thread_position_in_grid]],
+                         uint nt [[threads_per_grid]]) {
+    uint4 acc = uint4(0);
+    for (ulong p = (ulong)i * 8ul; p + 7ul < n4; p += (ulong)nt * 8ul) {
+        uint4 v[8];
+        for (int k = 0; k < 8; k++) v[k] = src[p + k];
+        for (int k = 0; k < 8; k++) acc ^= v[k];
+    }
+    if ((acc.x ^ acc.y ^ acc.z ^ acc.w) == 0x9e3779b9u) sink[0] = 1u;
+}
+// the same with 64 contiguous bytes per thread and step (4 uint4), 2 steps in flight
+kernel void lin_bw_read4(device const uint4 *src [[buffer(0)]], device uint *sink [[buffer(1)]],
+                         constant ulong &n4 [[buffer(2)]], uint i [[thread_position_in_grid]],
+                         uint nt [[threads_per_grid]]) {
+    uint4 acc = uint4(0);
+    for (ulong p = (ulong)i * 4ul; p + 3ul < n4; p += (ulong)nt * 8ul) {
+        const uint4 a = src[p], b = src[p + 1], c = src[p + 2], d = src[p + 3];
+        const ulong p2 = p + (ulong)nt * 4ul;
+        const bool two = p2 + 3ul < n4;
+        const uint4 e = two ? src[p2] : uint4(0), f = two ? src[p2 + 1] : uint4(0), g = two ? src[p2 + 2] : uint4(0),
+                    h = two ? src[p2 + 3] : uint4(0);
+        acc ^= a ^ b ^ c ^ d ^ e ^ f ^ g ^ h;
+    }
+    if ((acc.x ^ acc.y ^ acc.z ^ acc.w) == 0x9e3779b9u) sink[0] = 1u;
+}
+
+// ---- instances ------------------------------------------------------------------------------------------------------
+#define LIN_GEMV(F, FN, G, RS, NC)                                                                                      \
+    template [[host_name("lin_gemv_" #FN "_g" #G "_r" #RS "_c" #NC)]] kernel void lin_gemv<F, G, RS, NC>(            \
+        device const uchar *, device const uchar *, device const float *, device float *, constant GemvArgs &,        \
+        device const LinJob *, uint2, uint, uint, uint);
+#define LIN_GU(F, FN, G, RS, NC)                                                                                        \
+    template [[host_name("lin_gate_up_" #FN "_g" #G "_r" #RS "_c" #NC)]] kernel void lin_gate_up<F, G, RS, NC>(      \
+        device const uchar *, device const uchar *, device const float *, device float *, constant GateUpArgs &,      \
+        device const LinJob *, device float *, device const uchar *, device const uchar *, uint2, uint, uint, uint);
+
+#define LIN_MMA(F, FN, R, CT)                                                                                           \
+    template [[host_name("lin_mma_" #FN "_r" #R "_t" #CT)]] kernel void lin_gemv_mma<F, R, CT>(                       \
+        device const uchar *, device const uchar *, device const float *, device float *, constant GemvArgs &,        \
+        device const LinJob *, uint2, uint, uint, uint);
+
+#define LIN_GU_MMA(F, FN, R, CT)                                                                                        \
+    template [[host_name("lin_gumma_" #FN "_r" #R "_t" #CT)]] kernel void lin_gate_up_mma<F, R, CT>(                 \
+        device const uchar *, device const uchar *, device const float *, device float *, constant GateUpArgs &,      \
+        device const LinJob *, device float *, device const uchar *, device const uchar *, uint2, uint, uint, uint);
+
+// linear.mm appends the LIN_GEMV / LIN_GU / LIN_MMA / LIN_GU_MMA lines of the instances it uses
