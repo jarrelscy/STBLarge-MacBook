@@ -120,23 +120,26 @@ Engram::Engram(Ctx *c, const Layout &L, const std::vector<TableSrc> &tables, con
 
 Engram::~Engram() = default;
 
-uint64_t Engram::prepare(const int32_t *tokens, int64_t pos0, int n, const uint8_t *dead) {
+uint64_t Engram::reserve(int n) {
     Impl &m = *p_;
+    const int s = m.r->reserve(n);
     const uint64_t t = m.next_ticket++;
-    // the slot prepare will take: registered first, so that on_ready (maybe on this thread, maybe a reader's) finds it
-    int s = -1;
-    for (int i = 0; i < m.o.io.slots && s < 0; i++) {
-        bool used = false;
-        for (auto &e : m.slot_of) used |= e.second == i;
-        if (!used) s = i;
-    }
-    if (s < 0) throw std::runtime_error("engram: every staging slot in use (release tickets once their GPU work is done)");
     m.slot_of[t] = s;
-    m.ticket_of[s] = t;
+    m.ticket_of[s] = t;  // before fill: on_ready (maybe on a reader thread) signals this ticket
+    return t;
+}
+
+void Engram::fill(uint64_t t, const int32_t *tokens, int64_t pos0, const uint8_t *dead) {
+    Impl &m = *p_;
+    const int s = m.slot(t), n = m.r->n_of(s);
     uint8_t *d = (uint8_t *)[m.dead contents] + (size_t)s * m.o.io.max_pos;
     for (int j = 0; j < m.o.io.max_pos; j++) d[j] = j < n && dead ? dead[j] : 0;
-    const int got = m.r->prepare(tokens, pos0, n, dead);
-    if (got != s) throw std::runtime_error("engram: reader slot mismatch");
+    m.r->fill(s, tokens, pos0, dead);
+}
+
+uint64_t Engram::prepare(const int32_t *tokens, int64_t pos0, int n, const uint8_t *dead) {
+    const uint64_t t = reserve(n);
+    fill(t, tokens, pos0, dead);
     return t;
 }
 

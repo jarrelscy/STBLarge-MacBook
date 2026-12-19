@@ -91,14 +91,14 @@ struct RowReader::Impl {
         int slot, li;
         std::atomic<int> parts;
         bool prefetch;
-        std::vector<uint8_t> buf;  // a prefetch's own bytes
+        uint8_t buf[kStageRow];  // a prefetch's own bytes
     };
     struct Job {
         Row *r;
         int part;
     };
     struct Slot {
-        bool busy = false;
+        bool busy = false, filled = false;
         int n = 0;
         std::vector<uint8_t> dead;
         std::unique_ptr<std::atomic<int>[]> left;    // per layer: jobs not done
@@ -106,7 +106,7 @@ struct RowReader::Impl {
         std::atomic<int> layers_left{0};
         std::atomic<bool> failed{false};
         std::vector<std::vector<std::pair<uint8_t *, const uint8_t *>>> dups;  // per layer: (dst, src) copies at the end
-        std::deque<Row> rows;
+        std::unique_ptr<Row[]> rows;  // max_pos x layers x rows_per_layer, reused
         Clock::time_point t0;
     };
     std::vector<Slot> slots;
@@ -117,11 +117,37 @@ struct RowReader::Impl {
     std::deque<Row> prows;  // prefetch rows alive (trimmed when done)
     std::atomic<int> prefetch_live{0};
     bool stop = false;
+    int idle = 0;  // workers waiting (under qm)
     std::vector<std::thread> pool;
     std::function<void(int, int)> ready_cb;
 
-    std::mutex sm;  // stats
+    std::mutex sm;  // stats: batch_ms
     IoStats st;
+    std::atomic<uint64_t> n_reads{0}, n_bytes{0};
+    // prepare's scratch, reused: the batch's first staging of each row (open addressing), its jobs
+    std::vector<uint64_t> seen_key;
+    std::vector<uint8_t *> seen_dst;
+    std::vector<uint32_t> seen_used;
+    std::vector<Job> jobs;
+    uint8_t **seen(uint64_t row) {  // the slot for row: *slot == nullptr if new
+        const size_t mask = seen_key.size() - 1;
+        for (size_t i = (row * 0x9E3779B97F4A7C15ull >> 40) & mask;; i = (i + 1) & mask) {
+            if (seen_dst[i] && seen_key[i] == row) return &seen_dst[i];
+            if (!seen_dst[i]) {
+                seen_key[i] = row, seen_used.push_back((uint32_t)i);
+                return &seen_dst[i];
+            }
+        }
+    }
+    void seen_clear() {
+        for (uint32_t i : seen_used) seen_dst[i] = nullptr;
+        seen_used.clear();
+    }
+    // wakes up to k sleeping workers; each woken worker wakes one more while jobs are left (a doubling chain), so
+    // the caller makes a few wake-up calls instead of one per worker (notify_all of 64 cost ~85 us on its thread)
+    void wake(int k) {
+        for (int i = 0; i < k; i++) qcv.notify_one();
+    }
 
     uint8_t *stage_at(int slot, int li, int j, int r) const {
         return stage + ((((size_t)slot * o.max_pos + j) * nl + li) * per + r) * kStageRow;
@@ -145,7 +171,7 @@ struct RowReader::Impl {
     void run(Job j) {
         Row &r = *j.r;
         const int li = r.li;
-        uint8_t *dst = r.prefetch ? r.buf.data() : r.dst;
+        uint8_t *dst = r.prefetch ? r.buf : r.dst;
         bool ok;
         uint64_t bytes = 0;
         if (j.part == 0) {
@@ -155,10 +181,7 @@ struct RowReader::Impl {
             ok = pread(sfd[li], dst + kRowBytes, kScaleBytes, (off_t)(soff[li] + r.row * kScaleBytes)) == kScaleBytes;
             bytes = kScaleBytes;
         }
-        {
-            std::lock_guard<std::mutex> g(sm);
-            st.reads++, st.bytes += bytes;
-        }
+        n_reads++, n_bytes += bytes;
         if (r.prefetch) {
             if (r.parts.fetch_sub(1) == 1) {
                 if (ok) cache[li].put(r.row, dst);
@@ -175,13 +198,18 @@ struct RowReader::Impl {
     void worker() {
         for (;;) {
             Job j;
+            bool more;
             {
                 std::unique_lock<std::mutex> g(qm);
+                idle++;
                 qcv.wait(g, [&] { return stop || !q.empty() || !pq.empty(); });
+                idle--;
                 if (stop) return;
                 if (!q.empty()) j = q.front(), q.pop_front();
                 else j = pq.front(), pq.pop_front();
+                more = idle > 0 && (!q.empty() || !pq.empty());
             }
+            if (more) qcv.notify_one();
             run(j);
         }
     }
@@ -243,6 +271,10 @@ RowReader::RowReader(const Layout &L, const std::vector<TableSrc> &tables, const
     }
     if (stage) m.stage = stage;
     else m.own_stage.assign(stage_bytes(L, o), 0), m.stage = m.own_stage.data();
+    if (m.nl > 16) throw std::runtime_error("engram: more than 16 Engram layers");
+    size_t cap = 64;
+    while (cap < (size_t)4 * o.max_pos * m.per) cap *= 2;
+    m.seen_key.assign(cap, 0), m.seen_dst.assign(cap, nullptr);
     m.cache = std::vector<RowCache>(m.nl);
     for (auto &c : m.cache) c.init(o.cache_rows);
     m.slots = std::vector<Impl::Slot>(o.slots);
@@ -250,6 +282,7 @@ RowReader::RowReader(const Layout &L, const std::vector<TableSrc> &tables, const
         s.left.reset(new std::atomic<int>[m.nl]);
         s.done.reset(new std::atomic<bool>[m.nl]);
         for (int li = 0; li < m.nl; li++) s.left[li] = 0, s.done[li] = false;
+        s.rows.reset(new Impl::Row[(size_t)o.max_pos * m.nl * m.per]);
         s.dups.resize(m.nl);
         s.dead.assign(o.max_pos, 0);
     }
@@ -275,7 +308,7 @@ RowReader::~RowReader() {
     for (int fd : m.sfd) close(fd);
 }
 
-int RowReader::prepare(const int32_t *tokens, int64_t pos0, int n, const uint8_t *dead) {
+int RowReader::reserve(int n) {
     Impl &m = *p_;
     if (n < 1 || n > m.o.max_pos) throw std::runtime_error("engram: prepare of more positions than max_pos");
     int slot = -1;
@@ -283,16 +316,33 @@ int RowReader::prepare(const int32_t *tokens, int64_t pos0, int n, const uint8_t
         if (!m.slots[i].busy) { slot = i; break; }
     if (slot < 0) throw std::runtime_error("engram: every staging slot in use (release tickets once their GPU work is done)");
     Impl::Slot &s = m.slots[slot];
-    s.busy = true, s.n = n, s.failed = false, s.t0 = Clock::now();
-    s.rows.clear();
+    s.busy = true, s.filled = false, s.n = n, s.failed = false;
+    for (int li = 0; li < m.nl; li++) s.done[li] = false;
+    return slot;
+}
+
+int RowReader::prepare(const int32_t *tokens, int64_t pos0, int n, const uint8_t *dead) {
+    const int slot = reserve(n);
+    fill(slot, tokens, pos0, dead);
+    return slot;
+}
+
+void RowReader::fill(int slot, const int32_t *tokens, int64_t pos0, const uint8_t *dead) {
+    Impl &m = *p_;
+    Impl::Slot &s = m.slots[slot];
+    if (!s.busy || s.filled) throw std::runtime_error("engram: fill of a slot not reserved");
+    const int n = s.n;
+    s.filled = true, s.t0 = Clock::now();
+    int used = 0;
     for (int j = 0; j < m.o.max_pos; j++) s.dead[j] = j < n && dead ? dead[j] : 0;
     m.push_history(tokens, pos0, n, dead);
-    std::vector<Impl::Job> jobs;
-    std::vector<int> count(m.nl, 0);
+    std::vector<Impl::Job> &jobs = m.jobs;
+    jobs.clear();
+    int count[16] = {};
     uint64_t asked = 0, hits = 0, dups = 0;
     for (int li = 0; li < m.nl; li++) {
         s.dups[li].clear();
-        std::unordered_map<uint64_t, uint8_t *> first;
+        m.seen_clear();
         for (int j = 0; j < n; j++) {
             if (s.dead[j]) {
                 memset(m.stage_at(slot, li, j, 0), 0, (size_t)m.per * kStageRow);
@@ -303,21 +353,20 @@ int RowReader::prepare(const int32_t *tokens, int64_t pos0, int n, const uint8_t
             for (int r = 0; r < m.per; r++) {
                 uint8_t *dst = m.stage_at(slot, li, j, r);
                 asked++;
-                auto f = first.find(rows[r]);
-                if (f != first.end()) {
-                    s.dups[li].push_back({dst, f->second});
+                uint8_t **f = m.seen(rows[r]);
+                if (*f) {
+                    s.dups[li].push_back({dst, *f});
                     dups++;
                     continue;
                 }
-                first[rows[r]] = dst;
+                *f = dst;
                 if (m.cache[li].get(rows[r], dst)) {
                     hits++;
                     continue;
                 }
                 const bool rs = !m.scales.empty();
                 if (rs) memcpy(dst + kRowBytes, &m.scales[li][rows[r] * kScaleBytes], kScaleBytes);
-                s.rows.emplace_back();
-                Impl::Row &row = s.rows.back();
+                Impl::Row &row = s.rows[used++];
                 row.dst = dst, row.row = rows[r], row.slot = slot, row.li = li, row.parts = rs ? 1 : 2, row.prefetch = false;
                 jobs.push_back({&row, 0});
                 if (!rs) jobs.push_back({&row, 1});
@@ -335,10 +384,9 @@ int RowReader::prepare(const int32_t *tokens, int64_t pos0, int n, const uint8_t
         std::lock_guard<std::mutex> g(m.qm);
         for (auto &j : jobs) m.q.push_back(j);  // layer order: the first Engram layer's rows first
     }
-    m.qcv.notify_all();
+    m.wake(std::min<int>((int)jobs.size(), 4));
     for (int li = 0; li < m.nl; li++)
         if (!count[li]) m.layer_done(s, slot, li);
-    return slot;
 }
 
 void RowReader::prefetch(const int32_t *tokens, int64_t pos0, int n) {
@@ -361,16 +409,16 @@ void RowReader::prefetch(const int32_t *tokens, int64_t pos0, int n) {
                 m.prows.emplace_back();
                 Impl::Row &row = m.prows.back();
                 row.dst = nullptr, row.row = rows[r], row.slot = -1, row.li = li, row.prefetch = true;
-                row.buf.assign(kStageRow, 0);
+                memset(row.buf, 0, kStageRow);
                 const bool rs = !m.scales.empty();
-                if (rs) memcpy(row.buf.data() + kRowBytes, &m.scales[li][rows[r] * kScaleBytes], kScaleBytes);
+                if (rs) memcpy(row.buf + kRowBytes, &m.scales[li][rows[r] * kScaleBytes], kScaleBytes);
                 row.parts = rs ? 1 : 2;
                 m.prefetch_live++;
                 m.pq.push_back({&row, 0});
                 if (!rs) m.pq.push_back({&row, 1});
             }
         }
-    m.qcv.notify_all();
+    m.qcv.notify_one();  // the chain wakes more
 }
 
 bool RowReader::ready(int slot, int li) const { return p_->slots[slot].done[li].load(); }
@@ -387,6 +435,10 @@ void RowReader::on_ready(std::function<void(int, int)> f) { p_->ready_cb = std::
 
 void RowReader::release(int slot) {
     Impl &m = *p_;
+    if (!m.slots[slot].filled) {  // reserved, never filled: no reads
+        m.slots[slot].busy = false;
+        return;
+    }
     for (int li = 0; li < m.nl; li++) {  // reads still in flight write into this staging
         std::unique_lock<std::mutex> g(m.qm);
         m.dcv.wait(g, [&] { return m.slots[slot].done[li].load(); });
@@ -400,11 +452,14 @@ int RowReader::n_of(int slot) const { return p_->slots[slot].n; }
 const uint8_t *RowReader::dead_of(int slot) const { return p_->slots[slot].dead.data(); }
 IoStats RowReader::stats() const {
     std::lock_guard<std::mutex> g(p_->sm);
-    return p_->st;
+    IoStats s = p_->st;
+    s.reads = p_->n_reads, s.bytes = p_->n_bytes;
+    return s;
 }
 void RowReader::reset_stats() {
     std::lock_guard<std::mutex> g(p_->sm);
     p_->st = IoStats();
+    p_->n_reads = 0, p_->n_bytes = 0;
 }
 const Layout &RowReader::layout() const { return p_->L; }
 const std::vector<int64_t> &RowReader::history() const { return p_->history; }

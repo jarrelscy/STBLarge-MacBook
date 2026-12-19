@@ -154,17 +154,19 @@ int main(int argc, char **argv) {
             IoOptions o;
             o.threads = 64, o.cache_rows = cr;
             RowReader r(L, tables, o);
-            std::vector<float> lat;
+            std::vector<float> lat, call;
             for (size_t p = 0; p < toks.size(); p++) {
                 const auto t0 = Clock::now();
                 const int s = r.prepare(&toks[p], (int64_t)p, 1);
+                call.push_back((float)(ms_since(t0) * 1000));
                 for (int li = 0; li < L.layers(); li++) r.wait(s, li);
                 lat.push_back((float)ms_since(t0));
                 r.release(s);
             }
             const IoStats st = r.stats();
-            printf("%12zu %10.0f %9.1f%% %12.1f   (p50 %.2f ms, p99 %.2f ms a token)\n", cr, 2.0 * cr * kStageRow / 1e6,
-                   100.0 * st.hits / st.rows, (double)st.reads / toks.size(), pct(lat, .5), pct(lat, .99));
+            printf("%12zu %10.0f %9.1f%% %12.1f   (p50 %.2f ms, p99 %.2f ms a token; the prepare call %.0f us p50)\n", cr,
+                   2.0 * cr * kStageRow / 1e6, 100.0 * st.hits / st.rows, (double)st.reads / toks.size(), pct(lat, .5), pct(lat, .99),
+                   pct(call, .5));
         }
     }
     return 0;

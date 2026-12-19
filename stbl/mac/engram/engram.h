@@ -74,7 +74,8 @@ struct TableSrc {
 constexpr int kRowBytes = 256, kScaleBytes = 8, kStageRow = kRowBytes + kScaleBytes;  // a staged row: values then scales
 
 struct IoOptions {
-    int threads = 32;                  // reader threads (pread is synchronous on macOS; the threads are the queue depth)
+    int threads = 64;                  // reader threads (pread is synchronous on macOS; the threads are the queue depth;
+                                       // 48-64 measured best for a step's 96 reads, docs/mac/engram.md)
     size_t cache_rows = 1 << 16;       // row cache per Engram layer (rows of 264 bytes; 0: none)
     bool nocache = true;               // F_NOCACHE on the table descriptors: the reads do not pile up in the page cache
     bool resident_scales = false;      // read every layer's scale table (8 B a row, ~3 GB a layer) into memory at open
@@ -100,6 +101,9 @@ public:
     // position, no rows, zero staging). pos0 <= the history's length: the history is cut at pos0 first (a rollback
     // of rejected draft positions). Returns the slot the rows land in; throws if every slot is in use.
     int prepare(const int32_t *tokens, int64_t pos0, int n, const uint8_t *dead = nullptr);
+    // prepare in two: a slot for n positions (so its staging can be named before the ids are known), then its reads
+    int reserve(int n);
+    void fill(int slot, const int32_t *tokens, int64_t pos0, const uint8_t *dead = nullptr);
     // Cache-only reads of the rows that tokens would need at pos0.. (a guess: draft candidates); no slot, no wait.
     void prefetch(const int32_t *tokens, int64_t pos0, int n);
     bool ready(int slot, int li) const;
@@ -172,6 +176,10 @@ public:
            const EngramOptions &o);
     ~Engram();
     uint64_t prepare(const int32_t *tokens, int64_t pos0, int n, const uint8_t *dead = nullptr);  // engram_prepare
+    // prepare in two: a ticket for n positions first, so a step's command buffer (encode_layer) can be encoded and
+    // even committed before the token ids are known (the GPU waits on the event); then fill starts the reads
+    uint64_t reserve(int n);
+    void fill(uint64_t ticket, const int32_t *tokens, int64_t pos0, const uint8_t *dead = nullptr);
     void prefetch(const int32_t *tokens, int64_t pos0, int n);
     // A GPU wait (between encoders) on layer li's rows of the ticket: the GPU stalls there only if they are not in yet.
     void encode_wait(id<MTLCommandBuffer> cb, uint64_t ticket, int li);

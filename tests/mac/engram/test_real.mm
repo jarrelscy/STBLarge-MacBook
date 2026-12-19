@@ -31,12 +31,6 @@ static int fails = 0;
 
 static const int K = 6144, N = (kHc + 1) * kDim;
 
-static double pct(std::vector<float> v, double q) {
-    if (v.empty()) return 0;
-    std::sort(v.begin(), v.end());
-    return v[std::min(v.size() - 1, (size_t)(q * (v.size() - 1) + 0.5))];
-}
-
 int main(int argc, char **argv) {
     if (argc != 3) {
         fprintf(stderr, "usage: test_real META MODEL_DIR\n");
@@ -90,9 +84,7 @@ int main(int argc, char **argv) {
         // CPU: rows by pread, dequant + act quant (exact ops), FP64 GEMV and gate, layer 1 then layer 14
         std::vector<double> hd(h0.begin(), h0.end());
         for (int li = 0; li < 2; li++) {
-            const st::Tensor &wt = model.need("layers." + std::to_string(L.layer_ids[li]) + ".engram.wkv.weight");
             const uint8_t *wkv = (const uint8_t *)[W[li].wkv contents], *wsc = (const uint8_t *)[W[li].wkv_scale contents];
-            (void)wt;
             const float *qk = (const float *)[W[li].qk contents];
             for (int j = 0; j < n; j++) {
                 uint64_t rows[64];
@@ -167,6 +159,35 @@ int main(int argc, char **argv) {
         }
         E.release(t);
         printf("GPU per Engram layer and decode position (dequant + gemv + gate): %.3f ms\n", best);
+    }
+
+    // ---- reserve -> encode -> commit before the ids are known -> fill: the GPU waits on the event ----
+    {
+        const int n = 3, pos0 = 12;
+        const int32_t tk[3] = {101, 2024, 77777};
+        std::vector<float> h0((size_t)n * kHc * kDim);
+        for (auto &v : h0) v = bf16_round(nd(g) * 0.1f);
+        id<MTLBuffer> ha = ctx_upload(&c, h0.data(), h0.size() * 4), hb = ctx_upload(&c, h0.data(), h0.size() * 4);
+        // A: prepare then encode
+        uint64_t t = E.prepare(tk, pos0, n);
+        Step s = step_begin(&c);
+        for (int li = 0; li < 2; li++) E.encode_layer(s, t, li, ha, 0);
+        step_run(s);
+        E.release(t);
+        // B: the same positions again (a rollback to pos0), encoded and committed first, filled 20 ms later
+        t = E.reserve(n);
+        Step s2 = step_begin(&c);
+        for (int li = 0; li < 2; li++) E.encode_layer(s2, t, li, hb, 0);
+        step_commit(s2);
+        usleep(20000);
+        const bool waited = [s2.cb status] != MTLCommandBufferStatusCompleted;
+        E.fill(t, tk, pos0);
+        step_wait(s2);
+        E.release(t);
+        CHECK(waited, "the command buffer ran before its rows were filled");
+        CHECK(memcmp([ha contents], [hb contents], h0.size() * 4) == 0, "reserve/fill gave another result than prepare");
+        printf("reserve -> commit -> fill 20 ms later: GPU %s, results %s\n", waited ? "waited" : "DID NOT WAIT",
+               memcmp([ha contents], [hb contents], h0.size() * 4) ? "DIFFER" : "equal to prepare's");
     }
 
     for (int li = 0; li < 2; li++) close(vfd[li]), close(sfd[li]);
