@@ -605,6 +605,16 @@ void stbl_close(stbl_model *m) {
             fprintf(stderr, "stbl: profile: %2d %6.0f | %7.2f %7.2f %7.2f %7.2f %7.2f %7.2f\n", n, p[0], p[1] * k, p[2] * k, p[3] * k,
                     p[4] * k, p[5] * k, (p[1] - p[2] - p[3] - p[4] - p[5]) * k);
         }
+        for (int part = 0; part < 2; part++) {
+            if (m->prof_fw[part] < 1) continue;
+            fprintf(stderr, "stbl: profile: %s: still-reading experts per forward by layers 0-9 10-19 20-29 30-39:", part ? "later forwards" : "first 20 forwards");
+            for (int q = 0; q < 4; q++) {
+                double t = 0;
+                for (int l = q * 10; l < q * 10 + 10 && l < 64; l++) t += m->prof_layer[l][part];
+                fprintf(stderr, " %.1f", t / m->prof_fw[part]);
+            }
+            fprintf(stderr, " (%.0f forwards)\n", m->prof_fw[part]);
+        }
         if (m->mods.experts) {
             uint64_t h = 0, mi = 0, g[4] = {}, by = 0, bl = 0;
             double ws = 0;

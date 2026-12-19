@@ -74,6 +74,7 @@ struct stbl_model {
     double host_wait_s = 0, read_wait_s = 0;
     // STBL_MAC_PROFILE: per row count n (1..16), forwards, seconds in all, waiting for R, the guess, reads, after the layers
     double prof[17][6] = {};
+    double prof_layer[64][2] = {}, prof_fw[2] = {};  // STBL_MAC_PROFILE: misses by layer, the first 20 decode forwards / later
 };
 
 namespace stbl::mac {

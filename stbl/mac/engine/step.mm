@@ -321,6 +321,7 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits, int *next) 
             m->host_wait_s += since(tw);
             m->layer_waits++;
             const int misses = experts::resolve(md.experts, n, m->routes[il]);
+            if (il < 64 && misses > 0) m->prof_layer[il][m->forwards < 20 ? 0 : 1] += misses;
             double waited = 0;
             // the stall-time guess of layer il + 1, beside this layer's reads (they were started by resolve)
             if (misses > 0 && m->spec_top > 0 && il + 1 < c.layers && f.stub.empty()) {
@@ -400,6 +401,7 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits, int *next) 
     }
     if (md.dspark) dspark::forwarded(md.dspark, m->pos, n);
     m->pos += n;
+    m->prof_fw[m->forwards < 20 ? 0 : 1] += 1;
     m->forwards++;
     m->tsum[0] += since(t0);
     if (n >= 1 && n <= 16) {
