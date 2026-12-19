@@ -27,12 +27,13 @@ BUILD := $(STBL)/build/mac
 MODULES := linear experts attn block engram dspark prefill
 PRESENT := $(foreach m,$(MODULES),$(if $(wildcard $(MAC)/$(m)/module.mk),$(m)))
 STUBS := $(filter-out $(PRESENT),$(MODULES))
-CORE_SHARED ?= $(HOME)/src/external/mac-dsv41-shared/core
+# (core's sources in the tree without a module.mk of its own: those, as its shared copy would be)
+CORE_SHARED ?= $(if $(wildcard $(MAC)/core/mac_ctx.mm),$(MAC)/core,$(HOME)/src/external/mac-dsv41-shared/core)
 ifneq ($(wildcard $(MAC)/core/module.mk),)
 CORE_FROM := stbl/mac/core
 PRESENT := core $(PRESENT)
 else ifneq ($(wildcard $(CORE_SHARED)/mac_ctx.mm),)
-CORE_FROM := $(CORE_SHARED) (shared copy)
+CORE_FROM := $(CORE_SHARED) (its sources; no module.mk)
 else
 $(error stbl/mac/core/module.mk is missing and there is no shared copy of core in $(CORE_SHARED): the engine needs core)
 endif

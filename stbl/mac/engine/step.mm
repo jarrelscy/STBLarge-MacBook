@@ -21,6 +21,7 @@
 #include <stdexcept>
 
 #include "engine/engine.h"
+#include "engine/routed.h"
 
 namespace stbl::mac {
 namespace {
@@ -35,6 +36,11 @@ struct Forward {
     int layers, chunk, chunks;
     std::vector<Step> cmds;  // committed, in order
     bool want_logits;
+    // STBL_MAC_STUBS=1: a stub met while encoding stops the encoding there; what was encoded runs (its last layer's
+    // routing served by the host if its lookup was encoded), then the forward fails saying how far it got.
+    std::string stub;        // the stub's message
+    int signaled = -1;       // the last layer whose R was encoded
+    std::string trace;       // what ran, for the message
 
     uint64_t R(int il) const { return base + 2 * (uint64_t)il + 1; }  // the GPU: layer il routed and looked up
     uint64_t S(int il) const { return R(il) + 1; }                    // the host: layer il's slots all there
@@ -58,12 +64,13 @@ struct Forward {
         if (m->guess_top > 0 && il + 1 < layers) block::guess(md.block, k, il + 1, a, n, r, m->guess_top);
         experts::lookup(md.experts, k, n, r);
         ev::signal(k, m->ev, R(il));
+        signaled = il;
         block::shared(md.block, k, il, a, n);
         id<MTLBuffer> pool = experts::pool(md.experts);
         const size_t eb = experts::expert_bytes(md.experts, il);
-        linear::routed(k, c, pool, eb, c.topk, a, n, r, 0);
+        routed(k, c, pool, eb, c.topk, a, n, r, 0);
         ev::wait_for(k, m->ev, S(il));
-        linear::routed(k, c, pool, eb, c.topk, a, n, r, 1);
+        routed(k, c, pool, eb, c.topk, a, n, r, 1);
         block::combine(md.block, k, il, a, n, r);
     }
 
@@ -80,6 +87,15 @@ struct Forward {
                 block::final_norm(m->mods.block, k, m->acts, n);
                 block::head(m->mods.block, k, m->acts, n, want_logits || m->head_screen != 1);
             }
+        } catch (const NotImplemented &e) {
+            if (!m->stubs_ok) {
+                step_cmdbuf(k);
+                throw;
+            }
+            stub = e.what();  // run what was encoded, then stop (forward())
+            step_commit(k);
+            cmds.push_back(k);
+            return;
         } catch (...) {
             step_cmdbuf(k);  // never committed: its encoder ended, the buffer dropped
             throw;
@@ -107,12 +123,107 @@ int argmax(const float *row, int v) { return (int)(std::max_element(row, row + v
 
 }  // namespace
 
+// STBL_MAC_DUMP=DIR (a debugging aid): the forward stage by stage, each stage's command buffer waited for, its output
+// written to DIR/<pos0>.<key>.f32 (or .i32) with the golden files' keys (~/mk-ref/dsv41-1214/README.md), so that
+// tests/mac/engine/golden_stages.py finds the first stage that differs. The routing is served synchronously.
+namespace {
+void dump_buf(const std::string &dir, int pos0, const std::string &key, id<MTLBuffer> b, size_t bytes, bool ints = false) {
+    const std::string path = dir + "/" + std::to_string(pos0) + "." + key + (ints ? ".i32" : ".f32");
+    if (FILE *f = fopen(path.c_str(), "wb")) {
+        fwrite(buf_ptr(b), 1, bytes, f);
+        fclose(f);
+    }
+}
+}  // namespace
+
+void forward_dump(stbl_model *m, const char *dir, const int *tokens, int n) {
+    const ModelCfg &c = m->cfg;
+    Modules &md = m->mods;
+    const Acts &a = m->acts;
+    const size_t D = (size_t)c.dim * 4, H = (size_t)c.hc * D;
+    const int pos0 = m->pos;
+    auto run = [&](auto &&f) {
+        Step k = step_begin(md.ctx);
+        f(k);
+        step_wait(k);
+    };
+    char key[64];
+    auto K = [&](int il, const char *what) {
+        snprintf(key, sizeof key, "L%02d.%s", il, what);
+        return std::string(key);
+    };
+    if (!c.engram_layers.empty()) {
+        engram::begin(md.engram, tokens, n, pos0);
+        std::string e;
+        if (!engram::rows_ready(md.engram, m->timeout_ns, e)) throw std::runtime_error("Engram rows: " + e);
+    }
+    run([&](Step &k) { block::embed(md.block, k, a, n); });
+    dump_buf(dir, pos0, "embed.out", a.h, n * H);
+    for (int il = 0; il < c.layers; il++) {
+        Route &r = m->routes[il];
+        if (engram::has(md.engram, il)) {
+            dump_buf(dir, pos0, K(il, "engram.x_in"), a.h, n * H);
+            run([&](Step &k) { engram::apply(md.engram, k, il, a, n); });
+            dump_buf(dir, pos0, K(il, "engram.out"), a.h, n * H);
+        }
+        dump_buf(dir, pos0, K(il, "block.x_in"), a.h, n * H);
+        run([&](Step &k) { block::attn_in(md.block, k, il, a, n); });
+        dump_buf(dir, pos0, K(il, "attn.x_in"), a.xn, n * D);
+        run([&](Step &k) {
+            if (md.dspark && dspark::is_target(md.dspark, il)) dspark::capture(md.dspark, k, il, a, n);
+            attn::forward(md.attn, k, il, pos0, n, a);
+        });
+        dump_buf(dir, pos0, K(il, "attn.out"), a.sub, n * D);
+        run([&](Step &k) { block::attn_out(md.block, k, il, a, n); });
+        dump_buf(dir, pos0, K(il, "attn.stream_out"), a.res, n * H);
+        dump_buf(dir, pos0, K(il, "ffn.x_in"), a.xn, n * D);
+        run([&](Step &k) {
+            block::router(md.block, k, il, a, n, r);
+            experts::lookup(md.experts, k, n, r);
+            block::shared(md.block, k, il, a, n);
+        });
+        dump_buf(dir, pos0, K(il, "gate.indices"), r.ids, (size_t)kMaxPos * kMaxTopk * 4, true);
+        dump_buf(dir, pos0, K(il, "gate.weights"), r.w, (size_t)kMaxPos * kMaxTopk * 4);
+        dump_buf(dir, pos0, K(il, "shared.out"), a.shared, n * D);
+        if (experts::resolve(md.experts, n, r) > 0) {
+            std::string e;
+            if (!experts::wait(md.experts, il, m->timeout_ns, e)) throw std::runtime_error(e);
+        }
+        run([&](Step &k) {
+            routed(k, c, experts::pool(md.experts), experts::expert_bytes(md.experts, il), c.topk, a, n, r, 0);
+            routed(k, c, experts::pool(md.experts), experts::expert_bytes(md.experts, il), c.topk, a, n, r, 1);
+        });
+        dump_buf(dir, pos0, K(il, "routed"), a.routed, n * (size_t)kMaxTopk * D);
+        run([&](Step &k) { block::combine(md.block, k, il, a, n, r); });
+        experts::release(md.experts, il);
+        dump_buf(dir, pos0, K(il, "block.x_out"), a.h, n * H);
+    }
+    run([&](Step &k) {
+        block::final_norm(md.block, k, a, n);
+        block::head(md.block, k, a, n, true);
+    });
+    dump_buf(dir, pos0, "final.norm_out", a.xn, n * D);
+    dump_buf(dir, pos0, "final.logits", a.logits, n * (size_t)c.vocab * 4);
+}
+
 void forward(stbl_model *m, const int *tokens, int n, float *logits, int *next) {
     const ModelCfg &c = m->cfg;
     Modules &md = m->mods;
     if (n < 1 || n > kMaxPos) throw std::runtime_error("bad position count");
     if (m->pos + n > m->ctx) throw std::runtime_error("context full");
     const auto t0 = clk::now();
+    if (const char *dd = getenv("STBL_MAC_DUMP"); dd && *dd) {  // the debugging path: stage by stage, then the head as below
+        m->batch_pos0 = m->pos, m->batch_n = n;
+        memcpy(buf_ptr(m->acts.tokens), tokens, sizeof(int) * n);
+        forward_dump(m, dd, tokens, n);
+        const float *lg = buf_as<const float>(m->acts.logits);
+        if (logits) memcpy(logits, lg, sizeof(float) * (size_t)n * c.vocab);
+        for (int j = 0; j < n; j++) next[j] = argmax(lg + (size_t)j * c.vocab, c.vocab);
+        m->top1_n = -1;
+        if (md.dspark) dspark::forwarded(md.dspark, m->pos, n);
+        m->pos += n;
+        return;
+    }
     Forward f{m, n, m->pos};
     f.layers = c.layers;
     f.chunk = std::max(1, std::min(m->commit_layers, c.layers));
@@ -125,28 +236,47 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits, int *next) 
     m->batch_pos0 = m->pos, m->batch_n = n;
     memcpy(buf_ptr(m->acts.tokens), tokens, sizeof(int) * n);
     const bool has_engram = !c.engram_layers.empty();
-    if (has_engram) engram::begin(md.engram, tokens, n, m->pos);  // its row reads start before anything is encoded
+    if (has_engram) {  // its row reads start before anything is encoded, ahead of the expert reads (experts::hold)
+        experts::hold(md.experts, true);
+        engram::begin(md.engram, tokens, n, m->pos);
+    }
     try {
         f.encode(0);
-        if (f.chunks > 1) f.encode(1);
+        if (f.chunks > 1 && f.stub.empty()) f.encode(1);
         if (has_engram) {  // the rows, before layer 1 waits for them
             std::string e;
-            if (!engram::rows_ready(md.engram, m->timeout_ns, e)) throw std::runtime_error("Engram rows: " + e);
+            const bool ok = engram::rows_ready(md.engram, m->timeout_ns, e);
+            experts::hold(md.experts, false);
+            if (!ok) throw std::runtime_error("Engram rows: " + e);
             ev::set(m->ev_rows, f.rows);
         }
         for (int il = 0; il < c.layers; il++) {
+            if (!f.stub.empty() && il > f.signaled) break;
             const auto tw = clk::now();
             if (!ev::wait_value(m->ev, f.R(il), m->spin_ns, m->timeout_ns))
                 throw std::runtime_error("layer " + std::to_string(il) + ": the GPU did not reach its routing (timeout)");
             m->host_wait_s += since(tw);
             m->layer_waits++;
             const int misses = experts::resolve(md.experts, n, m->routes[il]);
+            double waited = 0;
             if (misses > 0) {
                 const auto tr = clk::now();
                 std::string e;
                 if (!experts::wait(md.experts, il, m->timeout_ns, e)) throw std::runtime_error("layer " + std::to_string(il) + " experts: " + e);
-                m->read_wait_s += since(tr);
+                waited = since(tr);
+                m->read_wait_s += waited;
                 m->miss_layers++;
+                uint64_t *w = &m->rwait[(size_t)il * 4];  // stbl_read_wait: waits, stalls (> 50 us), their nanoseconds
+                w[0]++, w[2] += (uint64_t)(waited * 1e9);
+                if (waited > 50e-6) w[1]++, w[3] += (uint64_t)(waited * 1e9);
+            }
+            if (!f.stub.empty()) {  // the layer the partial forward reached: what its routing asked for
+                const int *ids = buf_as<const int>(m->routes[il].ids), *hit = buf_as<const int>(m->routes[il].hit);
+                std::string t = "layer " + std::to_string(il) + " routed position 0 to experts";
+                for (int k2 = 0; k2 < c.topk; k2++) t += " " + std::to_string(ids[k2]) + (hit[k2] ? "" : "*");
+                char b[160];
+                snprintf(b, sizeof b, " (* missing at lookup); %d read in %.2f ms", misses, waited * 1e3);
+                f.trace = t + b;
             }
             ev::set(m->ev, f.S(il));
             if (il > 0) experts::release(md.experts, il - 1);  // the GPU is past layer il - 1's experts (R(il) came after them)
@@ -157,9 +287,21 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits, int *next) 
             }
         }
         for (Step &k : f.cmds) step_wait(k);  // throws with the command buffer's error
+        if (!f.stub.empty()) {
+            if (f.signaled >= 0) experts::release(md.experts, f.signaled);
+            double gpu = 0;
+            for (Step &k : f.cmds) gpu += step_gpu_ms(k);
+            f.cmds.clear();
+            m->batch_n = 0;
+            char b[200];
+            snprintf(b, sizeof b, "; the partial forward ran %.2f ms on the GPU%s%s", gpu, f.trace.empty() ? "" : "; ", f.trace.c_str());
+            fprintf(stderr, "stbl: partial forward at position %d: %s%s\n", m->pos, f.stub.c_str(), b);
+            throw NotImplemented((f.stub.substr(f.stub.find(':') + 2) + b).c_str());
+        }
         experts::release(md.experts, c.layers - 1);
         f.cmds.clear();
     } catch (...) {
+        if (has_engram) experts::hold(md.experts, false);
         f.drain();
         throw;
     }
