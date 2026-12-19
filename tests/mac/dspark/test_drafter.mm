@@ -358,7 +358,7 @@ int main(int argc, char **argv) {
             else if (!strcmp(argv[i], "--bench") && i + 1 < argc) iters = atoi(argv[++i]);
             else if (!strcmp(argv[i], "--skip-synthetic")) syn = false;
             else if (!strcmp(argv[i], "--profile")) {
-                auto d = Drafter::synthetic(2, 4096);
+                auto d = real.empty() ? Drafter::synthetic(2, 4096) : Drafter::open(real, 4096);
                 const Config &c = d->config();
                 std::vector<float> mh = random_features(11, 128, (size_t)c.T() * c.dim);
                 d->set_features(0, 128, mh.data());

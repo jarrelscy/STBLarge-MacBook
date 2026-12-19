@@ -57,6 +57,7 @@ class TensorSource {
 // Times of the last draft call (microseconds; wall clock on the host around the GPU waits).
 struct DraftTiming {
     double flush_us = 0, blocks_us = 0, head_us = 0, steps_us = 0, total_us = 0;
+    double blocks_gpu_us = 0, encode_us = 0, picks_gpu_us = 0;  // the blocks pass: its GPU time, and the host's encoding of it
     int steps = 0, flushed = 0;
 };
 

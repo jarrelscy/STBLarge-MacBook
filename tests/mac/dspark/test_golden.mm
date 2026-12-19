@@ -53,6 +53,7 @@ int main(int argc, char **argv) {
         id<MTLCommandQueue> q = [d->device() newCommandQueue];
         int total = 0, equal = 0, chains = 0, chain_equal = 0, routes = 0, routes_equal = 0, acc_ours = 0, acc_off = 0;
         double worst_margin = 0;
+        std::vector<double> t_total, t_blocks, t_steps, t_gpu, t_enc, t_pg;
         double worst_conf = 0, worst_logit_rel = 0;
         for (const char *sample : {"en-story", "chat", "c-hashtable"}) {
             const std::string dir = gold + "/" + sample;
@@ -87,14 +88,14 @@ int main(int argc, char **argv) {
                 int got[kMaxPos];
                 float conf[kMaxPos];
                 d->draft(token, got, conf, c.block);
+                t_total.push_back(d->timing().total_us), t_blocks.push_back(d->timing().blocks_us), t_steps.push_back(d->timing().steps_us);
+                t_gpu.push_back(d->timing().blocks_gpu_us), t_enc.push_back(d->timing().encode_us), t_pg.push_back(d->timing().picks_gpu_us);
                 const std::vector<float> t2 = d->last_top2();
                 std::string line;
-                int run_eq = 0;
                 bool broken = false;
                 for (int j = 0; j < c.block; j++) {
                     const int want = (int)drafts[(size_t)k * c.block + j];
                     total++, equal += got[j] == want;
-                    if (!broken && got[j] == want) run_eq++;
                     if (got[j] != want && !broken) {
                         broken = true;
                         worst_margin = std::max(worst_margin, (double)(t2[2 * j] - t2[2 * j + 1]));
@@ -155,6 +156,13 @@ int main(int argc, char **argv) {
                "equal %d of %d (%.1f %%); confidence max |d| %.3f; biased logits rel L2 at most %.3e\n",
                equal, total, 100.0 * equal / std::max(total, 1), chain_equal, chains, worst_margin, routes_equal, routes,
                100.0 * routes_equal / std::max(routes, 1), worst_conf, worst_logit_rel);
+        auto med = [](std::vector<double> v) {
+            std::sort(v.begin(), v.end());
+            return v.empty() ? 0.0 : v[v.size() / 2];
+        };
+        printf("stbl_draft on the real features: median %.0f us (flush + blocks %.0f: GPU %.0f, encoding %.0f; head and 5 picks %.0f: GPU %.0f) "
+               "over %zu drafts\n",
+               med(t_total), med(t_blocks), med(t_gpu), med(t_enc), med(t_steps), med(t_pg), t_total.size());
         printf("drafts right against the true continuation (all 5 verified): ours %d, the official drafts' %d, over %d rounds\n", acc_ours, acc_off,
                chains);
         // The official drafts come from the BF16 head in FP32 and a CPU summation order; ours from the CUDA engine's FP8 copy

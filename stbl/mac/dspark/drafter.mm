@@ -56,6 +56,7 @@ struct SlotLayout {
 struct GemvArgs {
     uint32_t R, K, n, xs, ys, grp, round_out, pad;
 };
+constexpr size_t kGroupInts = 1 + (size_t)8 * 8 * 10;  // a block's expert groups: the count, then 10 ints a group (dspark.metal)
 struct ExpArgs {
     uint64_t slot, w1, w1s, w3, w3s, w2, w2s;
     uint32_t dim, inter, K, P;
@@ -120,8 +121,8 @@ struct Drafter::Impl {
     // activations (shared storage), [kMaxPos] rows
     id<MTLBuffer> h, res, t0, xn, xq, sub, pre_mix, pre_alt, post, comb, part;
     id<MTLBuffer> qa, qr, kvt, kvs, qq, o, low;
-    id<MTLBuffer> scores, rids, rwts, xqm, gsh, ush, midsh, mid, eo, shout;
-    id<MTLBuffer> logits, mkcache, emb, top2, pick, toks, cs, cs_f, slots_f, mh, mx, ctxs;
+    id<MTLBuffer> scores, rids, rwts, groups, xqm, gsh, ush, midsh, mid, eo, shout;
+    id<MTLBuffer> logits, mkcache, emb, top2, pick, toks, cs, cs_f, slots_f, mh, mx, ctxs, biases;
     int ctx = 0;
 
     // positions: pos (the target's), ds_pos (windows written below it), the last forward's first position and rows.
@@ -158,7 +159,7 @@ struct Drafter::Impl {
         if (const char *v = getenv("DSPARK_RS16"); v && v[0]) rs_bf16 = std::max(1, std::min(16, atoi(v)));
         for (const char *k : {"gemv_fp8", "gemv_bf16", "expert_gate_up", "expert_down", "route_topk", "moe_sum", "swiglu", "act_quant",
                               "rms_norm", "rope", "hc_dot", "hc_split", "hc_pre", "hc_post", "embed", "hc_mean", "scatter_rows", "attn",
-                              "argmax2"}) {
+                              "argmax2", "markov_ctx"}) {
             id<MTLFunction> f = [lib newFunctionWithName:[NSString stringWithUTF8String:k]];
             if (!f) throw std::runtime_error(std::string("dspark: no kernel ") + k);
             id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:f error:&err];
@@ -177,14 +178,14 @@ struct Drafter::Impl {
         const size_t M = kMaxPos, D = c.dim, H = (size_t)c.hc * D, qd = (size_t)c.heads * c.head_dim;
         h = fbuf(M * H), res = fbuf(M * H), t0 = fbuf(M * D), xn = fbuf(M * D), xq = fbuf(M * std::max<size_t>(qd, (size_t)c.T() * D));
         sub = fbuf(M * D), pre_mix = fbuf(M * c.hc), pre_alt = fbuf(M * c.hc), post = fbuf(M * c.hc), comb = fbuf(M * c.hc * c.hc);
-        part = fbuf(M * 32);
+        part = fbuf(M * 32 * 16);
         qa = fbuf(M * c.q_rank), qr = fbuf(M * c.q_rank), kvt = fbuf(M * c.head_dim), kvs = fbuf(M * c.head_dim), qq = fbuf(M * qd);
         o = fbuf(M * qd), low = fbuf(M * c.o_groups * c.o_rank);
         scores = fbuf((size_t)c.blocks * M * c.experts), rids = fbuf((size_t)c.blocks * M * c.topk), rwts = fbuf((size_t)c.blocks * M * c.topk);
-        xqm = fbuf(M * D), gsh = fbuf(M * c.inter), ush = fbuf(M * c.inter), midsh = fbuf(M * c.inter);
+        groups = fbuf((size_t)c.blocks * kGroupInts), xqm = fbuf(M * D), gsh = fbuf(M * c.inter), ush = fbuf(M * c.inter), midsh = fbuf(M * c.inter);
         mid = fbuf(M * c.topk * c.inter), eo = fbuf(M * c.topk * D), shout = fbuf(M * D);
         logits = fbuf(M * (size_t)c.vocab), emb = fbuf(c.rank), top2 = fbuf(M * 2), pick = fbuf(M), toks = fbuf(M), cs = fbuf(M * c.rope);
-        cs_f = fbuf((size_t)c.window * c.rope), slots_f = fbuf(c.window), ctxs = fbuf(M * c.rank);
+        cs_f = fbuf((size_t)c.window * c.rope), slots_f = fbuf(c.window), ctxs = fbuf(M * c.rank), biases = fbuf(M * (size_t)c.vocab);
         ring_rows = c.window + kMaxPos;
         mh = fbuf((size_t)ring_rows * c.T() * D), mx = fbuf(M * D);
         mk_cap = std::max(1, c.rank / 2);
@@ -241,7 +242,9 @@ struct Drafter::Impl {
         [e setBytes:&a length:sizeof(a) atIndex:4];
         if (L.type == 2) {
             [e setBuffer:L.s offset:0 atIndex:1];
-            const int rs = grp && grp % rs_fp8 ? 1 : rs_fp8;
+            // rows a simdgroup: rs_fp8, fewer for a short matrix so that it still spreads over the GPU (128 threadgroups)
+            int rs = grp && grp % rs_fp8 ? 1 : rs_fp8;
+            while (rs > 1 && L.R / (8 * rs) < 128) rs /= 2;
             grid_tg(e, PN("gemv_fp8_np", n, rs), MTLSizeMake((L.R + 8 * rs - 1) / (8 * rs), 1, 1), 256);
         } else {
             grid_tg(e, PN("gemv_bf16_np", n, rs_bf16), MTLSizeMake((L.R + 8 * rs_bf16 - 1) / (8 * rs_bf16), 1, 1), 256);
@@ -290,7 +293,7 @@ struct Drafter::Impl {
         [e setBuffer:b.hc_fn[site] offset:0 atIndex:1];
         [e setBuffer:part offset:0 atIndex:2];
         [e setBytes:a4 length:16 atIndex:3];
-        grid_tg(e, P("hc_dot"), MTLSizeMake(mix + 1, 1, 1), 256);
+        grid_tg(e, P("hc_dot"), MTLSizeMake(mix + 1, 16, 1), 256);
         HcArgs ha{(uint32_t)c.hc, (uint32_t)c.dim, (uint32_t)c.sinkhorn, (uint32_t)n, c.eps, c.hc_eps, 0, 0};
         [e setBuffer:part offset:0 atIndex:0];
         [e setBuffer:b.hc_scale[site] offset:0 atIndex:1];
@@ -299,7 +302,7 @@ struct Drafter::Impl {
         [e setBuffer:post offset:0 atIndex:4];
         [e setBuffer:comb offset:0 atIndex:5];
         [e setBytes:&ha length:sizeof(ha) atIndex:6];
-        grid_th(e, P("hc_split"), MTLSizeMake(n, 1, 1), 32);
+        grid_tg(e, P("hc_split"), MTLSizeMake(n, 1, 1), 32);
     }
     void hc_pre(id<MTLComputeCommandEncoder> e, id<MTLBuffer> pre, int n) {
         const uint32_t a2[2] = {(uint32_t)c.hc, (uint32_t)c.dim};
@@ -339,7 +342,7 @@ struct Drafter::Impl {
         [e setBuffer:b.sinks offset:0 atIndex:3];
         [e setBuffer:o offset:0 atIndex:4];
         [e setBytes:&a length:sizeof(a) atIndex:5];
-        grid_tg(e, P("attn"), MTLSizeMake(c.heads, n, 1), 256);
+        grid_tg(e, P("attn"), MTLSizeMake(c.heads / 8, n, 1), 256);
         rope(e, o, (uint32_t)qd, c.heads, n, true, cs);
         act_quant(e, o, 0, o, 0, (uint32_t)(n * qd));
         // wo_a: block-diagonal over the o_groups (each group's o_rank rows read its heads' part of o)
@@ -358,13 +361,15 @@ struct Drafter::Impl {
         [e setBuffer:rwts offset:ro atIndex:3];
         [e setBytes:a4 length:16 atIndex:4];
         [e setBytes:&c.route_scale length:4 atIndex:5];
-        grid_th(e, P("route_topk"), MTLSizeMake(n, 1, 1), 32);
+        const size_t go = (size_t)(&b - B.data()) * kGroupInts * 4;
+        [e setBuffer:groups offset:go atIndex:6];
+        grid_tg(e, P("route_topk"), MTLSizeMake(1, 1, 1), 32);
         act_quant(e, xn, 0, xqm, 0, (uint32_t)(n * c.dim));
         const uint32_t P_ = (uint32_t)(n * c.topk);
         ExpArgs ea{slot->bytes, slot->w1, slot->w1s, slot->w3, slot->w3s, slot->w2, slot->w2s, (uint32_t)c.dim, (uint32_t)c.inter,
                    (uint32_t)c.topk, P_, c.swiglu_limit, 0};
         [e setBuffer:b.experts offset:0 atIndex:0];
-        [e setBuffer:rids offset:ro atIndex:1];
+        [e setBuffer:groups offset:go atIndex:1];
         [e setBuffer:rwts offset:ro atIndex:2];
         [e setBuffer:xqm offset:0 atIndex:3];
         [e setBuffer:mid offset:0 atIndex:4];
@@ -372,7 +377,7 @@ struct Drafter::Impl {
         grid_tg(e, P("expert_gate_up"), MTLSizeMake((c.inter + 7) / 8, P_, 1), 256);
         act_quant(e, mid, 0, mid, 0, P_ * c.inter);  // (rebinds slots 0 .. 2)
         [e setBuffer:b.experts offset:0 atIndex:0];
-        [e setBuffer:rids offset:ro atIndex:1];
+        [e setBuffer:groups offset:go atIndex:1];
         [e setBytes:&ea length:sizeof(ea) atIndex:5];
         [e setBuffer:mid offset:0 atIndex:3];
         [e setBuffer:eo offset:0 atIndex:4];
@@ -494,6 +499,37 @@ struct Drafter::Impl {
         [e setBytes:&V length:4 atIndex:4];
         grid_tg(e, P("argmax2"), MTLSizeMake(1, 1, 1), 1024);
     }
+    // draft k's pick on the device: its Markov context from the previous pick (or the round's token), the bias over the
+    // vocabulary (the Markov head, BF16 [vocab][rank]), the argmax of logits + bias and the top two values
+    void pick_dev(id<MTLComputeCommandEncoder> e, int k) {
+        const uint32_t a2[2] = {(uint32_t)c.rank, (uint32_t)k};
+        [e setBuffer:mk_embed offset:0 atIndex:0];
+        [e setBuffer:toks offset:0 atIndex:1];
+        [e setBuffer:pick offset:0 atIndex:2];
+        [e setBuffer:ctxs offset:0 atIndex:3];
+        [e setBytes:a2 length:8 atIndex:4];
+        grid_th(e, P("markov_ctx"), MTLSizeMake(c.rank, 1, 1));
+        Lin L{mk_head, nil, c.vocab, c.rank, 1};
+        gemv(e, L, ctxs, (size_t)k * c.rank, c.rank, biases, (size_t)k * c.vocab, c.vocab, 1, false);
+        const uint32_t V = (uint32_t)c.vocab;
+        [e setBuffer:logits offset:(size_t)k * c.vocab * 4 atIndex:0];
+        [e setBuffer:biases offset:(size_t)k * c.vocab * 4 atIndex:1];
+        [e setBuffer:pick offset:(size_t)k * 4 atIndex:2];
+        [e setBuffer:top2 offset:(size_t)k * 8 atIndex:3];
+        [e setBytes:&V length:4 atIndex:4];
+        grid_tg(e, P("argmax2"), MTLSizeMake(1, 1, 1), 1024);
+    }
+    // picks k0 .. k1 - 1 (with the head first when k0 == 0) in one command buffer; waits
+    void picks(int n, int k0, int k1) {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        if (k0 == 0) head(e, n);
+        for (int k = k0; k < k1; k++) pick_dev(e, k);
+        [e endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        tm.picks_gpu_us += ([cb GPUEndTime] - [cb GPUStartTime]) * 1e6;
+    }
     void head(id<MTLComputeCommandEncoder> e, int n) {
         act_quant(e, xn, 0, xq, 0, (uint32_t)(n * c.dim));
         gemv(e, head8, xq, 0, c.dim, logits, 0, c.vocab, n, false);
@@ -519,9 +555,11 @@ struct Drafter::Impl {
         tm.flushed = flush(e);
         blocks(e, token, n, 0);
         [e endEncoding];
+        tm.encode_us = us_since(t);
         [cb commit];
         [cb waitUntilCompleted];
         tm.blocks_us = us_since(t);
+        tm.blocks_gpu_us = ([cb GPUEndTime] - [cb GPUStartTime]) * 1e6;
         last_n = n;
     }
     void flush_now() {
@@ -952,24 +990,13 @@ int Drafter::draft(int token, int *ids, float *conf, int n) {
     I.tm = DraftTiming();
     I.run_blocks(token, n);
     auto t = clk::now();
-    // the output head of every row, then row by row the bias of the token before it and the argmax (ids on the host, one
-    // command buffer a draft: the next context is the drafted id)
+    // the output head of every row, then draft by draft the Markov bias of the token before it and the argmax, chained on
+    // the GPU in one command buffer
+    I.picks(n, 0, n);
+    const int *pk = (const int *)[I.pick contents];
     float *ctxv = (float *)[I.ctxs contents];
-    int prev = token;
-    for (int k = 0; k < n; k++) {
-        id<MTLCommandBuffer> cb = [I.q commandBuffer];
-        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
-        if (k == 0) I.head(e, n);
-        I.markov_row(prev, ctxv + (size_t)k * c.rank);
-        const size_t bo = I.bias_of(e, prev);
-        I.argmax2(e, k, bo);
-        [e endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        ids[k] = ((int *)[I.pick contents])[k];
-        prev = ids[k];
-        if (k == 0) I.tm.head_us = us_since(t);
-    }
+    for (int k = 0; k < n; k++) ids[k] = pk[k];
+    I.tm.head_us = us_since(t);
     I.tm.steps = n;
     I.tm.steps_us = us_since(t);
     for (int k = 0; k < n; k++) conf[k] = I.confidence(k, ctxv + (size_t)k * c.rank);
@@ -992,18 +1019,18 @@ int Drafter::draft_auto(int token, int *ids, float *conf, const DraftRule &rule,
     ctx_tok[0] = token;
     I.markov_row(token, ctxv);
     auto conf_fn = [&](int k) { return I.confidence(k, ctxv + (size_t)k * c.rank); };
+    // the picks chain on the GPU: the head and picks 0 and 1 in one command buffer, the rest in a second one when the rule
+    // reaches draft 2 (a pick the rule does not use costs its GPU time only, about 0.13 ms; a host round trip 0.15 ms)
+    int done = 0;
     auto step_fn = [&](int k) {
-        id<MTLCommandBuffer> cb = [I.q commandBuffer];
-        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
-        const auto th = clk::now();
-        if (k == 0) I.head(e, n);
-        const size_t bo = I.bias_of(e, ctx_tok[k]);
-        I.argmax2(e, k, bo);
-        [e endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        if (k == 0) I.tm.head_us = us_since(th);
-        const int id = ((int *)[I.pick contents])[k];
+        if (k >= done) {
+            const auto th = clk::now();
+            const int k1 = k == 0 ? std::min(n, 2) : n;
+            I.picks(n, k, k1);
+            if (k == 0) I.tm.head_us = us_since(th);
+            done = k1;
+        }
+        const int id = ((const int *)[I.pick contents])[k];
         const float *tv = (const float *)[I.top2 contents] + 2 * k;
         if (k + 1 < n) ctx_tok[k + 1] = id, I.markov_row(id, ctxv + (size_t)(k + 1) * c.rank);
         return StepResult{id, (double)tv[0] - tv[1]};
@@ -1081,6 +1108,21 @@ std::vector<std::pair<std::string, double>> Drafter::profile(int n, int reps) {
     time("attention (1 block)", [&](id<MTLComputeCommandEncoder> e) { I.attention(e, b, n, nwin); });
     time("moe (1 block)", [&](id<MTLComputeCommandEncoder> e) { I.moe(e, b, n); });
     time("hc_mixes", [&](id<MTLComputeCommandEncoder> e) { I.hc_mixes(e, b, 0, I.pre_alt, n); });
+    time("hc_dot only", [&](id<MTLComputeCommandEncoder> e) {
+        const uint32_t N = (uint32_t)I.c.hc * I.c.dim, mix = (uint32_t)(2 + I.c.hc) * I.c.hc;
+        const uint32_t a4[4] = {N, mix, (uint32_t)n, 0};
+        [e setBuffer:I.h offset:0 atIndex:0];
+        [e setBuffer:b.hc_fn[0] offset:0 atIndex:1];
+        [e setBuffer:I.part offset:0 atIndex:2];
+        [e setBytes:a4 length:16 atIndex:3];
+        Impl::grid_tg(e, I.P("hc_dot"), MTLSizeMake(mix + 1, 16, 1), 256);
+    });
+    time("rms_norm 5 rows", [&](id<MTLComputeCommandEncoder> e) { I.rms(e, I.t0, 0, b.norm[0], I.xn, 0, n, I.c.dim); });
+    time("hc_pre", [&](id<MTLComputeCommandEncoder> e) { I.hc_pre(e, I.pre_mix, n); });
+    time("act_quant 5x5120", [&](id<MTLComputeCommandEncoder> e) { I.act_quant(e, I.xn, 0, I.xq, 0, (uint32_t)(n * I.c.dim)); });
+    time("linear wq_a 1280x5120", [&](id<MTLComputeCommandEncoder> e) { I.linear(e, b.wq_a, I.xn, 0, I.qa, 0, n); });
+    time("linear wkv 512x5120", [&](id<MTLComputeCommandEncoder> e) { I.linear(e, b.wkv, I.xn, 0, I.kvt, 0, n); });
+    time("rope q", [&](id<MTLComputeCommandEncoder> e) { I.rope(e, I.qq, (uint32_t)qd, I.c.heads, n, false, I.cs); });
     time("linear wq_b 32768x1280", [&](id<MTLComputeCommandEncoder> e) { I.linear(e, b.wq_b, I.qr, 0, I.qq, 0, n); });
     time("linear wo_b 5120x8192", [&](id<MTLComputeCommandEncoder> e) { I.linear(e, b.wo_b, I.low, 0, I.sub, 0, n); });
     time("gemv wo_a 8x1024x4096", [&](id<MTLComputeCommandEncoder> e) {
@@ -1095,7 +1137,7 @@ std::vector<std::pair<std::string, double>> Drafter::profile(int n, int reps) {
         [e setBuffer:b.sinks offset:0 atIndex:3];
         [e setBuffer:I.o offset:0 atIndex:4];
         [e setBytes:&a length:sizeof(a) atIndex:5];
-        Impl::grid_tg(e, I.P("attn"), MTLSizeMake(I.c.heads, n, 1), 256);
+        Impl::grid_tg(e, I.P("attn"), MTLSizeMake(I.c.heads / 8, n, 1), 256);
     });
     time("head 129280x5120 FP8", [&](id<MTLComputeCommandEncoder> e) { I.head(e, n); });
     time("markov bias 129280x256", [&](id<MTLComputeCommandEncoder> e) {
@@ -1103,6 +1145,7 @@ std::vector<std::pair<std::string, double>> Drafter::profile(int n, int reps) {
         I.gemv(e, L, I.emb, 0, I.c.rank, I.mkcache, 0, I.c.vocab, 1, false);
     });
     time("argmax2 over the vocabulary", [&](id<MTLComputeCommandEncoder> e) { I.argmax2(e, 0, 0); });
+    time("one chained pick (ctx, bias, argmax)", [&](id<MTLComputeCommandEncoder> e) { I.pick_dev(e, 1); });
     time("flush of 2 positions", [&](id<MTLComputeCommandEncoder> e) {
         I.ds_pos = I.pos - 2;
         I.flush(e);
