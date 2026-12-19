@@ -17,9 +17,9 @@
 //
 // The attention runs attn_encode 16 rows at a time (its caches, picks and window ring are written as a verify of those
 // rows would). Layers that read the last index source's picks get them per position from this pass's copy (the module
-// keeps only the last call's 16 rows). The candidate-block mask of layers 24 .. 36 is the module's last call's: correct
-// while every block is kept, i.e. for positions < cand_blocks * cand_block (16,384); run() refuses longer prompts
-// (min_tokens / docs/mac/prefill.md "Not done").
+// keeps only the last call's 16 rows). The candidate-block flags that cand_layer writes are likewise kept per position
+// (KEEP) once the prompt passes cand_blocks * cand_block (16,384) positions, where not every block is a candidate, and
+// put back before each later index source's call of the same rows.
 #include "prefill.h"
 
 #include <fcntl.h>
@@ -288,9 +288,11 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
         const AttnConfig &ac = attn_config(attn::core(md.attn));
         AttnModule *am = attn::core(md.attn);
         const int cand_lim = ac.cand_layer >= 0 ? ac.cand_blocks * ac.cand_block : 1 << 30;
-        if (pos0 + n > cand_lim)
-            throw std::runtime_error("prefill: positions past " + std::to_string(cand_lim) +
-                                     " need the candidate-block mask per position (not done; docs/mac/prefill.md)");
+        // past cand_lim positions not every block is a candidate: the flags cand_layer writes for each 16-row call are kept
+        // per position for the pass (KEEP) and put back before the later index sources' calls of the same rows
+        const bool masks = ac.cand_layer >= 0 && pos0 + n > cand_lim;
+        const size_t ks = attn_keep_stride(am);
+        id<MTLBuffer> KEEP = nil;
         if (pos0 + n > p->ctx) throw std::runtime_error("prefill: context full");
         const size_t D = c.dim, HS = (size_t)c.hc * D, I = c.inter;
         const int K = c.topk, E = c.experts;
@@ -324,6 +326,7 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
         b = make_bufs(p, Pmax, std::min(p->rows_cap, Pmax * K), eng != nullptr);
         const st::Tensor &emb = md.ckpt->need("embed.weight");
         id<MTLBuffer> erow = ctx_alloc(cx, (size_t)Pmax * D * 2);
+        if (masks) KEEP = ctx_alloc(cx, (size_t)Pmax * ks + 64);
         int greedy = -1;
         for (int q0p = 0; q0p < n; q0p += Pmax) {  // passes
             const int P = std::min(Pmax, n - q0p), ppos = pos0 + q0p;
@@ -392,7 +395,11 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                                  BB(b.ACOMB, (size_t)j0 * c.hc * c.hc * 4), BB(b.XN, (size_t)j0 * D * 4), BlkBuf{}, BlkBuf{}, BB(b.front_scr), r);
                     if (ratio && !idx_src)  // this layer reads the last index source's picks of these positions
                         copy_u32(p, e, b.PICKS, (size_t)j0 * ac.index_topk * 4, attn_picks(am), 0, (uint32_t)(r * ac.index_topk));
+                    if (masks && idx_src && il > ac.cand_layer)
+                        copy_u32(p, e, KEEP, (size_t)j0 * ks, attn_keep(am), 0, (uint32_t)((size_t)r * ks / 4));
                     attn_encode(am, e, il, ppos + j0, r, b.XN, (size_t)j0 * D * 4, b.SUB, (size_t)j0 * D * 4);
+                    if (masks && idx_src && il == ac.cand_layer)
+                        copy_u32(p, e, attn_keep(am), 0, KEEP, (size_t)j0 * ks, (uint32_t)((size_t)r * ks / 4));
                     if (idx_src) copy_u32(p, e, attn_picks(am), 0, b.PICKS, (size_t)j0 * ac.index_topk * 4, (uint32_t)(r * ac.index_topk));
                 }
                 // FFN half's front and the router, 16 rows at a time

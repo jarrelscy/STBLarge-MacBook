@@ -232,7 +232,7 @@ AttnModule *attn_create(id<MTLDevice> dev, const AttnConfig &c, int max_ctx) {
     m->sstride = (size_t)max_ctx + 8;
     m->iscore = mk(m, R * m->sstride * 4);
     m->picks = mk(m, R * c.index_topk * 4);
-    m->kstride = (size_t)max_ctx / std::max(c.cand_block, 1) + 16;
+    m->kstride = ((size_t)max_ctx / std::max(c.cand_block, 1) + 16 + 15) / 16 * 16;  // a multiple of 16 bytes: rows copy as words
     m->keep = mk(m, R * m->kstride);
     m->tk_hist = mk(m, R * 65536 * 4), m->tk_sel = mk(m, R * 2 * 4);
     m->cstride = (size_t)max_ctx / 1024 + 2;
@@ -258,6 +258,8 @@ id<MTLBuffer> attn_window_cache(AttnModule *m, int layer, int *ring) {
 id<MTLBuffer> attn_comp_cache(AttnModule *m, int layer) { return m->L.at(layer).comp; }
 id<MTLBuffer> attn_index_keys(AttnModule *m, int layer) { return m->L.at(layer).idxk; }
 id<MTLBuffer> attn_picks(AttnModule *m) { return m->picks; }
+id<MTLBuffer> attn_keep(AttnModule *m) { return m->keep; }
+size_t attn_keep_stride(const AttnModule *m) { return m->kstride; }
 void attn_state_ring(AttnModule *m, int layer, id<MTLBuffer> *kv, id<MTLBuffer> *score) {
     *kv = m->L.at(layer).skv, *score = m->L.at(layer).ssc;
 }

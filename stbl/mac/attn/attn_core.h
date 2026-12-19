@@ -103,6 +103,10 @@ id<MTLBuffer> attn_comp_cache(AttnModule *m, int layer);
 id<MTLBuffer> attn_index_keys(AttnModule *m, int layer);
 // the picks of the last index source layer encoded: [max_rows][index_topk] int32
 id<MTLBuffer> attn_picks(AttnModule *m);
+// The candidate-block flags of the last call's rows (one byte per block, attn_keep_stride bytes a row, a multiple of 16):
+// written at cand_layer, read by the index sources after it. A layer-wise prefill keeps them per position (prefill.mm).
+id<MTLBuffer> attn_keep(AttnModule *m);
+size_t attn_keep_stride(const AttnModule *m);
 // the compressor's per-position state of a kv source with ratio > 1: [ring][head_dim] f32 wkv and wgate outputs, the
 // row of position p at p % ring (nil otherwise)
 void attn_state_ring(AttnModule *m, int layer, id<MTLBuffer> *kv, id<MTLBuffer> *score);
