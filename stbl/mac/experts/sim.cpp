@@ -209,6 +209,11 @@ struct Policy {
     ++tick;
     std::vector<int> pinned;
     int misses = 0;
+    // as ExpertCache::acquire: the lease's present experts are pinned before any miss evicts
+    for (int e : ids) {
+      const int s0 = where[layer * experts + e];
+      if (s0 >= 0) pins[s0]++, pinned.push_back(s0);
+    }
     for (size_t i = 0; i < ids.size(); ++i) {
       bool dup = false;
       for (size_t j = 0; j < i; ++j) dup = dup || ids[j] == ids[i];

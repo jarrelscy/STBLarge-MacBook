@@ -381,6 +381,16 @@ Lease ExpertCache::acquire(int layer, const int* experts, int n) {
   Lease l;
   l.experts.assign(experts, experts + n);
   l.slots.assign(n, -1);
+  // First pin every expert of this lease that is present (landed or reading): a miss below must not evict a hit of the
+  // same lease, which the GPU's pass 0 may be reading already (the engine's device lookup runs before this acquire).
+  std::vector<int> pre;
+  pre.reserve(n);
+  for (int i = 0; i < n; ++i) {
+    const int e = experts[i];
+    if (layer < 0 || layer >= cfg_.max_layers || e < 0 || e >= cfg_.max_experts) continue;
+    const int s0 = where_[key(layer, e)];
+    if (s0 >= 0 && (slots_[s0].st == St::Ready || slots_[s0].st == St::Reading)) slots_[s0].pins++, pre.push_back(s0);
+  }
   for (int i = 0; i < n; ++i) {
     int e = experts[i];
     if (layer < 0 || layer >= cfg_.max_layers || e < 0 || e >= cfg_.max_experts) goto fail;
@@ -428,9 +438,11 @@ Lease ExpertCache::acquire(int layer, const int* experts, int n) {
       if (slots_[s].key / cfg_.max_experts == layer) old.push_back(s);
     for (int s : old) drop_guess_locked(s);
   }
+  for (int s : pre) slots_[s].pins--;
   l.layer = layer;
   return l;
 fail:
+  for (int s : pre) slots_[s].pins--;
   for (int s : l.slots)
     if (s >= 0) slots_[s].pins--;
   return Lease{};

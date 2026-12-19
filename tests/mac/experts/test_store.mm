@@ -85,6 +85,7 @@ int main() {
     cfg.ds_layers = 3;
     cfg.ds_experts = 128;
     cfg.ds_topk = 3;
+    setenv("STBL_MAC_LOOKAHEAD", "3", 1);  // this test checks the deeper guesses (the default is 1 since 2026-12-20)
     Store* x = open(c, &m, cfg, -160, err);  // 160 slots, 3 GB
     CHECK(x);
     if (!x) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
@@ -118,7 +119,7 @@ int main() {
     CHECK(ok == 12);
     release(x, 3);
 
-    // Lookahead (default depth 3): the guesses for layers 5 and 6 written into ahead_guess(3, 2) and (3, 3) are read when
+    // Lookahead (depth 3, set above): the guesses for layers 5 and 6 written into ahead_guess(3, 2) and (3, 3) are read when
     // layer 3 resolves (checked below, after the guesses have landed).
     CHECK(lookahead(x) == 3 && ahead_guess(x, 3, 2) && ahead_guess(x, 3, 3) && !ahead_guess(x, 3, 4) && !ahead_guess(x, 3, 1));
     {
