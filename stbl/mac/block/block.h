@@ -68,6 +68,15 @@ void blk_hc_mixes(BlkKernels *k, id<MTLComputeCommandEncoder> enc, BlkBuf x, Blk
 // output [n][dim] when its b is not nil.
 void blk_hc_pre_norm(BlkKernels *k, id<MTLComputeCommandEncoder> enc, BlkBuf x, BlkBuf pre, BlkBuf norm_w, BlkBuf xn, BlkBuf t0,
                      int n);
+// One layer half's mHC front in 2 dispatches (what the layer runs; the three functions above do the same in 3 and stay for
+// tests and other callers): the new mixes of x (fn, scale, base -> pre_out, post, comb, as blk_hc_mixes) and
+// xn = RMSNorm(hc_pre(x, pre_in)) (as blk_hc_pre_norm, the sum of squares added in another order). pre_in is the previous
+// half's pre (pre_mix at layer 0); pre_out may be the same buffer. t0, xq optional (b nil: not written): hc_pre's output,
+// and act_quant(xn) per 32 (the FP8 input of the shared expert and of the routed experts' gate/up: the ffn side's xq can
+// go to blk_linear_fp8 and the experts module directly). dim % 1024 == 0. scratch: blk_hc_front_scratch_bytes(n).
+size_t blk_hc_front_scratch_bytes(const BlkKernels *k, int n);
+void blk_hc_front(BlkKernels *k, id<MTLComputeCommandEncoder> enc, BlkBuf x, BlkBuf pre_in, BlkBuf fn, BlkBuf scale, BlkBuf base,
+                  BlkBuf norm_w, BlkBuf pre_out, BlkBuf post, BlkBuf comb, BlkBuf xn, BlkBuf t0, BlkBuf xq, BlkBuf scratch, int n);
 // Block.hc_pre alone: t0 [n][dim].
 void blk_hc_pre(BlkKernels *k, id<MTLComputeCommandEncoder> enc, BlkBuf x, BlkBuf pre, BlkBuf t0, int n);
 // Block.hc_post: out [n][hc][dim] from the sublayer output sub [n][dim] and the stream before it res [n][hc][dim].
@@ -96,9 +105,10 @@ void blk_linear_fp8(BlkKernels *k, id<MTLComputeCommandEncoder> enc, const BlkFp
 // bf16(silu(min(x, limit)) * clamp(u, +-limit)) (the shared expert's SwiGLU).
 void blk_act_quant(BlkKernels *k, id<MTLComputeCommandEncoder> enc, BlkBuf x, BlkBuf u, BlkBuf xq, int count);
 // The shared expert, Expert.forward with FP8 w1, w3, w2: out [n][dim] (BF16 values). scratch: blk_shared_scratch_bytes(n).
+// xq: act_quant(xn) already made (blk_hc_front's xq): then xn is not read and one dispatch is saved.
 size_t blk_shared_scratch_bytes(const BlkKernels *k, int n);
 void blk_shared_expert(BlkKernels *k, id<MTLComputeCommandEncoder> enc, BlkBuf xn, const BlkFp8 &w1, const BlkFp8 &w3,
-                       const BlkFp8 &w2, BlkBuf out, BlkBuf scratch, int n);
+                       const BlkFp8 &w2, BlkBuf out, BlkBuf scratch, int n, BlkBuf xq = BlkBuf{});
 // MoE.forward's sum and the layer's hc_post in one pass: y = bf16((routed outputs added in ascending expert id from 0) +
 // shared) with routed [n][K][dim] (row p's slot s from expert ids[p][s], each output already weighted and BF16 as the
 // experts module gives it), then out = hc_post(y, res, post, comb). y_out: y itself when its b is not nil. as_given: add

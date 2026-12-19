@@ -105,6 +105,32 @@ static void test_hc() {
         });
         T.check(!memcmp(t1.contents, t0.contents, (size_t)n * D * 4) && !memcmp(xn2.contents, xn.contents, (size_t)n * D * 4),
                 "hc_pre + rms_norm separately == fused (bits)");
+        // the fused front (2 dispatches): mixes == blk_hc_mixes (bits), hc_pre == reference (bits), norm within one step,
+        // xq == act_quant of its own xn (bits); pre_out written over pre_in (allowed)
+        {
+            id<MTLBuffer> fpre = newbuf(E, n * 16), fpost = newbuf(E, n * 16), fcomb = newbuf(E, n * 64), fxn = newbuf(E, (size_t)n * D * 4),
+                          ft0 = newbuf(E, (size_t)n * D * 4), fxq = newbuf(E, (size_t)n * D * 4), fscr = newbuf(E, blk_hc_front_scratch_bytes(E.k, n));
+            memcpy(fpre.contents, pre.contents, n * 16);  // pre_in = this test's pre, overwritten by the new pre
+            run(E, [&](id<MTLComputeCommandEncoder> enc) {
+                blk_hc_front(E.k, enc, B(bx), B(fpre), B(bfn), B(bs), B(bb), B(bnw), B(fpre), B(fpost), B(fcomb), B(fxn), B(ft0), B(fxq), B(fscr), n);
+            });
+            const bool same = !memcmp(fpre.contents, pre.contents, n * 16) && !memcmp(fpost.contents, post.contents, n * 16) &&
+                              !memcmp(fcomb.contents, comb.contents, n * 64) && !memcmp(ft0.contents, t0.contents, (size_t)n * D * 4);
+            int fl = 0, ff = 0, qb = 0;
+            std::vector<float> xq((size_t)n * D);
+            ref_act_quant(P<float>(fxn), n * D, xq.data());
+            for (int p = 0; p < n; p++) {
+                ref_hc_pre(&x[(size_t)p * 4 * D], P<float>(pre) + p * 4, 4, D, t.data());
+                ref_rms_norm(t.data(), nw.data(), D, C.norm_eps, xr.data());
+                for (int d = 0; d < D; d++) {
+                    const float g = P<float>(fxn)[(size_t)p * D + d];
+                    if (g != xr[d]) fl++, ff += fabsf(g - xr[d]) > fabsf(xr[d]) * (1.f / 128);
+                    qb += fbits(xq[(size_t)p * D + d]) != fbits(P<float>(fxq)[(size_t)p * D + d]);
+                }
+            }
+            snprintf(what, sizeof what, "n=%d blk_hc_front: mixes, hc_pre bits == separate; norm 1 step < 1%%; xq bits", n);
+            T.check(same && ff == 0 && fl < n * D / 100 && qb == 0, what, "norm 1-step %g, larger %g, xq diffs %g", fl, ff, qb);
+        }
         // hc_post: elementwise in torch's order, bit for bit
         auto sub = hidden(r, (size_t)n * D, 0.3f);
         id<MTLBuffer> bsub = upload(E, sub), out = newbuf(E, (size_t)n * 4 * D * 4);
