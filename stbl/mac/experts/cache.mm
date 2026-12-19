@@ -288,9 +288,11 @@ void ExpertCache::finish_slot_locked(int s) {
 void ExpertCache::reader_main() {
   std::unique_lock<std::mutex> lk(mu_);
   for (;;) {
-    cv_readers_.wait(lk, [&] { return stop_ || !demand_q_.empty() || !guess_q_.empty(); });
+    auto can_demand = [&] { return !demand_q_.empty() && (!hold_ || inflight_ < cfg_.hold_inflight); };
+    auto can_guess = [&] { return !hold_ && !guess_q_.empty(); };
+    cv_readers_.wait(lk, [&] { return stop_ || can_demand() || can_guess(); });
     if (stop_) return;
-    auto& q = !demand_q_.empty() ? demand_q_ : guess_q_;
+    auto& q = can_demand() ? demand_q_ : guess_q_;
     Job j = q.front();
     q.pop_front();
     Slot& x = slots_[j.slot];
@@ -300,6 +302,7 @@ void ExpertCache::reader_main() {
     const uint64_t need = x.pieces[j.piece].need;
     uint8_t* dst = slot_data(j.slot) + e.dst;
     int fd = src_->fd(e.file);
+    ++inflight_;
     lk.unlock();
     uint64_t got = 0;
     bool ok = true;
@@ -310,6 +313,7 @@ void ExpertCache::reader_main() {
       got += r;
     }
     lk.lock();
+    if (--inflight_ < cfg_.hold_inflight && hold_) cv_readers_.notify_one();
     st_.bytes_read += got;
     ++st_.pieces_read;
     if (!ok) {
@@ -483,6 +487,14 @@ int ExpertCache::pending(const Lease& l) const {
   for (int s : l.slots)
     if (slots_[s].st == St::Reading && std::find(seen.begin(), seen.end(), s) == seen.end()) seen.push_back(s);
   return (int)seen.size();
+}
+
+void ExpertCache::hold_guesses(bool on) {
+  {
+    std::lock_guard<std::mutex> g(mu_);
+    hold_ = on;
+  }
+  cv_readers_.notify_all();
 }
 
 int ExpertCache::free_slots() const {

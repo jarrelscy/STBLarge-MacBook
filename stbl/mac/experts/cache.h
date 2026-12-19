@@ -37,7 +37,8 @@ namespace stbl::mac::experts {
 struct CacheConfig {
   uint32_t slots = 256;                    // number of expert slots (kSlotBytes each)
   uint64_t max_buffer_bytes = 16ull << 30;  // slots are spread over MTLBuffers of at most this size
-  int readers = 4;                         // reader threads
+  int readers = 4;                         // reader threads (4 pieces of 4 MiB in flight already reach the SSD's rate)
+  int hold_inflight = 1;                   // while held (hold_guesses): demand pieces in flight at most, no guesses
   uint64_t piece_bytes = 4ull << 20;       // reads are split into pieces of at most this size
   bool nocache = true;                     // F_NOCACHE on the shard files (no second copy in the buffer cache)
   bool aligned_reads = true;               // read 4 KiB-aligned ranges and move into place (see layout.h)
@@ -128,6 +129,9 @@ class ExpertCache {
 
   bool cached(int layer, int expert) const;  // landed (ready) in a slot
   int free_slots() const;                    // never used or freed (no eviction needed)
+  // While on, readers start no guessed pieces and keep at most hold_inflight demand pieces in flight, so that small
+  // latency-critical reads of others (Engram rows) are not queued behind the expert stream in the SSD.
+  void hold_guesses(bool on);
   // Reads the given (layer, expert) into free slots only (never evicts); returns how many reads it started.
   int warm(const int* layers, const int* experts, int n);
   // The cached experts, most used (decayed routing count) first: layer << 32 | expert.
@@ -200,6 +204,8 @@ class ExpertCache {
   std::condition_variable cv_readers_, cv_done_;
   std::deque<Job> demand_q_, guess_q_;
   bool stop_ = false;
+  bool hold_ = false;
+  int inflight_ = 0;
   std::vector<std::thread> readers_;
   CacheStats st_;
 };

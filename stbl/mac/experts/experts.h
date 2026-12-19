@@ -48,6 +48,10 @@ int keys(const Store *x, uint64_t *keys, int cap);  // layer << 32 | expert, the
 int warm(Store *x, const uint64_t *keys, int n);    // reads listed experts into free slots (never evicts)
 // {guesses read, guesses routed and landed in time, guesses routed but still reading, guesses not routed}
 void prefetch_stats(const Store *x, uint64_t out[4]);
+// Engram's rows first (docs/mac/engram.md asks for it): between hold(x, true) and hold(x, false) the store starts no
+// guessed reads and keeps at most one demand piece (4 MiB) in flight. The engine calls hold(true) right before
+// engram::begin queues a token's rows and hold(false) at rows_ready. (Not in the engine's expected header yet.)
+void hold(Store *x, bool on);
 // For stbl_io_bytes / stbl_read_wait / stbl_blocking: bytes read from the SSD, seconds blocked in wait, waits that
 // blocked. (Not in the engine's expected header yet: docs/mac/experts.md, requests.)
 void io_stats(const Store *x, uint64_t *bytes, double *wait_s, uint64_t *blocking);

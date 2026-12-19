@@ -202,6 +202,23 @@ static void test_prefetch(const SynthSource& src) {
   CHECK(d->wait(n) && src.slot_ok(d->slot_data(n.slots[0]), 1, 13));
   d->release(n);
   printf("prefetch: %s\n", d->stats().str().c_str());
+
+  // hold_guesses: no guessed piece starts while held; demand reads still complete; the guesses go on release.
+  auto h = ExpertCache::create(cfg, &src, &err);
+  h->hold_guesses(true);
+  int hg[3] = {1, 2, 3};
+  CHECK(h->prefetch(0, hg, 3) == 3);
+  Lease hd = h->acquire(1, std::vector<int>{4}.data(), 1);
+  CHECK(h->wait(hd));
+  h->release(hd);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  CHECK(h->stats().bytes_read < kExpertBytes + 4 * kDirectAlign + 1);  // only the demand expert
+  CHECK(!h->cached(0, 1) && !h->cached(0, 2));
+  h->hold_guesses(false);
+  for (int i = 0; i < 200 && !(h->cached(0, 1) && h->cached(0, 2) && h->cached(0, 3)); ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  CHECK(h->cached(0, 1) && h->cached(0, 2) && h->cached(0, 3));
+  printf("hold: guesses wait for the hold to end, demand reads do not\n");
 }
 
 // Many random acquires with 8 readers and guesses: contents always right, nothing leaks.

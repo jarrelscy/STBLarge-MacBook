@@ -96,7 +96,7 @@ Store* open(Ctx* c, st::Model* k, const ModelCfg& cfg, int64_t cache_bytes, std:
   cc.max_buffer_bytes = (uint64_t)cc.slots * kSlotBytes;  // one buffer: the engine binds a single pool
   cc.max_layers = x->groups;
   cc.max_experts = kExperts;
-  cc.readers = 8;
+  cc.readers = 4;  // 4 x 4 MiB in flight reach the SSD's 13.7 GB/s; more only queues deeper (and delays Engram's rows)
   cc.metal_device = (__bridge void*)c->dev;
   x->table = ctx_alloc(c, sizeof(int32_t) * x->groups * kExperts, "experts slot table");
   std::fill_n(buf_as<int32_t>(x->table), x->groups * kExperts, -1);
@@ -205,6 +205,8 @@ void prefetch_stats(const Store* x, uint64_t out[4]) {
   out[2] = s.guess_late;
   out[3] = s.guess_demoted + s.guess_abandoned + s.guess_cancelled;
 }
+
+void hold(Store* x, bool on) { x->cache->hold_guesses(on); }
 
 void io_stats(const Store* x, uint64_t* bytes, double* wait_s, uint64_t* blocking) {
   CacheStats s = x->cache->stats();
