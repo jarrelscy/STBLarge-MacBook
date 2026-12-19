@@ -207,6 +207,64 @@ struct Policy {
 
 }  // namespace
 
+bool load_route_log(const std::string& path, RouteLog* log, std::string* err) {
+  FILE* f = fopen(path.c_str(), "r");
+  if (!f) { *err = "cannot open " + path; return false; }
+  int ver = 0;
+  if (fscanf(f, "routelog %d %d %d %d %d", &ver, &log->layers, &log->experts, &log->topk, &log->groups) != 5 || ver != 1) {
+    fclose(f);
+    *err = "not a route log: " + path;
+    return false;
+  }
+  log->recs.clear();
+  long long fwd;
+  int g, n;
+  while (fscanf(f, "%lld %d %d", &fwd, &g, &n) == 3) {
+    RouteLog::Rec r{fwd, g, n, {}};
+    int tk = g < log->layers ? log->topk : 3;
+    // the drafter's top-k is not in the header: count the ids on the line
+    std::vector<uint16_t> ids;
+    int c, v = 0;
+    bool in = false;
+    while ((c = fgetc(f)) != EOF && c != '\n') {
+      if (c >= '0' && c <= '9') { v = v * 10 + (c - '0'); in = true; }
+      else if (in) { ids.push_back((uint16_t)v); v = 0; in = false; }
+    }
+    if (in) ids.push_back((uint16_t)v);
+    (void)tk;
+    r.ids = std::move(ids);
+    log->recs.push_back(std::move(r));
+  }
+  fclose(f);
+  return true;
+}
+
+Trace log_to_trace(const RouteLog& log) {
+  Trace t;
+  t.layers = log.layers;
+  t.experts = log.experts;
+  t.topk = log.topk;
+  // Group records by forward; each forward's main layers in order.
+  size_t i = 0;
+  while (i < log.recs.size()) {
+    int64_t fwd = log.recs[i].fwd;
+    std::vector<const RouteLog::Rec*> L(log.layers, nullptr);
+    size_t j = i;
+    for (; j < log.recs.size() && log.recs[j].fwd == fwd; ++j)
+      if (log.recs[j].group < log.layers) L[log.recs[j].group] = &log.recs[j];
+    bool full = true;
+    for (auto* r : L) full = full && r;
+    if (full) {
+      int n = L[0]->n;
+      for (int p = 0; p < n; ++p)
+        for (int l = 0; l < log.layers; ++l)
+          for (int k = 0; k < log.topk; ++k) t.ids.push_back(L[l]->ids[(size_t)p * log.topk + k]);
+    }
+    i = j;
+  }
+  return t;
+}
+
 std::vector<bool> replay_policy(const Trace& tr, int slots, double half_life, double tail_frac, int step_tokens) {
   Policy p(slots, tr.layers, tr.experts, half_life, tail_frac);
   std::vector<bool> hits;
@@ -220,6 +278,53 @@ std::vector<bool> replay_policy(const Trace& tr, int slots, double half_life, do
     }
   }
   return hits;
+}
+
+SimResult simulate_log(const RouteLog& log, const SimConfig& cfg, const SsdModel& ssd, int64_t warm_positions,
+                       double tokens, double gpu_ms_token) {
+  Policy p(cfg.slots, log.groups, 384, cfg.half_life, cfg.tail_frac);
+  SimResult r;
+  double lookups = 0, misses = 0, io_ms = 0, stall_ms = 0;
+  int64_t pos = 0, counted_pos = 0;
+  int64_t last_fwd = -1;
+  bool count = false;
+  for (auto& rec : log.recs) {
+    if (rec.group == 0 && rec.fwd != last_fwd) {
+      last_fwd = rec.fwd;
+      p.position = pos;
+      count = pos >= warm_positions;
+      pos += rec.n;
+      if (count) {
+        counted_pos += rec.n;
+        ++r.steps;
+      }
+    }
+    std::vector<int> ids(rec.ids.begin(), rec.ids.end());
+    std::vector<bool> h;
+    int m = p.acquire(rec.group, ids, &h);
+    if (!count) continue;
+    lookups += h.size();
+    misses += m;
+    double extra = cfg.guess_waste * m;
+    io_ms += ssd.read_ms((int)std::lround(m + extra), cfg.readers);
+    int unguessed = (int)std::lround(m * (1 - cfg.guess_cover));
+    double wait = m ? std::max(ssd.read_ms(unguessed, cfg.readers), ssd.read_ms(m, cfg.readers) - cfg.guess_lead_ms) : 0;
+    stall_ms += std::max(0.0, wait);
+  }
+  r.tokens = (int)counted_pos;
+  double per_tok = tokens > 0 ? tokens : (double)counted_pos;
+  if (per_tok <= 0) return r;
+  r.lookups = lookups;
+  r.misses = misses;
+  r.misses_per_token = misses / per_tok;
+  r.hit_rate = lookups ? 1 - misses / lookups : 0;
+  r.gb_per_token = misses * (1 + cfg.guess_waste) * ssd.expert_bytes / 1e9 / per_tok;
+  r.io_ms_per_token = io_ms / per_tok;
+  r.stall_ms_per_token = stall_ms / per_tok;
+  r.gpu_ms_per_token = gpu_ms_token;
+  r.tok_s = 1000 / (gpu_ms_token + r.stall_ms_per_token);
+  r.tok_s_io_bound = 1000 / std::max(r.io_ms_per_token, gpu_ms_token);
+  return r;
 }
 
 SimResult simulate(const Trace& tr, const SimConfig& cfg, const SsdModel& ssd) {

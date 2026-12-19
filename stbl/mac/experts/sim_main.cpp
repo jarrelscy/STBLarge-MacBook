@@ -4,6 +4,8 @@
 //              [--cover C] [--lead MS] [--waste W] [--readers R] [--warm T] [--gpu-ms MS] [--save FILE]
 //              [--ssd packed|shards]   the per-miss cost measured reading the packed copy (default) or the shards
 //   synthetic: --tokens N --reuse P --zipf S --window W --drift D --seed X
+//   expert_sim --log ROUTES [--warm-pos P] [--log-tokens T] [--gpu-ms-token MS] --gib ...   the engine's route log
+//   expert_sim --log ROUTES [--warm-pos P] [--log-tokens T] [--gpu-ms-token MS] --gib ...   the engine's route log
 //   expert_sim --calibrate      search reuse/zipf so that misses/token match the CUDA engine's reported numbers
 #include "layout.h"
 #include "sim.h"
@@ -29,13 +31,19 @@ static std::vector<double> list(const char* s) {
 int main(int argc, char** argv) {
   SynthParams sp;
   SimConfig cfg;
-  std::string trace_path, save_path;
+  std::string trace_path, save_path, log_path;
+  int64_t warm_pos = 0;
+  double log_tokens = 0, gpu_tok = 0;
   std::vector<double> slots = {4800}, gib;
   bool calibrate = false, shards = false;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     auto next = [&] { return i + 1 < argc ? argv[++i] : (fprintf(stderr, "missing value for %s\n", a.c_str()), exit(2), ""); };
     if (a == "--trace") trace_path = next();
+    else if (a == "--log") log_path = next();
+    else if (a == "--warm-pos") warm_pos = atoll(next());
+    else if (a == "--log-tokens") log_tokens = atof(next());
+    else if (a == "--gpu-ms-token") gpu_tok = atof(next());
     else if (a == "--save") save_path = next();
     else if (a == "--slots") slots = list(next());
     else if (a == "--gib") gib = list(next());
@@ -86,6 +94,36 @@ int main(int argc, char** argv) {
   }
   Trace tr;
   std::string err;
+  if (!log_path.empty()) {
+    RouteLog lg;
+    if (!load_route_log(log_path, &lg, &err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    for (double g : gib) slots.push_back(std::floor(g * (1ull << 30) / kSlotBytes));
+    if (!gib.empty()) slots.erase(slots.begin());
+    printf("route log %s: %zu resolves; counted after %lld positions, %.0f tokens; gpu %.1f ms/token; cover %.2f lead %.1f "
+           "waste %.2f\n", log_path.c_str(), lg.recs.size(), (long long)warm_pos, log_tokens, gpu_tok, cfg.guess_cover,
+           cfg.guess_lead_ms, cfg.guess_waste);
+    for (double s : slots) {
+      cfg.slots = (int)s;
+      SimResult r = simulate_log(lg, cfg, ssd, warm_pos, log_tokens, gpu_tok);
+      printf("slots %5d (%6.1f GiB) | %s\n", cfg.slots, cfg.slots * (double)kSlotBytes / (1ull << 30), r.str().c_str());
+    }
+    return 0;
+  }
+  if (!log_path.empty()) {
+    RouteLog lg;
+    if (!load_route_log(log_path, &lg, &err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    for (double g : gib) slots.push_back(std::floor(g * (1ull << 30) / kSlotBytes));
+    if (!gib.empty()) slots.erase(slots.begin());
+    printf("route log %s: %zu resolves; counted after %lld positions, %.0f tokens; gpu %.1f ms/token; cover %.2f lead %.1f "
+           "waste %.2f\n", log_path.c_str(), lg.recs.size(), (long long)warm_pos, log_tokens, gpu_tok, cfg.guess_cover,
+           cfg.guess_lead_ms, cfg.guess_waste);
+    for (double s : slots) {
+      cfg.slots = (int)s;
+      SimResult r = simulate_log(lg, cfg, ssd, warm_pos, log_tokens, gpu_tok);
+      printf("slots %5d (%6.1f GiB) | %s\n", cfg.slots, cfg.slots * (double)kSlotBytes / (1ull << 30), r.str().c_str());
+    }
+    return 0;
+  }
   if (!trace_path.empty()) {
     if (!load_trace(trace_path, &tr, &err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
     printf("trace %s: %d tokens, %d layers, top %d\n", trace_path.c_str(), tr.tokens(), tr.layers, tr.topk);

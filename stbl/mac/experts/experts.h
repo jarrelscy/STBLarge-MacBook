@@ -43,6 +43,15 @@ bool wait(Store *x, int group, uint64_t timeout_ns, std::string &err);
 // The GPU is past the group's experts: its pins go.
 void release(Store *x, int group);
 
+// Lookahead (STBL_MAC_LOOKAHEAD = D, default 3): besides r.guess (layer il + 1, from block::guess on layer il's FFN
+// input), the engine also runs block::guess for layers il + 2 .. il + D on the same input, each into
+// ahead_guess(x, il, d); resolve(il) starts their reads too, so a layer's likely experts are first requested D layers
+// before its router (upstream's guess of il + 2 from the same input, generalized). A later, closer guess for the same
+// layer replaces an earlier one: what landed stays (cold), what has not started is cancelled.
+int lookahead(const Store *x);
+int ahead_top(const Store *x);                          // guesses per position for d >= 2 (STBL_MAC_AHEAD_TOP, default 3)
+id<MTLBuffer> ahead_guess(Store *x, int group, int d);  // d in 2 .. lookahead(x): int32 [1 + kMaxGuess], like Route::guess
+
 void stats(const Store *x, uint64_t *hits, uint64_t *misses);
 int keys(const Store *x, uint64_t *keys, int cap);  // layer << 32 | expert, the most used first
 int warm(Store *x, const uint64_t *keys, int n);    // reads listed experts into free slots (never evicts)

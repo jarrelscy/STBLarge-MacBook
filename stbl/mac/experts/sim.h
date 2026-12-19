@@ -72,6 +72,28 @@ struct SimResult {
   std::string str() const;
 };
 
+// The engine's route log (STBL_MAC_ROUTE_LOG, written by the store's resolve): a header `routelog 1 <layers> <experts>
+// <topk> <groups>`, then one line per resolve: `<forward> <group> <n> <ids, n x topk>` (groups >= layers: the drafter's).
+struct RouteLog {
+  int layers = 40, experts = 384, topk = 6, groups = 43;
+  struct Rec {
+    int64_t fwd;
+    int group, n;
+    std::vector<uint16_t> ids;
+  };
+  std::vector<Rec> recs;
+};
+bool load_route_log(const std::string& path, RouteLog* log, std::string* err);
+// Main-model positions of the log, in order, as a Trace (each forward's positions become consecutive tokens).
+Trace log_to_trace(const RouteLog& log);
+
+// Replays a route log through the cache policy (every resolve an acquire of its distinct experts, the drafter's groups
+// included) and the SSD model. Resolves of the first `warm_positions` main-model positions are not counted (the
+// prompt); `tokens` is the number of tokens the counted part produced (for per-token figures; 0: one per position).
+// gpu_ms_step: the time per counted forward outside expert stalls (0: none; tok_s then is the I/O-only bound).
+SimResult simulate_log(const RouteLog& log, const SimConfig& cfg, const SsdModel& ssd, int64_t warm_positions,
+                       double tokens, double gpu_ms_token);
+
 // Replays the trace through the cache policy and the timing model.
 SimResult simulate(const Trace& tr, const SimConfig& cfg, const SsdModel& ssd);
 
