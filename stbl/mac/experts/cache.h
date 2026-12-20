@@ -37,6 +37,12 @@ namespace stbl::mac::experts {
 struct CacheConfig {
   uint32_t slots = 256;                    // number of expert slots (kSlotBytes each)
   uint64_t max_buffer_bytes = 16ull << 30;  // slots are spread over MTLBuffers of at most this size
+  // With more than one buffer: one GPU numbering of the slots (gpu_slot), slot g at g * kSlotBytes from the GPU address
+  // of pool_buffer(), the buffer at the lowest GPU address, so that a kernel given that buffer alone reaches every slot
+  // (the others' slots lie past its end; residency_set() keeps them resident: add it to each queue whose kernels read
+  // slots). Each buffer then holds one slot fewer and places its first slot (within that slot's slack) where its offset
+  // from the pool buffer is a whole number of slots. device_table holds GPU slot numbers. One buffer: as without it.
+  bool contiguous = false;
   int readers = 4;                         // reader threads (4 pieces of 4 MiB in flight already reach the SSD's rate)
   // guessed pieces in flight at most: one reader always free for a stalled layer's demand pieces (4 readers, 3 for
   // guesses: forced rounds +0.1 to +1.3% on 7 samples, same tokens; 5 or 6 readers with 3 for guesses were flat)
@@ -130,7 +136,8 @@ class ExpertCache {
   // not count as routing (no heat, no stats). Stops early, with a shorter lease, when no slot can be freed.
   Lease pin_ahead(int layer, const int* experts, int n, int* started);
   // Takes m contiguous slots out of the cache for the caller's own use (their experts dropped) until give_back: slots
-  // neither pinned nor being read, the highest such run. Returns the first slot, or -1 when there is no such run.
+  // neither pinned nor being read, the highest such run within one buffer. Returns the first slot, or -1 when there is no
+  // such run.
   int borrow(int m);
   void give_back(int s0, int m);
 
@@ -140,6 +147,12 @@ class ExpertCache {
   uint8_t* buffer_contents(int i) const { return bufs_[i].base; }
   uint8_t* slot_data(int slot) const;
   SlotRef slot_ref(int slot) const;
+  // The slot's GPU number (CacheConfig::contiguous; else the slot itself): its bytes at gpu_slot * kSlotBytes from the
+  // GPU address of pool_buffer().
+  int gpu_slot(int slot) const;
+  int pool_buffer() const { return pool_buf_; }
+  // contiguous with more than one buffer: an MTLResidencySet holding every buffer (bridged), else null.
+  void* residency_set() const { return rset_; }
 
   bool cached(int layer, int expert) const;  // landed (ready) in a slot
   int free_slots() const;                    // never used or freed (no eviction needed)
@@ -197,6 +210,9 @@ class ExpertCache {
     uint8_t* base = nullptr;
     uint64_t bytes = 0;
     bool host = false;
+    uint32_t slots = 0;   // slots it holds
+    uint64_t first = 0;   // byte offset of its first slot
+    int64_t gslot0 = 0;   // GPU number of its first slot
   };
 
   ExpertCache(const CacheConfig& cfg, const ExpertSource* src);
@@ -216,6 +232,9 @@ class ExpertCache {
   const ExpertSource* src_;
   std::vector<Buf> bufs_;
   uint32_t slots_per_buf_ = 0;
+  bool contig_ = false;   // contiguous, with more than one buffer
+  int pool_buf_ = 0;      // the buffer at the lowest GPU address
+  void* rset_ = nullptr;  // contig_: id<MTLResidencySet>, retained
   std::unique_ptr<Slot[]> slots_;
   std::vector<int> where_;           // key -> slot or -1
   std::vector<double> heat_;         // key -> decayed routing count

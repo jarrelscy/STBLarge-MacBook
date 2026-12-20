@@ -80,10 +80,17 @@ std::unique_ptr<ExpertCache> ExpertCache::create(const CacheConfig& cfg, const E
     if ((uint64_t)c->slots_per_buf_ * kSlotBytes > dev.maxBufferLength)
       c->slots_per_buf_ = (uint32_t)(dev.maxBufferLength / kSlotBytes);
   }
+  // contiguous with more than one buffer: one slot fewer per buffer, so each has a slot's slack to place its first slot
+  const bool contig = cfg.allocate_metal && cfg.contiguous && c->slots_per_buf_ < cfg.slots;
+  if (contig) {
+    if (c->slots_per_buf_ < 2) { *err = "bad cache config"; return nullptr; }
+    c->slots_per_buf_ -= 1;
+  }
   for (uint32_t done = 0; done < cfg.slots; done += c->slots_per_buf_) {
     uint32_t n = std::min(c->slots_per_buf_, cfg.slots - done);
     Buf b;
-    b.bytes = (uint64_t)n * kSlotBytes;
+    b.bytes = (uint64_t)(n + (contig ? 1 : 0)) * kSlotBytes;
+    b.slots = n;
     if (cfg.allocate_metal) {
       id<MTLBuffer> mb = [dev newBufferWithLength:b.bytes options:MTLResourceStorageModeShared];
       if (!mb) { *err = "MTLBuffer allocation of " + std::to_string(b.bytes) + " bytes failed"; return nullptr; }
@@ -95,7 +102,30 @@ std::unique_ptr<ExpertCache> ExpertCache::create(const CacheConfig& cfg, const E
       b.base = (uint8_t*)p;
       b.host = true;
     }
+    b.gslot0 = (int64_t)done;
     c->bufs_.push_back(b);
+  }
+  if (contig) {
+    // The GPU slot numbers: the buffer at the lowest GPU address is the pool (slot g at g * kSlotBytes from its start);
+    // each other buffer's first slot goes where that offset is a whole number of slots (within its slack).
+    auto gpu = [&](int i) { return (uint64_t)((__bridge id<MTLBuffer>)c->bufs_[i].mtl).gpuAddress; };
+    for (int i = 1; i < (int)c->bufs_.size(); ++i)
+      if (gpu(i) < gpu(c->pool_buf_)) c->pool_buf_ = i;
+    NSError* e = nil;
+    id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&e];
+    if (!rs) { *err = "MTLResidencySet failed"; return nullptr; }
+    for (int i = 0; i < (int)c->bufs_.size(); ++i) {
+      Buf& b = c->bufs_[i];
+      const uint64_t delta = gpu(i) - gpu(c->pool_buf_);
+      b.first = (kSlotBytes - delta % kSlotBytes) % kSlotBytes;
+      b.gslot0 = (int64_t)((delta + b.first) / kSlotBytes);
+      if (b.first % kPage) { *err = "a slot buffer's GPU address is not page-aligned"; return nullptr; }
+      if (b.gslot0 + b.slots > INT32_MAX) { *err = "the slot buffers are too far apart on the GPU"; return nullptr; }
+      [rs addAllocation:(__bridge id<MTLBuffer>)b.mtl];
+    }
+    [rs commit];
+    c->rset_ = (void*)CFBridgingRetain(rs);
+    c->contig_ = true;
   }
   c->slots_.reset(new Slot[cfg.slots]);
   c->where_.assign((size_t)cfg.max_layers * cfg.max_experts, -1);
@@ -115,14 +145,22 @@ ExpertCache::~ExpertCache() {
     if (b.host) munmap(b.base, b.bytes);
     else if (b.mtl) CFRelease(b.mtl);
   }
+  if (rset_) CFRelease(rset_);
 }
 
 uint8_t* ExpertCache::slot_data(int slot) const {
-  return bufs_[slot / slots_per_buf_].base + (uint64_t)(slot % slots_per_buf_) * kSlotBytes;
+  const Buf& b = bufs_[slot / slots_per_buf_];
+  return b.base + b.first + (uint64_t)(slot % slots_per_buf_) * kSlotBytes;
 }
 
 SlotRef ExpertCache::slot_ref(int slot) const {
-  return {(uint32_t)(slot / slots_per_buf_), (uint64_t)(slot % slots_per_buf_) * kSlotBytes};
+  const Buf& b = bufs_[slot / slots_per_buf_];
+  return {(uint32_t)(slot / slots_per_buf_), b.first + (uint64_t)(slot % slots_per_buf_) * kSlotBytes};
+}
+
+int ExpertCache::gpu_slot(int slot) const {
+  if (!contig_) return slot;
+  return (int)(bufs_[slot / slots_per_buf_].gslot0 + slot % slots_per_buf_);
 }
 
 void ExpertCache::begin_step(int64_t position) {
@@ -182,7 +220,7 @@ int ExpertCache::take_slot_locked() {
   }
   Slot& v = slots_[best];
   if (v.key >= 0 && where_[v.key] == best) where_[v.key] = -1;
-  if (v.key >= 0 && cfg_.device_table && cfg_.device_table[v.key] == best) cfg_.device_table[v.key] = -1;
+  if (v.key >= 0 && cfg_.device_table && cfg_.device_table[v.key] == gpu_slot(best)) cfg_.device_table[v.key] = -1;
   if (v.guess) {
     v.guess = false;
     guessed_.erase(std::find(guessed_.begin(), guessed_.end(), best));
@@ -294,7 +332,7 @@ void ExpertCache::finish_slot_locked(int s) {
   } else {
     x.st = St::Ready;
     // The bytes are in place (written by this process's reader threads, ordered before this store by the lock).
-    if (cfg_.device_table) __atomic_store_n(&cfg_.device_table[x.key], s, __ATOMIC_RELEASE);
+    if (cfg_.device_table) __atomic_store_n(&cfg_.device_table[x.key], gpu_slot(s), __ATOMIC_RELEASE);
   }
   cv_done_.notify_all();
 }
@@ -636,6 +674,10 @@ int ExpertCache::borrow(int m) {
   if (borrowed_.empty()) borrowed_.assign(cfg_.slots, 0);
   for (int s0 = (int)cfg_.slots - m; s0 >= 0; --s0) {
     int bad = -1;
+    if ((uint32_t)s0 / slots_per_buf_ != (uint32_t)(s0 + m - 1) / slots_per_buf_) {  // across two buffers
+      s0 = (int)(((uint32_t)(s0 + m - 1) / slots_per_buf_) * slots_per_buf_) - m + 1;
+      continue;
+    }
     for (int s = s0 + m - 1; s >= s0 && bad < 0; --s)
       if (borrowed_[s] || slots_[s].pins > 0 || slots_[s].st == St::Reading) bad = s;
     if (bad >= 0) {
@@ -646,7 +688,7 @@ int ExpertCache::borrow(int m) {
       Slot& x = slots_[s];
       if (x.key >= 0) {
         if (where_[x.key] == s) where_[x.key] = -1;
-        if (cfg_.device_table && cfg_.device_table[x.key] == s) cfg_.device_table[x.key] = -1;
+        if (cfg_.device_table && cfg_.device_table[x.key] == gpu_slot(s)) cfg_.device_table[x.key] = -1;
       }
       if (x.guess) {
         x.guess = false;

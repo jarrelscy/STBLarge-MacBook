@@ -346,6 +346,76 @@ static void test_metal_synth(const SynthSource& src) {
   printf("metal: slots read by a kernel through slot_refs match (3 buffers)\n");
 }
 
+// contiguous: 3 buffers with one GPU slot numbering; a kernel bound to the pool buffer alone reads every slot at
+// gpu_slot * kSlotBytes (the others' slots past its end), its queue holding the cache's residency set; the device table
+// holds GPU numbers; borrow stays within one buffer.
+static void test_metal_contiguous(const SynthSource& src) {
+  CacheConfig cfg;
+  cfg.slots = 7;
+  cfg.max_buffer_bytes = 3 * kSlotBytes;  // contiguous: 2 + 2 + 2 + 1 (one slot of slack in each buffer)
+  cfg.contiguous = true;
+  std::vector<int32_t> table(2 * 16, -1);
+  cfg.device_table = table.data();
+  cfg.max_layers = 2;
+  cfg.max_experts = 16;
+  std::string err;
+  auto c = ExpertCache::create(cfg, &src, &err);
+  CHECK(c);
+  if (!c) { fprintf(stderr, "%s\n", err.c_str()); return; }
+  CHECK(c->buffer_count() == 4 && c->residency_set());
+  id<MTLBuffer> b0 = (__bridge id<MTLBuffer>)c->metal_buffer(c->pool_buffer());
+  for (int s = 0; s < 7; ++s) {
+    const SlotRef r = c->slot_ref(s);
+    id<MTLBuffer> b = (__bridge id<MTLBuffer>)c->metal_buffer((int)r.buffer);
+    CHECK(c->slot_data(s) == (uint8_t*)b.contents + r.offset);
+    CHECK(r.offset + kSlotBytes <= b.length);
+    CHECK(b.gpuAddress + r.offset == b0.gpuAddress + (uint64_t)c->gpu_slot(s) * kSlotBytes);
+  }
+  Lease l = get(*c, 0, {0, 1, 2, 3, 4, 5, 6});
+  for (int i = 0; i < 7; ++i) CHECK(table[l.experts[i]] == c->gpu_slot(l.slots[i]));
+  std::vector<uint64_t> sums;
+  for (int i = 0; i < 7; ++i) {
+    uint64_t s = 0;
+    const uint8_t* p = c->slot_data(l.slots[i]);
+    for (uint64_t k = 0; k < kExpertBytes; ++k) s += p[k];
+    sums.push_back(s);
+  }
+  id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+  NSString* ksrc = @"#include <metal_stdlib>\nusing namespace metal;\n"
+                    "kernel void sum(device const uchar* pool [[buffer(0)]], device atomic_uint* out [[buffer(1)]],"
+                    " constant ulong2& a [[buffer(2)]], uint i [[thread_position_in_grid]], uint g [[threads_per_grid]]) {"
+                    " device const uchar* slot = pool + a.y; uint s = 0; for (uint k = i; k < uint(a.x); k += g) s += slot[k];"
+                    " atomic_fetch_add_explicit(out, s, memory_order_relaxed); }";
+  NSError* e = nil;
+  id<MTLLibrary> lib = [dev newLibraryWithSource:ksrc options:nil error:&e];
+  id<MTLComputePipelineState> ps = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"sum"] error:&e];
+  id<MTLCommandQueue> q = [dev newCommandQueue];
+  [q addResidencySet:(__bridge id<MTLResidencySet>)c->residency_set()];
+  id<MTLBuffer> out = [dev newBufferWithLength:4 * 7 options:MTLResourceStorageModeShared];
+  memset(out.contents, 0, out.length);
+  id<MTLCommandBuffer> cb = [q commandBuffer];
+  id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+  [enc setComputePipelineState:ps];
+  for (int i = 0; i < 7; ++i) {
+    uint64_t a[2] = {kExpertBytes, (uint64_t)c->gpu_slot(l.slots[i]) * kSlotBytes};
+    [enc setBuffer:b0 offset:0 atIndex:0];
+    [enc setBuffer:out offset:4 * i atIndex:1];
+    [enc setBytes:a length:16 atIndex:2];
+    [enc dispatchThreads:MTLSizeMake(65536, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  }
+  [enc endEncoding];
+  [cb commit];
+  [cb waitUntilCompleted];
+  for (int i = 0; i < 7; ++i) CHECK(((uint32_t*)out.contents)[i] == (uint32_t)sums[i]);
+  c->release(l);
+  // borrow: 2 slots fit buffers 0 to 2 (2 slots each) but not buffer 3 (slot 6): the highest run within a buffer is 4-5.
+  int s0 = c->borrow(2);
+  CHECK(s0 == 4);
+  if (s0 >= 0) c->give_back(s0, 2);
+  CHECK(c->borrow(3) == -1);  // no buffer holds 3
+  printf("metal: contiguous pool, 4 buffers, slots read through the pool buffer by GPU number; borrow within a buffer\n");
+}
+
 // The real checkpoint: experts of the first complete layer, read by the cache, equal the named tensors' bytes.
 static void test_real() {
   std::string dir = std::string(getenv("HOME")) + "/models/DeepSeek-V4.1-Flash-1214";
@@ -409,6 +479,7 @@ int main() {
     test_stress(src);
     test_sim_matches(src);
     test_metal_synth(src);
+    test_metal_contiguous(src);
     unlink(path.c_str());
     test_real();
   }
