@@ -19,7 +19,7 @@
 ## 本分支：在 Apple silicon（Metal）上运行 DeepSeek-V4.1-Flash-1214
 
 `mac-dsv41` 分支用 Metal 内核在 128 GB 的 Apple M5 Max 上运行 DeepSeek-V4.1-Flash-1214，使用官方发布的权重，不做重新量化。
-在默认的 90 GiB 内存上限下解码平均 22.2 tok/s，一台 DGX Spark 在同样 12 个样本上为 22.5 tok/s。
+在默认的 90 GiB 内存上限下解码平均 22.3 tok/s，一台 DGX Spark 在同样 12 个样本上为 22.5 tok/s。
 安装、运行、内存设置、各样本速度和尚未完成的部分见英文 README 的
 [This branch](README.md#this-branch-deepseek-v41-flash-1214-on-apple-silicon-metal) 一节。
 

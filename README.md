@@ -30,32 +30,34 @@ It is a work in progress. It produces correct text. Its average decode speed is 
 
 Decode speed in tokens per second, from `scripts/bench_suite.py` at its defaults: one sample per process,
 cold start, greedy, DSpark drafting on. Measured on an Apple M5 Max (40-core GPU, 128 GB) on 2026-12-20, at
-commit `12383f0`, under the default 90 GiB memory cap. Spark figures are upstream's chart.
+commit `4b0b8a2`, under the default 90 GiB memory cap. Spark figures are upstream's chart.
 
 | Sample | Mac, 90 GiB cap | DGX Spark |
 |---|---:|---:|
-| Code, C | 29.9 | 31.0 |
-| Code, Python | 24.9 | 26.7 |
-| Tool call, simple | 25.4 | 26.4 |
-| Tool call, parallel | 21.5 | 26.2 |
-| Tool call, multiple | 25.3 | 26.2 |
-| Airline support | 20.5 | 22.2 |
-| Chat | 21.7 | 19.3 |
-| Long document 1 (15,834-token prompt) | 18.7 | 21.3 |
-| Long writing, English | 20.1 | 18.4 |
-| Long writing, Chinese | 20.0 | 19.0 |
-| Essay, Chinese | 19.0 | 17.4 |
-| Story, English | 19.6 | 15.5 |
-| **Average of these 12** | **22.2** | **22.5** |
+| Code, C | 30.0 | 31.0 |
+| Code, Python | 25.2 | 26.7 |
+| Tool call, simple | 25.3 | 26.4 |
+| Tool call, parallel | 21.4 | 26.2 |
+| Tool call, multiple | 25.1 | 26.2 |
+| Airline support | 20.2 | 22.2 |
+| Chat | 21.5 | 19.3 |
+| Long document 1 (15,834-token prompt) | 17.8 | 21.3 |
+| Long writing, English | 21.0 | 18.4 |
+| Long writing, Chinese | 20.4 | 19.0 |
+| Essay, Chinese | 19.9 | 17.4 |
+| Story, English | 19.9 | 15.5 |
+| **Average of these 12** | **22.3** | **22.5** |
 
-- Long document 2 (a 22,435-token prompt) decodes at 19.1 tokens per second.
-- Prefill of the two long prompts is 118 tokens per second, against the Spark's 277.
+- Long document 2 (a 22,435-token prompt) decodes at 18.9 tokens per second.
+- Prefill of the two long prompts is 241 and 245 tokens per second, against the Spark's 277. The prompt pass runs
+  layer by layer, so each layer's experts are read from the SSD once per prompt, and the next layer's are read while
+  this one computes. What limits it now is GPU compute.
 - What limits decode is reading routed experts from the SSD. The expert cache is 75.6 GiB under the 90 GiB cap,
   against about 104 GiB on the Spark.
 - Under a 100 GiB cap (`STBL_MEM_CAP_GIB=100`) the average is 23.2, above the Spark's 22.5 (Code, C 31.5; Airline
   support 22.3; Long document 2 20.2). The cache is then 80.6 GiB: it is one Metal buffer, and that is the largest
   this GPU allows. macOS can start to swap at this cap when other large apps are open.
-- The speed went from 19.4 to 22.2 in these changes:
+- The speed went from 19.4 to 22.3 in these changes:
   - The expert store guesses only one layer ahead (`STBL_MAC_LOOKAHEAD`, default 1, was 3).
   - The drafter's routed experts go through the expert store, as the model's own do. This took 6.7 GiB of
     fixed memory off and gave it to the cache.
@@ -164,7 +166,7 @@ python scripts/bench_suite.py summary OUT
    25 to 35% of the layers that wait for reads. The guess writes the next layer's attention cache rows, so letting
    the layer go on needs the guess's attention to write to scratch rows of its own.
 4. Compute each missing expert as soon as its read lands, so a layer does not wait for all of its misses.
-5. Faster prefill.
+5. Faster prefill: the attention part of the prompt pass runs 16 rows per call.
 
 The Metal work builds on [Yide-Milo-Li/STBLarge-MacBook](https://github.com/Yide-Milo-Li/STBLarge-MacBook)'s
 earlier Metal port (its dispatcher and SSD expert cache design). Licence: AGPL-3.0, as upstream.
