@@ -293,8 +293,10 @@ The compute column uses the attention proxy x 2. The `attn` module's real kernel
 
 ## Not done
 
-- **The pass itself (`prefill::run`)**: steps 1 to 10 above. It needs the multi-row entry points requested below.
-  `open()` declines for now, so prompts run as forwards of 8.
+- (Done since: `prefill::run` runs layers outer and passes inner. Each layer's experts are read once per prompt, the
+  next layer's are read while this one computes, and prompts past 16,384 positions keep the candidate-block flags per
+  position. 15,834 and 22,435 tokens: about 240 tok/s, with the same tokens as the passes-outer order. See the header
+  of `stbl/mac/prefill/prefill.mm`.)
 - Sparse attention, indexer scoring and top-k, and compressor construction for many rows: only their matrix products
   were measured, as proxies. `attn` owns the math. I can write the multi-row kernels with matmul2d as described in step 6
   once `attn`'s single-row versions fix the conventions (sink, RoPE layout, FP4 KV quant).
