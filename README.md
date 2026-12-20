@@ -29,28 +29,28 @@ It is a work in progress. It produces correct text. Its average decode speed is 
 ### Speed
 
 Decode speed in tokens per second, from `scripts/bench_suite.py` at its defaults: one sample per process,
-cold start, greedy, DSpark drafting on. Measured on an Apple M5 Max (40-core GPU, 128 GB) on 2026-12-20: under the
-default 90 GiB memory cap at commit `91c509c`, under a 100 GiB cap (`STBL_MEM_CAP_GIB=100`) at `43e2be9`. Both write
+cold start, greedy, DSpark drafting on. Measured on an Apple M5 Max (40-core GPU, 128 GB): under the default 90 GiB
+memory cap at commit `0d19ffc` (2026-12-21), under a 100 GiB cap (`STBL_MEM_CAP_GIB=100`) at `43e2be9` (2026-12-20). Both write
 the same tokens. Spark figures are upstream's chart.
 
 | Sample | Mac, 90 GiB cap | Mac, 100 GiB cap | DGX Spark |
 |---|---:|---:|---:|
-| Code, C | 29.5 | 32.5 | 31.0 |
-| Code, Python | 25.4 | 28.3 | 26.7 |
-| Tool call, simple | 25.2 | 28.0 | 26.4 |
-| Tool call, parallel | 21.2 | 23.2 | 26.2 |
-| Tool call, multiple | 25.4 | 28.1 | 26.2 |
-| Airline support | 19.3 | 22.6 | 22.2 |
-| Chat | 22.9 | 24.1 | 19.3 |
-| Long document 1 (15,834-token prompt) | 18.1 | 20.5 | 21.3 |
-| Long writing, English | 21.3 | 21.0 | 18.4 |
-| Long writing, Chinese | 20.6 | 20.4 | 19.0 |
-| Essay, Chinese | 19.5 | 20.4 | 17.4 |
-| Story, English | 18.8 | 19.5 | 15.5 |
-| **Average of these 12** | **22.3** | **24.1** | **22.5** |
+| Code, C | 29.9 | 32.5 | 31.0 |
+| Code, Python | 25.8 | 28.3 | 26.7 |
+| Tool call, simple | 25.8 | 28.0 | 26.4 |
+| Tool call, parallel | 21.1 | 23.2 | 26.2 |
+| Tool call, multiple | 25.2 | 28.1 | 26.2 |
+| Airline support | 20.4 | 22.6 | 22.2 |
+| Chat | 22.8 | 24.1 | 19.3 |
+| Long document 1 (15,834-token prompt) | 18.2 | 20.5 | 21.3 |
+| Long writing, English | 21.5 | 21.0 | 18.4 |
+| Long writing, Chinese | 20.7 | 20.4 | 19.0 |
+| Essay, Chinese | 19.6 | 20.4 | 17.4 |
+| Story, English | 19.4 | 19.5 | 15.5 |
+| **Average of these 12** | **22.5** | **24.1** | **22.5** |
 
-- Long document 2 (a 22,435-token prompt) decodes at 19.7 tokens per second (21.7 under the 100 GiB cap).
-- Prefill of the two long prompts is 286 and 290 tokens per second, against the Spark's 277. The prompt pass runs
+- Long document 2 (a 22,435-token prompt) decodes at 19.9 tokens per second (21.7 under the 100 GiB cap).
+- Prefill of the two long prompts is 284 and 293 tokens per second, against the Spark's 277. The prompt pass runs
   layer by layer, so each layer's experts are read from the SSD once per prompt, and the next layer's are read while
   this one computes. Its attention runs 128 rows per call, with each row's sums in the same order as before.
 - What limits decode is reading routed experts from the SSD. The expert cache is 75.6 GiB under the 90 GiB cap and
