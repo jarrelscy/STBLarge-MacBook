@@ -459,6 +459,16 @@ Lease ExpertCache::acquire(int layer, const int* experts, int n) {
   l.layer = layer;
   return l;
 fail:
+  if (getenv("STBL_DEBUG_ACQUIRE")) {
+    int nf = 0, nr = 0, nrd = 0, np = 0, nb = 0, nfl = 0;
+    for (uint32_t q = 0; q < cfg_.slots; ++q) {
+      const Slot& x = slots_[q];
+      nf += x.st == St::Free, nr += x.st == St::Ready, nrd += x.st == St::Reading, nfl += x.st == St::Failed, np += x.pins > 0;
+      nb += !borrowed_.empty() && borrowed_[q];
+    }
+    fprintf(stderr, "acquire fail: layer %d n %d slots %u free %d ready %d reading %d failed %d pinned %d borrowed %d free_list %zu\n",
+            layer, n, cfg_.slots, nf, nr, nrd, nfl, np, nb, free_.size());
+  }
   for (int s : pre) slots_[s].pins--;
   for (int s : l.slots)
     if (s >= 0) slots_[s].pins--;
@@ -707,6 +717,20 @@ int ExpertCache::verify(uint64_t* bad, int cap) const {
     }
   }
   return checked ? n : -1;
+}
+
+std::string ExpertCache::debug_state() const {
+  std::lock_guard<std::mutex> g(mu_);
+  int rd = 0, rdg = 0, ab = 0, pn = 0;
+  for (uint32_t s = 0; s < cfg_.slots; ++s) {
+    const Slot& x = slots_[s];
+    if (x.st == St::Reading) ++rd, rdg += !x.demand, ab += x.abandoned;
+    pn += x.pins > 0;
+  }
+  char b[256];
+  snprintf(b, sizeof b, "demand_q %zu guess_q %zu inflight %d guess_inflight %d guessed %zu reading %d (not demand %d, abandoned %d) pinned %d hold %d",
+           demand_q_.size(), guess_q_.size(), (int)inflight_, (int)guess_inflight_, guessed_.size(), rd, rdg, ab, pn, (int)hold_);
+  return b;
 }
 
 void ExpertCache::reset_stats() {

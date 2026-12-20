@@ -163,6 +163,7 @@ class ExpertCache {
   // A debug check: every landed slot's bytes against the source's CRC32C (when it has them); the keys of those that
   // differ into bad (up to cap); returns how many differ, or -1 when the source has no CRCs. Slow (reads every slot).
   int verify(uint64_t* bad, int cap) const;
+  std::string debug_state() const;  // queue lengths, reads in flight, guesses, slots reading (debugging)
   const CacheConfig& config() const { return cfg_; }
 
  private:

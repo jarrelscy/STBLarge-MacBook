@@ -255,6 +255,11 @@ void prefetch(Store* x, int group, const int32_t* ids, int n) {
   x->cache->prefetch(group, ids, std::min(n, kMaxGuess));
 }
 
+int prefetch_all(Store* x, int group, const int32_t* ids, int n) {
+  if (!x || group < 0 || group >= x->groups || n <= 0) return 0;
+  return x->cache->prefetch(group, ids, n);
+}
+
 void release(Store* x, int group) {
   if (group < 0 || group >= x->groups) return;
   x->cache->release(x->leases[group]);
@@ -270,6 +275,8 @@ int64_t borrow(Store* x, size_t bytes) {
   x->borrow_s0 = s0, x->borrow_m = m;
   return (int64_t)s0 * kSlotBytes;
 }
+
+std::string debug_state(const Store* x) { return x ? x->cache->debug_state() : std::string(); }
 
 void give_back(Store* x) {
   if (!x || x->borrow_s0 < 0) return;

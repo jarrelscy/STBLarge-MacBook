@@ -49,6 +49,8 @@ void release(Store *x, int group);
 // Reads the listed experts of `group` ahead (guesses: demand reads go first; a guess not routed when its group is acquired
 // is cancelled). The engine's stall-time guess of the next layer uses it.
 void prefetch(Store* x, int group, const int32_t* ids, int n);
+// prefetch without the kMaxGuess cap (the prompt pass's guesses of a whole layer); returns the reads started
+int prefetch_all(Store *x, int group, const int32_t *ids, int n);
 
 // Lookahead (STBL_MAC_LOOKAHEAD = D, default 1 = off; 0 also means off): besides r.guess (layer il + 1, from block::guess on layer il's FFN
 // input), the engine also runs block::guess for layers il + 2 .. il + D on the same input, each into
@@ -78,6 +80,7 @@ int pin_ahead(Store *x, int group, const int32_t *ids, int n);
 // they start, or -1; give_back(x) returns them (once the GPU is done with them). One borrow at a time.
 int64_t borrow(Store *x, size_t bytes);
 void give_back(Store *x);
+std::string debug_state(const Store *x);
 void stats(const Store *x, uint64_t *hits, uint64_t *misses);
 int keys(const Store *x, uint64_t *keys, int cap);  // layer << 32 | expert, the most used first
 int warm(Store *x, const uint64_t *keys, int n);    // reads listed experts into free slots (never evicts)

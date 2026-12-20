@@ -122,6 +122,7 @@ struct AttnModule {
     id<MTLBuffer> apart, aden;  // attention: [rows][4][heads][head_dim] partial sums, [rows][heads] denominators  // top-k: [rows][65536] histogram (kept zero), [rows][2] threshold, chunk counts
     size_t sstride, kstride, lmax, cstride;
     size_t resident = 0;
+    AttnGemm gemm;  // attn_set_gemm
 };
 
 static id<MTLBuffer> mk(AttnModule *m, size_t bytes) {
@@ -253,6 +254,8 @@ AttnModule *attn_create(id<MTLDevice> dev, const AttnConfig &c, int max_ctx) {
 
 void attn_destroy(AttnModule *m) { delete m; }
 
+void attn_set_gemm(AttnModule *m, AttnGemm g) { m->gemm = std::move(g); }
+
 void attn_set_rows(AttnModule *m, int rows) {
     if (rows == m->c.max_rows) return;
     if (rows < 1 || m->c.window + rows > kRing) throw std::runtime_error("attn: rows");
@@ -323,6 +326,7 @@ void attn_linear(AttnModule *m, id<MTLComputeCommandEncoder> e, const AttnTensor
                  int groups, AttnBuf x, size_t xstride, AttnBuf y, size_t ystride, int n, bool round_out) {
     namespace L = stbl::mac::linear;
     if (n < 1 || (n > 16 && n % 16) || k % 32) throw std::runtime_error("attn: linear shape");
+    if (n > 16 && m->gemm && m->gemm(e, w, s, rows, k, groups, x, xstride, y, ystride, n, round_out)) return;
     const L::Matrix mx = matrix(w, s, rows, k);
     if (groups > 1)
         m->lin.gemv_grouped(e, mx, rows / groups, k, L::Buf{x.buf, x.off}, (int)xstride, L::Buf{y.buf, y.off}, (int)ystride, n,
@@ -337,7 +341,8 @@ void attn_linear2(AttnModule *m, id<MTLComputeCommandEncoder> e, const AttnTenso
                   const AttnTensor &w2, const AttnTensor &s2, int rows2, int k, AttnBuf x, size_t xstride, AttnBuf y1,
                   size_t ys1, AttnBuf y2, size_t ys2, int n, bool round_out) {
     namespace L = stbl::mac::linear;
-    if (w1.buf == w2.buf && s1.buf == s2.buf && w1.dt == w2.dt && y1.buf == y2.buf) {
+    const bool hook = n > 16 && m->gemm && w1.dt == ATTN_FP8 && w2.dt == ATTN_FP8;  // the trial takes FP8 projections
+    if (!hook && w1.buf == w2.buf && s1.buf == s2.buf && w1.dt == w2.dt && y1.buf == y2.buf) {
         const L::Matrix mx[2] = {matrix(w1, s1, rows1, k), matrix(w2, s2, rows2, k)};
         const L::Buf yb[2] = {L::Buf{y1.buf, y1.off}, L::Buf{y2.buf, y2.off}};
         const int ys[2] = {(int)ys1, (int)ys2};

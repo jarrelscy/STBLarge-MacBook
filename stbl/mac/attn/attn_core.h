@@ -18,6 +18,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <vector>
 #import <Metal/Metal.h>
 
@@ -94,6 +95,13 @@ size_t attn_resident_bytes(const AttnModule *m);
 
 // The pieces, for tests and for other modules (each encodes into enc).
 struct AttnBuf { id<MTLBuffer> buf; size_t off; };
+
+// Projections of calls of more than 16 rows through another kernel (the prompt pass's matrix-unit GEMM trial,
+// STBL_MAC_PREFILL_MM): called with attn_linear's arguments; returns false to leave the projection to the linear module.
+// Not the linear module's sum order: other bits. Unset (the default): the linear module for all.
+using AttnGemm = std::function<bool(id<MTLComputeCommandEncoder> e, const AttnTensor &w, const AttnTensor &s, int rows, int k,
+                                    int groups, AttnBuf x, size_t xstride, AttnBuf y, size_t ystride, int n, bool round_out)>;
+void attn_set_gemm(AttnModule *m, AttnGemm g);
 // y[n][rows] = W x (W FP8 with scales, BF16 or F32; x already FP8-quantized for FP8 W); groups > 1: block-diagonal
 // (group g's rows read x[g * k ..]). The one place the projections go through: the linear module's GEMVs.
 void attn_linear(AttnModule *m, id<MTLComputeCommandEncoder> enc, const AttnTensor &w, const AttnTensor &s, int rows,
