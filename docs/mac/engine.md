@@ -380,9 +380,12 @@ ref: `scripts/bench_suite.py` defaults `--lib` to `stbl/libstbl.so`; on macOS it
 per position, 5; 0 none), `STBL_MEM_CAP_GIB` (90), `STBL_CACHE_HEADROOM_GIB`, `STBL_CACHE_RESERVE_GIB`,
 `STBL_CACHE_MAX_GIB`, `STBL_MAC_COMMIT_LAYERS` (layers per command buffer, 4), `STBL_MAC_SPIN_US` (host spin before
 sleeping, 200), `STBL_MAC_STUBS` (open a build with stub modules), `STBL_MAC_SPEC` (the stall-time guess's experts per
-position, 7; 0 off), `STBL_MAC_SPEC_LAZY` (1: the guess is committed only if the layer's reads are still going when the
+position, 6; 0 off), `STBL_MAC_SPEC_LAZY` (1: the guess is committed only if the layer's reads are still going when the
 GPU reaches it, else dropped; see below), `STBL_MAC_PROF_OVERLAP` (1: a profile of the stalled layers' reads and
-guesses, printed at exit; it polls, so it slows the run).
+guesses, printed at exit; it polls, so it slows the run), `STBL_MAC_GUESS_STATS` (1: per guess source, at exit: guesses
+routed or not, and what of each was read when its layer resolved; and per index in the guess list),
+`STBL_MAC_GUESS_LOG` (a path: every guess list, "<forward> <group> <source> <ids>", source 1 the router guess, 2 the
+stall-time guess; read with `STBL_MAC_ROUTE_LOG` for offline study).
 
 **The stall-time guess and the layer's reads** (`STBL_MAC_PROF_OVERLAP`, 512 tokens, drafting on, 2026-12-20). The guess
 of layer il + 1 starts on the GPU only after layer il's shared and cached experts (P(il)), on average 0.5 ms after the

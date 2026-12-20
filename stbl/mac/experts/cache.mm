@@ -73,6 +73,7 @@ std::unique_ptr<ExpertCache> ExpertCache::create(const CacheConfig& cfg, const E
     return nullptr;
   }
   std::unique_ptr<ExpertCache> c(new ExpertCache(cfg, src));
+  c->gstats_on_ = getenv("STBL_MAC_GUESS_STATS") && atoi(getenv("STBL_MAC_GUESS_STATS"));
   c->slots_per_buf_ = (uint32_t)std::min<uint64_t>(cfg.slots, cfg.max_buffer_bytes / kSlotBytes);
   id<MTLDevice> dev = nil;
   if (cfg.allocate_metal) {
@@ -130,6 +131,27 @@ std::unique_ptr<ExpertCache> ExpertCache::create(const CacheConfig& cfg, const E
 }
 
 ExpertCache::~ExpertCache() {
+  if (gstats_on_) {
+    const char* nm[4] = {"demand", "router guess", "stall-time guess", "lookahead"};
+    for (int i = 1; i < 4; ++i) {
+      const GStat& g = gs_[i];
+      if (!g.issued) continue;
+      fprintf(stderr,
+              "guess stats: %s: issued %llu (%.1f GB) | routed: landed %llu, reading %llu (%.1f GB read by then) | not "
+              "routed: landed %llu (%.1f GB), reading %llu (%.1f GB read), cancelled %llu; %.1f GB never read; %llu of "
+              "them dropped by a later guess\n",
+              nm[i], (unsigned long long)g.issued, g.issued_b / 1e9, (unsigned long long)g.hit, (unsigned long long)g.late,
+              g.late_b / 1e9, (unsigned long long)g.drop_ready, g.drop_ready_b / 1e9, (unsigned long long)g.drop_reading,
+              g.drop_reading_b / 1e9, (unsigned long long)g.drop_cancel, g.drop_saved_b / 1e9,
+              (unsigned long long)g.replaced);
+      fprintf(stderr, "guess stats: %s by list index: issued/routed/GB read not routed:", nm[i]);
+      for (int r = 0; r < 32; ++r)
+        if (rs_[i][r].issued)
+          fprintf(stderr, " %d:%llu/%llu/%.1f", r, (unsigned long long)rs_[i][r].issued,
+                  (unsigned long long)rs_[i][r].routed, rs_[i][r].wasted_b / 1e9);
+      fputc('\n', stderr);
+    }
+  }
   {
     std::lock_guard<std::mutex> g(mu_);
     stop_ = true;
@@ -251,6 +273,9 @@ bool ExpertCache::start_read_locked(int s, int k, bool demand) {
   Slot& x = slots_[s];
   x.key = k;
   x.st = St::Reading;
+  x.claimed_bytes = 0, x.total_bytes = 0;
+  for (auto& p : pieces) x.total_bytes += p.len;
+  x.src = 0;
   x.guess = !demand;
   x.abandoned = false;
   x.demand = demand;
@@ -278,6 +303,20 @@ void ExpertCache::promote_locked(int s) {
   for (int i = 0; i < x.n_pieces; ++i)
     if (!x.pieces[i].claimed) demand_q_.push_back({s, x.gen, i});
   cv_readers_.notify_all();
+}
+
+void ExpertCache::gstat_drop_locked(int s, bool replaced) {
+  Slot& x = slots_[s];
+  GStat& g = gs_[x.src & 3];
+  if (replaced) ++g.replaced;
+  rs_[x.src & 3][x.rank & 31].wasted_b += x.st == St::Ready ? x.total_bytes : x.claimed_bytes;
+  if (x.st == St::Ready) {
+    ++g.drop_ready, g.drop_ready_b += x.total_bytes;
+  } else if (x.st == St::Reading) {
+    if (x.claimed_bytes) ++g.drop_reading;
+    else ++g.drop_cancel;
+    g.drop_reading_b += x.claimed_bytes, g.drop_saved_b += x.total_bytes - x.claimed_bytes;
+  }
 }
 
 void ExpertCache::drop_guess_locked(int s) {
@@ -346,6 +385,7 @@ void ExpertCache::reader_main() {
     if (x.gen != j.gen || x.st != St::Reading || x.pieces[j.piece].claimed) continue;
     x.pieces[j.piece].claimed = 1;
     Extent e = x.pieces[j.piece].e;
+    x.claimed_bytes += e.len;
     const uint64_t need = x.pieces[j.piece].need;
     uint8_t* dst = slot_data(j.slot) + e.dst;
     int fd = src_->fd(e.file);
@@ -393,7 +433,7 @@ void ExpertCache::reader_main() {
   }
 }
 
-int ExpertCache::prefetch(int layer, const int* experts, int n) {
+int ExpertCache::prefetch(int layer, const int* experts, int n, int src) {
   std::lock_guard<std::mutex> g(mu_);
   // Replace this layer's earlier, unrouted guesses that are not guessed again.
   std::vector<int> old;
@@ -402,7 +442,10 @@ int ExpertCache::prefetch(int layer, const int* experts, int n) {
   for (int s : old) {
     bool again = false;
     for (int i = 0; i < n; ++i) again = again || key(layer, experts[i]) == slots_[s].key;
-    if (!again) drop_guess_locked(s);
+    if (!again) {
+      if (gstats_on_) gstat_drop_locked(s, true);
+      drop_guess_locked(s);
+    }
   }
   int issued = 0;
   for (int i = 0; i < n; ++i) {
@@ -416,6 +459,10 @@ int ExpertCache::prefetch(int layer, const int* experts, int n) {
       continue;
     }
     slots_[s].last_use = tick_;
+    slots_[s].src = src;
+    slots_[s].rank = i;
+    rs_[src & 3][i & 31].issued++;
+    gs_[src & 3].issued++, gs_[src & 3].issued_b += slots_[s].total_bytes;
     guessed_.push_back(s);
     ++st_.guesses;
     ++issued;
@@ -454,6 +501,8 @@ Lease ExpertCache::acquire(int layer, const int* experts, int n) {
         ++st_.hits;
         if (slots_[s].guess) {
           ++st_.guess_hits;
+          gs_[slots_[s].src & 3].hit++;
+          rs_[slots_[s].src & 3][slots_[s].rank & 31].routed++;
           slots_[s].guess = false;
           guessed_.erase(std::find(guessed_.begin(), guessed_.end(), s));
         }
@@ -461,6 +510,8 @@ Lease ExpertCache::acquire(int layer, const int* experts, int n) {
         ++st_.misses;
         if (slots_[s].guess) {
           ++st_.guess_late;
+          gs_[slots_[s].src & 3].late++, gs_[slots_[s].src & 3].late_b += slots_[s].claimed_bytes;
+          rs_[slots_[s].src & 3][slots_[s].rank & 31].routed++;
           slots_[s].guess = false;
           guessed_.erase(std::find(guessed_.begin(), guessed_.end(), s));
         }
@@ -484,7 +535,10 @@ Lease ExpertCache::acquire(int layer, const int* experts, int n) {
     std::vector<int> old;
     for (int s : guessed_)
       if (slots_[s].key / cfg_.max_experts == layer) old.push_back(s);
-    for (int s : old) drop_guess_locked(s);
+    for (int s : old) {
+      if (gstats_on_) gstat_drop_locked(s, false);
+      drop_guess_locked(s);
+    }
   }
   for (int s : pre) slots_[s].pins--;
   l.layer = layer;
