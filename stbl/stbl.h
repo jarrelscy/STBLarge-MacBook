@@ -23,6 +23,11 @@ int stbl_step_n(stbl_model *m, const int *tokens, int n, float *logits, int *nex
 // The next n positions at once (any n): unless STBL_PREFILL_LAYERWISE=0 at open, layer by layer for n >= STBL_PF_MIN (prefill.cuh),
 // bit for bit as stbl_step_n in chunks of 8; else through stbl_step_n. Writes the last position's logits when logits != NULL;
 // returns the greedy token after it, or -1. Afterwards stbl_rollback has nothing to drop.
+// The Mac engine (docs/mac/engine.md, "Bits"): NOT bit for bit stbl_step_n in chunks of 8 (a pass of n >= 64 sums in
+// another FP32 order; under 64, forwards of 8 with the earlier, row-count dependent kernels), so how a prompt is cut into
+// stbl_prefill calls changes the bits (the tokens only at near ties; a cut at 4096, a whole pass, measured not to). What holds: the
+// same calls from the same state give the same bits (any run, any process, cold or warm expert cache), and a state saved
+// and loaded goes on as it would have.
 int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits);
 // The Mac engine only, any thread: on != 0 makes a running (or later) stbl_prefill stop at its next layer pass with -1 and
 // stbl_error "cancelled", the sequence half written (stbl_reset or stbl_state_load next); on = 0 clears it.
@@ -95,6 +100,12 @@ int stbl_cache_free_slots(const stbl_model *m);
 // The Mac engine only (a debug check, between forwards): {expert cache slots pinned, slots reading, expert store groups holding a
 // lease, Engram tickets held, a draft round open, the sequence half written, pos}; returns 7.
 int stbl_mac_idle(const stbl_model *m, int64_t *out, int n);
+// The Mac engine only, tests: the n-th expert read (kind 0, a forward's) or Engram row read (kind 1) from now fails as a
+// short read would (n 0: off). The forward that needed it fails; its pins and Engram slot are given back at once.
+int stbl_mac_fault(stbl_model *m, int kind, int n);
+// The Mac engine only, tests: every cached expert against the checkpoint's CRC32C; the differing ones (layer << 32 | expert)
+// into bad, up to cap; returns how many differ, -1 without CRCs. Slow (reads every slot): between forwards only.
+int stbl_mac_verify_experts(const stbl_model *m, uint64_t *bad, int cap);
 // STBL_SLOT_POOLS (default 1 when the expert groups' experts differ in size): the expert cache's pools, smallest slots first,
 // five numbers each into out (up to cap / 5 pools): slot bytes, expert bytes, slots, experts cached, reads into it (misses and
 // prefetches). Returns the pools (0: one slot size).

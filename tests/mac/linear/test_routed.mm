@@ -143,6 +143,25 @@ int main() {
                      bad, n * topk, touched, jobs_seen.size(), bigjobs, maxcols);
             report(nm, bad == 0 && touched == 0, det);
         }
+        {
+            // misses the host never resolved (slot -1 from the GPU lookup: the layers a failed forward's drain runs): pass 1
+            // must write nothing. Grouped by slot they were one job of 48 columns, past a job's 16, whose writes went far
+            // outside the tables and the output (into the expert pool, in the engine).
+            const int n = 8, topk = 6;
+            Buf w = d.buf(8 * KT * 4), hit = d.buf(8 * KT * 4), slot = d.buf(8 * KT * 4), xn = d.buf((size_t)8 * D * 4),
+                out = d.buf((size_t)8 * KT * D * 4);
+            for (int i = 0; i < 8 * KT; i++) d.ptr<float>(w)[i] = 0.1f, d.ptr<int>(hit)[i] = 0, d.ptr<int>(slot)[i] = -1;
+            for (size_t i = 0; i < (size_t)8 * D; i++) d.ptr<float>(xn)[i] = 0.5f;
+            const uint32_t sentinel = 0x7fc12345u;
+            for (size_t i = 0; i < (size_t)8 * KT * D; i++) d.ptr<uint32_t>(out)[i] = sentinel;
+            d.run([&](id<MTLComputeCommandEncoder> e) {
+                stbl::mac::linear::routed_encode(e, D, I, limit, KT, pool.buf, eb, topk, xn.buf, out.buf, n, w.buf, hit.buf, slot.buf, 1);
+            });
+            int touched = 0;
+            for (size_t i = 0; i < (size_t)8 * KT * D; i++) touched += d.ptr<uint32_t>(out)[i] != sentinel;
+            report("routed_encode: 8 pos x top6 unresolved misses (slot -1), pass 1", touched == 0,
+                   std::to_string(touched) + " values written (none expected)");
+        }
         printf("\n%s: %d failed\n", g_fail ? "FAIL" : "OK", g_fail);
         return g_fail ? 1 : 0;
     }

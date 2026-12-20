@@ -42,7 +42,9 @@ saved to host memory (stbl_state_save) and the least recently used are dropped w
 --session-budget-gib (with --session-disk-gib G, by default 16: their states go to disk in --state-dir instead, up to G GiB,
 and are read back when the conversation goes on; 0, and with --parallel N: dropped). Prefix reuse: a new conversation whose first message is a system message (with its tools) restores a
 saved state of exactly that prefix (made the first time it is seen, kept across restarts in --state-dir), so only the rest is
-prefilled; the state after a prefix is bit for bit the same as when prefilling the whole prompt, so is the output. A saved
+prefilled; the state after a prefix is bit for bit the same as when prefilling the whole prompt, so is the output (the CUDA
+engine; the Mac engine's prefill depends on how the prompt is cut, docs/mac/engine.md "Bits": there a prefix hit gives what
+the request that made the snapshot gave, and may differ at near ties from the same prompt with no snapshot). A saved
 state belongs to its engine build, its checkpoint's weights and config, and the engine switches (STBL_* variables) it was made
 with; the snapshots another build of the same model and switches saved, which this build cannot load, are removed at start
 with a line (--keep-old-prefixes: kept), and so is a snapshot of this build that does not match its checksum.
@@ -912,7 +914,8 @@ class Engine:
         """Prefill ids; the greedy token after them (the last position's logits in self.logits when the output head is not
         screened, or when logits is true). In a turn that can be stopped (pf_alive set, chunk_s > 0) a long prompt goes in
         pieces, alive() asked before each: stbl_prefill is bit for bit stbl_step_n in chunks of 8 (stbl.h), so any split
-        gives the same state and the same last logits. A piece is about chunk_s seconds at the rate measured on the
+        gives the same state and the same last logits (the CUDA engine; on the Mac the pieces may change the bits at near
+        ties, and stbl_cancel makes the pieces unnecessary). A piece is about chunk_s seconds at the rate measured on the
         pieces before it (the first one, with no rate yet, PF_PROBE tokens); PrefillStopped when alive() says no."""
         full = logits or not self.screen
         if self.pf_alive is None or self.chunk_s <= 0 or (self.chunk_streams_only and not self.pf_stream):
@@ -1298,7 +1301,8 @@ class Engine:
         marks (--message-checkpoints): cuts in the tokens fed (message boundaries) where the state is saved as one of sess's
         message checkpoints, the prefill going on from there (as with ckpt_at).
         ckpt_at (0 < ckpt_at < the tokens fed): the first ckpt_at tokens fed are prefilled, the state saved as sess's checkpoint,
-        then the rest (the same sequence: the engine's prefill is bit for bit the same split or not).
+        then the rest (the same sequence: the engine's prefill is bit for bit the same split or not; on the Mac not bit for bit,
+        so a conversation resumed at its checkpoint and the same prompt sent fresh may differ at near ties).
         ch: a Choice picks each token from the full logits (sampling); None: greedy, the engine's own tokens.
         alive: called before each verify forward, and between the pieces of a long prefill (Engine.prefill); False (the client
         left) ends the turn there, as a cut turn (in the prefill: prefill_stopped).
@@ -3182,7 +3186,8 @@ def main(prepare=None):
     ap.add_argument("--ctx", type=int, default=65536)
     ap.add_argument("--prefill", choices=["exact", "fast"], help="how a prompt's dense layers are computed: exact, bit for "
                     "bit the decode path (the default); fast, tensor-core GEMMs, 1.3 times as fast on long prompts and not bit for bit "
-                    "(STBL_PF_FAST=2). Without it, STBL_PF_FAST in the environment decides")
+                    "(STBL_PF_FAST=2). Without it, STBL_PF_FAST in the environment decides. The CUDA engine's: the Mac engine has one prompt "
+                    "path, not bit for bit the decode path (docs/mac/engine.md \"Bits\") and ignores this")
     ap.add_argument("--headroom", type=float,
                     help="GiB of memory left free when sizing the expert cache, in place of the engine's own headroom (--reserve adds to it)")
     ap.add_argument("--cache-max-gib", type=float, help="upper bound of the expert cache")

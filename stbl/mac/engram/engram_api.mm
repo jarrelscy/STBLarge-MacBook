@@ -149,6 +149,16 @@ void apply(Engram *e, Step &s, int il, const Acts &acts, int n) {
     e->r->encode(step_encoder(s), e->ticket, e->layer_of[il], acts.h, 0);
 }
 
+void abandon(Engram *e) {
+    if (!e || !e->ticket) return;
+    const uint64_t t = e->ticket;
+    e->ticket = 0;
+    try {
+        e->r->release(t);
+    } catch (...) {  // (its failed read: the forward that began it has failed on it)
+    }
+}
+
 void rollback(Engram *e, int pos) { e->r->reader().truncate(pos); }
 
 void reset(Engram *e) { e->r->reader().truncate(0); }

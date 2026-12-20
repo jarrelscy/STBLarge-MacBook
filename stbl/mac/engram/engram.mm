@@ -132,7 +132,12 @@ void Runner::fill(uint64_t t, const int32_t *tokens, int64_t pos0, const uint8_t
 
 uint64_t Runner::prepare(const int32_t *tokens, int64_t pos0, int n, const uint8_t *dead) {
     const uint64_t t = reserve(n);
-    fill(t, tokens, pos0, dead);
+    try {
+        fill(t, tokens, pos0, dead);
+    } catch (...) {  // (a token out of range, positions past the history: no read started) the slot is free again
+        release(t);
+        throw;
+    }
     return t;
 }
 

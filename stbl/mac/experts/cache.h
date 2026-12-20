@@ -160,6 +160,9 @@ class ExpertCache {
   void reset_stats();
   // Slots pinned by a lease, slots reading (a debug check: between forwards no slot is pinned).
   void pin_counts(int* pinned, int* reading) const;
+  // A debug check: every landed slot's bytes against the source's CRC32C (when it has them); the keys of those that
+  // differ into bad (up to cap); returns how many differ, or -1 when the source has no CRCs. Slow (reads every slot).
+  int verify(uint64_t* bad, int cap) const;
   const CacheConfig& config() const { return cfg_; }
 
  private:
