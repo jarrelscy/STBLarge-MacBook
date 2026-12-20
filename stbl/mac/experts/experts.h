@@ -32,6 +32,8 @@ size_t expert_bytes(const Store *x, int group);  // the slot stride: slot s star
 // slot numbers the store gives, r.slot and its device table, are GPU numbers); an encoder whose kernels read slots calls
 // use_reach(e, pool) (core/mac_ctx.h), which makes the others resident for it.
 id<MTLBuffer> pool(const Store *x);
+int pool_buffers(const Store *x);                     // every buffer the slots live in
+id<MTLBuffer> pool_buffer(const Store *x, int i);
 
 // GPU: for the n positions, r.ids -> r.slot (the slot, or -1) and r.hit (1/0) through the device slot table, and
 // r.miss = {count, distinct missing ids by position then rank}. One thread; encodes into step_encoder(s).
@@ -53,6 +55,8 @@ void release(Store *x, int group);
 // Reads the listed experts of `group` ahead (guesses: demand reads go first; a guess not routed when its group is acquired
 // is cancelled). The engine's stall-time guess of the next layer uses it.
 void prefetch(Store* x, int group, const int32_t* ids, int n);
+// prefetch without the kMaxGuess cap (the prompt pass's guesses of a whole layer); returns the reads started
+int prefetch_all(Store *x, int group, const int32_t *ids, int n);
 
 // Lookahead (STBL_MAC_LOOKAHEAD = D, default 1 = off; 0 also means off): besides r.guess (layer il + 1, from block::guess on layer il's FFN
 // input), the engine also runs block::guess for layers il + 2 .. il + D on the same input, each into
@@ -83,6 +87,7 @@ int pin_ahead(Store *x, int group, const int32_t *ids, int n);
 // borrow at a time.
 int64_t borrow(Store *x, size_t bytes, id<MTLBuffer> *buf);
 void give_back(Store *x);
+std::string debug_state(const Store *x);
 void stats(const Store *x, uint64_t *hits, uint64_t *misses);
 int keys(const Store *x, uint64_t *keys, int cap);  // layer << 32 | expert, the most used first
 int warm(Store *x, const uint64_t *keys, int n);    // reads listed experts into free slots (never evicts)

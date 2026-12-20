@@ -376,7 +376,9 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                 step_wait(s);
                 for (int il = 0; il < layers; il++) experts::release(x, il);
                 if (borrowed) experts::give_back(x);
+                if (getenv("STBL_DEBUG_ACQUIRE")) fprintf(stderr, "prefill debug: end: %s\n", experts::debug_state(x).c_str());
                 try {
+                    attn_set_gemm(am, nullptr);
                     attn_set_rows(am, kRows);  // the decode's scratch back
                 } catch (...) {
                 }
@@ -389,6 +391,27 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
             Step s0 = step_begin(cx);  // nothing in flight uses the attention's scratch
             step_wait(s0);
             attn_set_rows(am, arows);
+        }
+        // Trial, off by default (STBL_MAC_PREFILL_MM=1): the attention's FP8 projections on the matrix units (pf_gemm,
+        // inputs in BF16: exact for FP8-quantized values). Another sum order than the linear module's: other bits.
+        static const bool mm_trial = env_long("STBL_MAC_PREFILL_MM", 0) != 0;
+        if (mm_trial) {
+            const size_t xb_bytes = (size_t)arows * ac.heads * ac.head_dim * 2;  // the widest input: o, heads x head_dim
+            id<MTLBuffer> xb = ctx_alloc(cx, xb_bytes);
+            Prefill *pp = p;
+            attn_set_gemm(am, [pp, xb, xb_bytes](id<MTLComputeCommandEncoder> e, const AttnTensor &w, const AttnTensor &sc, int rows, int k,
+                                                 int groups, AttnBuf x, size_t xstride, AttnBuf y, size_t ystride, int n, bool round_out) {
+                if (w.dt != ATTN_FP8 || xstride != (size_t)k * groups || (size_t)n * xstride * 2 > xb_bytes) return false;
+                convert(pp, e, "pf_f32_to_bf16", x.buf, x.off, xb, 0, (uint32_t)((size_t)n * xstride));
+                barrier(e);
+                PfGemm g;
+                g.x = PB(xb), g.w = PfBuf{w.buf, w.off}, g.scale = PfBuf{sc.buf, sc.off}, g.y = PfBuf{y.buf, y.off};
+                g.M = n, g.K = k, g.N = rows / groups, g.groups = groups, g.x_gk = k, g.y_gn = rows / groups;
+                g.ldx = (int)xstride, g.ldy = (int)ystride, g.round_out = round_out;
+                pf_gemm(pp->k, e, g);
+                barrier(e);
+                return true;
+            });
         }
         int64_t h_off = -1;
         id<MTLBuffer> h_buf = nil;
@@ -404,6 +427,15 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
         // layers' experts pinned at once; a smaller cache keeps the old protocol (pins per pass, no read-ahead).
         const bool persist = experts::slots(md.experts) - (h_off >= 0 ? borrow_slots : 0) >= 3 * E + 64;
         const bool ahead = persist && n >= p->ahead_min;
+        // Shorter prompts route only part of a layer's experts (685 tokens: about 250 of 384), so reading all of the next
+        // layer's ahead wastes the SSD (and its unrouted pins filled the cache). Instead the next layer's router on this
+        // layer's FFN input guesses them (decode's router-based prediction, over all the prompt's rows): read as
+        // cancellable guesses behind this layer's own reads, while this layer's experts and the next layer's dense part
+        // compute. Only what is cached changes, never a value (STBL_MAC_PREFILL_GUESS=0: off).
+        static const bool guess_env = env_long("STBL_MAC_PREFILL_GUESS", 1) != 0;
+        const bool guess_ahead = guess_env && !ahead;
+        id<MTLBuffer> gids = guess_ahead ? ctx_alloc(cx, (size_t)Pmax * K * 4) : nil, gw = guess_ahead ? ctx_alloc(cx, (size_t)Pmax * K * 4) : nil;
+        std::vector<int32_t> guess_list;
         std::vector<int32_t> all_ids(E);
         for (int i = 0; i < E; i++) all_ids[i] = i;
         if (ahead) experts::pin_ahead(md.experts, 0, all_ids.data(), E);
@@ -528,6 +560,9 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                                  BB(b.front_scr), r);
                     blk_router(p->bk, e, BB(b.XN, (size_t)j0 * D * 4), BB(l.gate), BB(l.bias), BB(b.scores), BB(b.IDS, (size_t)j0 * K * 4),
                                BB(b.W, (size_t)j0 * K * 4), r, K);
+                    if (guess_ahead && il + 1 < c.layers)
+                        blk_router(p->bk, e, BB(b.XN, (size_t)j0 * D * 4), BB(p->L[il + 1].gate), BB(p->L[il + 1].bias), BB(b.scores),
+                                   BB(gids, (size_t)j0 * K * 4), BB(gw, (size_t)j0 * K * 4), r, K);
                 }
                 cut(3);
                 // the shared expert over the pass
@@ -621,7 +656,26 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                     }
                     p->rr.group = il;
                     const int pend = experts::resolve(md.experts, rows, p->rr);
+                    if (getenv("STBL_DEBUG_ACQUIRE")) {
+                        int64_t st3[3];
+                        experts::idle(md.experts, st3);
+                        fprintf(stderr, "prefill debug: layer %d pass %d experts %d pend %d pinned %lld reading %lld\n", il, q0p, g1 - g0, pend,
+                                (long long)st3[0], (long long)st3[1]);
+                    }
                     if (pend < 0) throw std::runtime_error("prefill: the expert cache could not pin the layer's experts");
+                    if (guess_ahead && il + 1 < c.layers && g0 == 0 && q0p + P >= n) {  // the next layer's guesses, most routed first
+                        std::vector<int> cnt_e(E, 0);
+                        const int32_t *gi = buf_as<int32_t>(gids);
+                        for (int i = 0; i < P * K; i++)
+                            if (gi[i] >= 0 && gi[i] < E) cnt_e[gi[i]]++;
+                        guess_list.clear();
+                        for (int x = 0; x < E; x++)
+                            if (cnt_e[x]) guess_list.push_back(x);
+                        std::stable_sort(guess_list.begin(), guess_list.end(), [&](int a2, int b2) { return cnt_e[a2] > cnt_e[b2]; });
+                        const int started = experts::prefetch_all(md.experts, il + 1, guess_list.data(), (int)guess_list.size());
+                        if (getenv("STBL_DEBUG_ACQUIRE"))
+                            fprintf(stderr, "prefill debug: layer %d guesses %zu started %d\n", il + 1, guess_list.size(), started);
+                    }
                     if (keep_hot) {  // the prompt's later passes weigh more (decode uses what the recent text used): a pass ending d
                         // positions before the prompt's end counts exp(-d / 1024) (STBL_PROMPT_RECENT; 0: all alike). Layers outer,
                         // the cache otherwise kept the whole prompt's experts alike, and decode after 15.8K / 22K-token prompts

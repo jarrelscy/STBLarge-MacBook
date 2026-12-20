@@ -476,6 +476,8 @@ def run(out_path, name, bench, lib_path, tokens=0):
                 sys.exit("stbl: no top logits after a screened prefill")
             buf = buf[:k]
         fed.append(feed)
+        if os.environ.get("SUITE_DUMP_LOGITS") and not screen:  # the last prompt position's logits, per turn (comparisons)
+            np.save(f"{out_path}/{name}.t{t}.logits.npy", np.asarray(buf[-1], np.float32))
         out, tops = [nx[-1]], [top(buf[-1])]
         c1, h1 = counters(), hstats(0)
         if t == 0:

@@ -196,6 +196,8 @@ void close(Store* x) {
 int slots(const Store* x) { return (int)x->cache->config().slots; }
 int free_slots(const Store* x) { return x->cache->free_slots(); }
 size_t expert_bytes(const Store*, int) { return kSlotBytes; }
+int pool_buffers(const Store* x) { return x->cache->buffer_count(); }
+id<MTLBuffer> pool_buffer(const Store* x, int i) { return (__bridge id<MTLBuffer>)x->cache->metal_buffer(i); }
 id<MTLBuffer> pool(const Store* x) { return (__bridge id<MTLBuffer>)x->cache->metal_buffer(x->cache->pool_buffer()); }
 
 void lookup(Store* x, Step& s, int n, const Route& r) {
@@ -284,6 +286,11 @@ void prefetch(Store* x, int group, const int32_t* ids, int n) {
   }
 }
 
+int prefetch_all(Store* x, int group, const int32_t* ids, int n) {
+  if (!x || group < 0 || group >= x->groups || n <= 0) return 0;
+  return x->cache->prefetch(group, ids, n);
+}
+
 void release(Store* x, int group) {
   if (group < 0 || group >= x->groups) return;
   x->cache->release(x->leases[group]);
@@ -302,6 +309,7 @@ int64_t borrow(Store* x, size_t bytes, id<MTLBuffer>* buf) {
   return (int64_t)r.offset;
 }
 
+std::string debug_state(const Store* x) { return x ? x->cache->debug_state() : std::string(); }
 
 void give_back(Store* x) {
   if (!x || x->borrow_s0 < 0) return;
