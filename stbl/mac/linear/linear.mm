@@ -134,7 +134,7 @@ id<MTLComputePipelineState> Linear::pipeline(const char *kind, Fmt fmt, int g, i
     const bool mma = strcmp(kind, "mma") == 0 || strcmp(kind, "gumma") == 0;
     const bool xmma = strcmp(kind, "xmma") == 0 || strcmp(kind, "guxmma") == 0;  // g: G (lanes 32 / G), rs: NSG / KS
     if (wide) snprintf(name, sizeof name, "lin_wide_%s_r%d_t%d", fmt_name(fmt), rs, nc);
-    else if (xmma) snprintf(name, sizeof name, "lin_%s_%s_l%d_s%d_t%d", kind, fmt_name(fmt), 32 / g, rs, nc);
+    else if (xmma) snprintf(name, sizeof name, "lin_%s_%s_l%d_s%d_r%d", kind, fmt_name(fmt), 32 / g, rs, nc);  // nc: R row tiles
     else if (tc) snprintf(name, sizeof name, "lin_%s_m%d_s%d_k%d", kind, rs, nc, g ? g : 64);
     else if (mma) snprintf(name, sizeof name, "lin_%s_%s_r%d_t%d", kind, fmt_name(fmt), rs, nc);
     else snprintf(name, sizeof name, "lin_%s_%s_g%d_r%d_c%d", kind, fmt_name(fmt), g, rs, nc);
@@ -266,9 +266,14 @@ Cfg Linear::pick(Fmt fmt, int rows, int k, int ncol, int njobs) {
         return c;
     }
     if (ncol >= 3 && ncol <= kExactCols) {  // decode's order on simdgroup matrices: NSG simdgroups split the blocks (NSG divides 32 / G)
-        // 8 simdgroups at 32 lanes, 4 at 8 (M5 Max, tests/mac/linear/bench_linear tune with LIN_TUNE_G)
+        // 8 simdgroups at 32 lanes, 4 at 8; two row tiles per simdgroup (x read once for 16 rows) for FP4 (the routed
+        // down projection), the BF16 head and wo_a from 6 columns (M5 Max, tests/mac/linear/bench_linear tune with
+        // LIN_TUNE_G)
         c.mma = 3, c.g = decode_g(fmt, k), c.rs = 1;
         c.nsg = c.g == 1 ? 8 : 4;
+        if (fmt == Fmt::FP4) c.rs = 2, c.nsg = ncol <= 4 ? 8 : 4;
+        else if ((fmt == Fmt::BF16 && (long)rows * njobs >= 65536) || (fmt == Fmt::FP8 && k == 4096 && ncol >= 6))
+            c.rs = 2, c.nsg = 8;
         while (c.nsg > 1 && ((32 / c.g) % c.nsg || c.nsg > k / 32)) c.nsg /= 2;
         return c;
     }
@@ -295,9 +300,9 @@ Cfg Linear::pick_gate_up(Fmt fmt, int ncol) {
         c.nsg = 8 / c.rs * 4;
         return c;
     }
-    if (ncol >= 3) {  // decode's order on simdgroup matrices: 8 tiles x KS k parts (FP4 4, FP8 2)
-        c.mma = 3, c.g = fmt == Fmt::FP4 ? 1 : 4, c.rs = 1;
-        c.nsg = 8 * (fmt == Fmt::FP4 ? 4 : 2);
+    if (ncol >= 3) {  // decode's order on simdgroup matrices: 2 row tiles per simdgroup, 4 tile slots x KS k parts (FP4 4, FP8 2)
+        c.mma = 3, c.g = fmt == Fmt::FP4 ? 1 : 4, c.rs = 2;
+        c.nsg = 4 * (fmt == Fmt::FP4 ? 4 : 2);
         return c;
     }
     c.mma = 0;
@@ -336,7 +341,7 @@ Cfg Linear::resolve(Fmt fmt, int rows, int k, int max_ncol, int njobs, Cfg cfg) 
 }
 
 int Linear::rows_per_threadgroup(const Cfg &c) {
-    return c.mma == 3 ? 8 : c.mma == 2 ? 64 : c.mma ? 8 * c.rs : c.nsg * c.g * c.rs;
+    return c.mma == 3 ? 8 * c.rs : c.mma == 2 ? 64 : c.mma ? 8 * c.rs : c.nsg * c.g * c.rs;
 }
 
 void Linear::encode_gemv(id<MTLComputeCommandEncoder> enc, Fmt fmt, int rows, int k, Buf wbuf, uint64_t w_base,
@@ -358,10 +363,11 @@ void Linear::encode_gemv(id<MTLComputeCommandEncoder> enc, Fmt fmt, int rows, in
         p = pipeline("tcdn", fmt, cfg.g, cfg.rs, cfg.nsg, &err);
         per_tg = 64;
     } else if (cfg.mma == 3) {  // decode's order on simdgroup matrices: NSG divides the lanes per row
-        if (cfg.nsg < 1 || cfg.nsg > 8 || (32 / cfg.g) % cfg.nsg || max_ncol > kExactCols)
+        if (cfg.nsg < 1 || cfg.nsg > 8 || (32 / cfg.g) % cfg.nsg || max_ncol > kExactCols ||
+            (cfg.rs != 1 && cfg.rs != 2))  // R row tiles (4 spills; test_rowcount covers 1 and 2)
             throw std::invalid_argument("linear::gemv: exact simdgroup-matrix config");
-        p = pipeline("xmma", fmt, cfg.g, cfg.nsg, 1, &err);
-        per_tg = 8;
+        p = pipeline("xmma", fmt, cfg.g, cfg.nsg, cfg.rs, &err);
+        per_tg = 8 * cfg.rs;
     } else if (cfg.mma) {
         if (cfg.nsg > 8 || cfg.rs > 4) throw std::invalid_argument("linear::gemv: simdgroup-matrix config");
         p = pipeline("mma", fmt, 0, cfg.rs, max_ncol > 8 ? 2 : 1, &err);
@@ -509,11 +515,11 @@ void encode_gate_up(Linear &L, id<MTLComputeCommandEncoder> enc, Fmt fmt, Buf w1
     if (!cfg.nsg) cfg.nsg = d.nsg;
     std::string err;
     id<MTLComputePipelineState> p;
-    if (cfg.mma == 3) {  // decode's order on simdgroup matrices: 8 tiles x KS k parts, KS dividing the lanes per row
-        const int ks = cfg.nsg / 8;
-        if (cfg.nsg % 8 || ks < 1 || ks > 4 || (32 / cfg.g) % ks || max_ncol > kExactCols)
+    if (cfg.mma == 3) {  // decode's order on simdgroup matrices: 8 / R tile slots x KS k parts, KS dividing the lanes
+        const int R = cfg.rs, ks = cfg.nsg * R / 8;
+        if ((R != 1 && R != 2) || cfg.nsg * R % 8 || ks < 1 || ks > 4 || (32 / cfg.g) % ks || max_ncol > kExactCols)
             throw std::invalid_argument("linear: gate_up exact simdgroup-matrix config");
-        p = L.pipeline("guxmma", fmt, cfg.g, ks, 1, &err);
+        p = L.pipeline("guxmma", fmt, cfg.g, ks, R, &err);
     } else if (cfg.mma == 2) {
         if (fmt != Fmt::FP4 || a.k % 64 || max_ncol > cfg.rs) throw std::invalid_argument("linear: gate_up matmul2d config");
         p = L.pipeline("tcgu", fmt, cfg.g, cfg.rs, cfg.nsg, &err);
@@ -603,13 +609,16 @@ void Linear::shared_gate_up(id<MTLComputeCommandEncoder> enc, const Matrix &w1, 
 
 void Linear::expert_jobs(id<MTLComputeCommandEncoder> enc, Buf w, Buf hit, Buf slot, int n, int topk, int kt, int pass,
                          uint64_t expert_bytes, int big_min, Buf jobs_small, Buf jobs_big, Buf ind, int gu_x,
-                         int dn_small, int dn_big, Buf x, Buf xq, int dim, bool quant) {
-    if (n < 1 || topk < 1 || n * topk > 256 || topk > kt || dim % 32) throw std::invalid_argument("linear::expert_jobs");
+                         int dn_small, int dn_big, Buf x, Buf xq, int dim, bool quant, int mid_min, Buf jobs_mid,
+                         int dn_mid) {
+    if (n < 1 || topk < 1 || n * topk > 256 || topk > kt || dim % 32 || (mid_min > 0 && !jobs_mid.buf))
+        throw std::invalid_argument("linear::expert_jobs");
     struct {
         uint64_t expert_bytes;
-        uint32_t n, topk, kt, pass, dim, quant, big_min, pad, gu_x, dn_small, dn_big, pad2;
+        uint32_t n, topk, kt, pass, dim, quant, big_min, mid_min, gu_x, dn_small, dn_big, dn_mid;
     } a = {expert_bytes, (uint32_t)n, (uint32_t)topk, (uint32_t)kt, (uint32_t)pass, (uint32_t)dim, quant ? 1u : 0u,
-           (uint32_t)big_min, 0, (uint32_t)gu_x, (uint32_t)dn_small, (uint32_t)dn_big, 0};
+           (uint32_t)big_min, (uint32_t)std::max(mid_min, 0), (uint32_t)gu_x, (uint32_t)dn_small, (uint32_t)dn_big,
+           (uint32_t)dn_mid};
     [enc setComputePipelineState:prep_];
     [enc setBuffer:w.buf offset:w.off atIndex:0];
     [enc setBuffer:hit.buf offset:hit.off atIndex:1];
@@ -621,6 +630,8 @@ void Linear::expert_jobs(id<MTLComputeCommandEncoder> enc, Buf w, Buf hit, Buf s
     [enc setBuffer:(x.buf ? x.buf : ind.buf) offset:(x.buf ? x.off : 0) atIndex:6];
     [enc setBuffer:(xq.buf ? xq.buf : ind.buf) offset:(xq.buf ? xq.off : 0) atIndex:7];
     [enc setBytes:&a length:sizeof a atIndex:8];
+    [enc setBuffer:(jobs_mid.buf ? jobs_mid.buf : jobs_small.buf) offset:(jobs_mid.buf ? jobs_mid.off : jobs_small.off)
+            atIndex:9];
     const int qtg = quant ? (n * dim + 255) / 256 : 0;
     [enc dispatchThreadgroups:MTLSizeMake(1 + qtg, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
@@ -662,7 +673,7 @@ bool Linear::prepare(std::string *err) {
         set_fast_mode(fast);
         for (auto &s : ks) {
             const Cfg c = pick((Fmt)s[0], s[1], s[2], nc, s[0] == (int)Fmt::FP4 ? 6 : 1);
-            if (c.mma == 3   ? !pipeline("xmma", (Fmt)s[0], c.g, c.nsg, 1, err)
+            if (c.mma == 3   ? !pipeline("xmma", (Fmt)s[0], c.g, c.nsg, c.rs, err)
                 : c.mma == 2 ? !pipeline("tcdn", (Fmt)s[0], c.g, c.rs, c.nsg, err)
                 : c.mma    ? !pipeline("mma", (Fmt)s[0], 0, c.rs, nc > 8 ? 2 : 1, err)
                            : !pipeline("gemv", (Fmt)s[0], c.g, c.rs, nc, err))
@@ -670,7 +681,7 @@ bool Linear::prepare(std::string *err) {
         }
         for (Fmt f : {Fmt::FP4, Fmt::FP8}) {
             const Cfg c = pick_gate_up(f, nc);
-            if (c.mma == 3   ? !pipeline("guxmma", f, c.g, c.nsg / 8, 1, err)
+            if (c.mma == 3   ? !pipeline("guxmma", f, c.g, c.nsg * c.rs / 8, c.rs, err)
                 : c.mma == 2 ? !pipeline("tcgu", f, c.g, c.rs, c.nsg, err)
                 : c.mma    ? !pipeline("gumma", f, 0, c.rs, nc > 8 ? 2 : 1, err)
                            : !pipeline("gate_up", f, c.g, c.rs, nc, err))

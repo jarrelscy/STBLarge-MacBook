@@ -529,59 +529,65 @@ template <> struct XW<F_F32> {
     }
 };
 
-// One simdgroup, one row tile (rows row0 .. row0 + 7) x CT column tiles, blocks s, s + NSG, ..: v[t][e] = the thread's
-// elements (row fm, columns fn + e + 8 t) of lane s's partial butterfly (levels L / 2 .. NSG added).
+// One simdgroup, R row tiles (rows row0 + 8 t .. + 7) of 8 columns, blocks s, s + NSG, ..: v[t][e] = the thread's
+// elements (row 8 t + fm, column fn + e) of lane s's partial butterfly (levels L / 2 .. NSG added). Each input fragment
+// serves the R tiles. With R > 1 one lane's tiles are live at a time (2 lanes x 4 x 2 tiles plus the R weight fragments
+// spill: 3x slower; R = 4 spills even so).
 #ifndef LIN_XMMA_P
 #define LIN_XMMA_P 4
 #endif
-template <int F, int L, int NSG, int CT>
+template <int F, int L, int NSG, int R>
 inline void rows_xmma(device const uchar *wbase, device const uchar *sbase, uint row0, uint rows, uint nblk, uint sstride,
-                      thread device const float *(&xp)[2 * CT], uint s, uint lane, thread float (&v)[CT][2]) {
+                      thread device const float *(&xp)[2], uint s, uint lane, thread float (&v)[R][2]) {
     constexpr int J = L / NSG;          // lanes l = s + NSG jj per simdgroup
-    constexpr int P = J < LIN_XMMA_P ? J : LIN_XMMA_P;  // lanes in registers at a time (P x 4 x CT tiles)
+    constexpr int PM = R == 1 ? LIN_XMMA_P : 1;
+    constexpr int P = J < PM ? J : PM;  // lanes in registers at a time (P x 4 x R tiles)
     constexpr int A = J / P;            // lane groups jj = a + A b, b < P: butterfly levels >= A within a group
     const uint q = lane / 4u;
     const uint fm = (q & 4u) + (lane / 2u) % 4u, fn = (q & 2u) * 2u + (lane % 2u) * 2u;
     const uint rowbytes = F == F_FP4 ? nblk * 16u : F == F_FP8 ? nblk * 32u : F == F_BF16 ? nblk * 64u : nblk * 128u;
-    const uint rr = min(row0 + fm, rows - 1u);
-    device const uchar *wr = wbase + (ulong)rr * rowbytes;
-    float r[A][CT][2];
+    const uint rr0 = min(row0 + fm, rows - 1u);
+    device const uchar *wr0 = wbase + (ulong)rr0 * rowbytes;
+    float r[A][R][2];
 #pragma unroll
     for (int ga = 0; ga < A; ga++) {
-        simdgroup_float8x8 acc[P][4][CT];
+        simdgroup_float8x8 acc[P][4][R];
 #pragma unroll
         for (int b = 0; b < P; b++)
 #pragma unroll
             for (int i = 0; i < 4; i++)
 #pragma unroll
-                for (int t = 0; t < CT; t++) acc[b][i][t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                for (int t = 0; t < R; t++) acc[b][i][t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         for (uint base = 0; base < nblk; base += uint(L)) {
 #pragma unroll
             for (int b = 0; b < P; b++) {
                 const uint kb = base + uint((ga + A * b) * NSG) + s;  // lane l = kb mod L = jj NSG + s
                 if (kb >= nblk) continue;  // uniform
-                float4 lo, hi;
-                XW<F>::get(wr, sbase, rr, kb, sstride, fn, lo, hi);
-                float4 xv[2 * CT];
+                const float4 x0 = *(device const float4 *)(xp[0] + kb * 32u + fm * 4u);
+                const float4 x1 = *(device const float4 *)(xp[1] + kb * 32u + fm * 4u);
+                float4 lo[R], hi[R];
 #pragma unroll
-                for (int c = 0; c < 2 * CT; c++) xv[c] = *(device const float4 *)(xp[c] + kb * 32u + fm * 4u);
+                for (int t = 0; t < R; t++) {
+                    const uint rt = min(row0 + 8u * uint(t) + fm, rows - 1u);
+                    XW<F>::get(t == 0 ? wr0 : wbase + (ulong)rt * rowbytes, sbase, t == 0 ? rr0 : rt, kb, sstride, fn, lo[t], hi[t]);
+                }
 #pragma unroll
                 for (int i = 0; i < 4; i++) {
-                    simdgroup_float8x8 a;
-                    a.thread_elements()[0] = lo[i];
-                    a.thread_elements()[1] = hi[i];
+                    simdgroup_float8x8 bm;
+                    bm.thread_elements()[0] = x0[i];
+                    bm.thread_elements()[1] = x1[i];
 #pragma unroll
-                    for (int t = 0; t < CT; t++) {
-                        simdgroup_float8x8 bm;
-                        bm.thread_elements()[0] = xv[2 * t][i];
-                        bm.thread_elements()[1] = xv[2 * t + 1][i];
+                    for (int t = 0; t < R; t++) {
+                        simdgroup_float8x8 a;
+                        a.thread_elements()[0] = lo[t][i];
+                        a.thread_elements()[1] = hi[t][i];
                         simdgroup_multiply_accumulate(acc[b][i][t], a, bm, acc[b][i][t]);
                     }
                 }
             }
         }
 #pragma unroll
-        for (int t = 0; t < CT; t++)
+        for (int t = 0; t < R; t++)
 #pragma unroll
             for (int e = 0; e < 2; e++) {
                 float u[P];
@@ -595,7 +601,7 @@ inline void rows_xmma(device const uchar *wbase, device const uchar *sbase, uint
             }
     }
 #pragma unroll
-    for (int t = 0; t < CT; t++)
+    for (int t = 0; t < R; t++)
 #pragma unroll
         for (int e = 0; e < 2; e++) {
             float u[A];
@@ -616,37 +622,36 @@ inline float xmma_finish(threadgroup const float *red, uint stride, uint i) {
     return w[0];
 }
 
-// lin_gemv in decode's order on simdgroup matrices. Grid (ceil(rows / 8), njobs); NSG simdgroups.
-template <int F, int L, int NSG, int CT>
+// lin_gemv in decode's order on simdgroup matrices. Grid (ceil(rows / 8 R), njobs); NSG simdgroups, R row tiles each.
+template <int F, int L, int NSG, int R>
 kernel void lin_gemv_xmma(device const uchar *Wb [[buffer(0)]], device const uchar *Sb [[buffer(1)]],
                           device const float *X [[buffer(2)]], device float *Y [[buffer(3)]],
                           constant GemvArgs &a [[buffer(4)]], device const LinJob *jobs [[buffer(5)]],
                           uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                           uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float red[NSG][64 * CT];  // [s][row fm * 8 CT + column]
+    threadgroup float red[NSG][64 * R];  // [s][(tile 8 + row fm) * 8 + column]
     device const LinJob &j = jobs[tg.y];
     const uint ncol = j.ncol;
     if (ncol == 0) return;
     const uint q = lane / 4u;
     const uint fm = (q & 4u) + (lane / 2u) % 4u, fn = (q & 2u) * 2u + (lane % 2u) * 2u;
-    device const float *xp[2 * CT];
-    for (int t = 0; t < CT; t++)
-        for (int e = 0; e < 2; e++) {
-            const uint c = fn + uint(e) + 8u * uint(t), cc = c < ncol ? c : 0u;
-            xp[2 * t + e] = X + (ulong)(a.x_by_yrow ? j.yrow[cc] : j.xrow[cc]) * a.x_stride + j.xoff;
-        }
+    device const float *xp[2];
+    for (int e = 0; e < 2; e++) {
+        const uint c = fn + uint(e), cc = c < ncol ? c : 0u;
+        xp[e] = X + (ulong)(a.x_by_yrow ? j.yrow[cc] : j.xrow[cc]) * a.x_stride + j.xoff;
+    }
     const uint rows = j.rows ? j.rows : a.rows;
-    const uint row0 = tg.x * 8u;
+    const uint row0 = tg.x * 8u * uint(R);
     if (row0 >= rows) return;  // the whole threadgroup
-    float v[CT][2];
-    rows_xmma<F, L, NSG, CT>(Wb + a.w_base + j.woff, Sb + a.s_base + j.soff, row0, rows, a.nblk, a.srow_stride, xp, sg, lane, v);
-    for (int t = 0; t < CT; t++)
-        for (int e = 0; e < 2; e++) red[sg][fm * 8u * CT + 8u * uint(t) + fn + uint(e)] = v[t][e];
+    float v[R][2];
+    rows_xmma<F, L, NSG, R>(Wb + a.w_base + j.woff, Sb + a.s_base + j.soff, row0, rows, a.nblk, a.srow_stride, xp, sg, lane, v);
+    for (int t = 0; t < R; t++)
+        for (int e = 0; e < 2; e++) red[sg][(uint(t) * 8u + fm) * 8u + fn + uint(e)] = v[t][e];
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = sg * 32u + lane; i < 64u * CT; i += NSG * 32u) {
-        const uint r = i / (8u * CT), c = i % (8u * CT), row = row0 + r;
+    for (uint i = sg * 32u + lane; i < 64u * uint(R); i += NSG * 32u) {
+        const uint r = i / 8u, c = i % 8u, row = row0 + r;
         if (row >= rows || c >= ncol) continue;
-        const float y = xmma_finish<NSG>(&red[0][0], 64u * CT, i);
+        const float y = xmma_finish<NSG>(&red[0][0], 64u * uint(R), i);
         Y[(ulong)j.yrow[c] * a.y_stride + j.yoff + row] = a.round_out ? bf16r(y) : y;
     }
 }
@@ -765,9 +770,10 @@ kernel void lin_gate_up_mma(device const uchar *Wb [[buffer(0)]], device const u
     swiglu_quant<8 * CT>(part, j, a, MID, GU, m0, ncol, sg, nsg, lane);
 }
 
-// lin_gate_up in decode's order on simdgroup matrices: the 64 weight rows are 8 tiles of 8 (4 gate, 4 up); 8 KS
-// simdgroups, simdgroup sg takes tile sg % 8 and the blocks of lanes congruent to sg / 8 mod KS (rows_xmma, NSG = KS).
-template <int F, int L, int KS, int CT>
+// lin_gate_up in decode's order on simdgroup matrices: the 64 weight rows are 8 tiles of 8 (4 gate, 4 up); 8 / R x KS
+// simdgroups, simdgroup sg takes tiles R (sg % (8 / R)) .. + R - 1 and the blocks of lanes congruent to sg / (8 / R)
+// mod KS (rows_xmma, NSG = KS).
+template <int F, int L, int KS, int R>
 kernel void lin_gate_up_xmma(device const uchar *Wb [[buffer(0)]], device const uchar *Sb [[buffer(1)]],
                              device const float *X [[buffer(2)]], device float *MID [[buffer(3)]],
                              constant GateUpArgs &a [[buffer(4)]], device const LinJob *jobs [[buffer(5)]],
@@ -775,33 +781,32 @@ kernel void lin_gate_up_xmma(device const uchar *Wb [[buffer(0)]], device const 
                              device const uchar *S3b [[buffer(8)]],
                              uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                              uint nsg [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float red[KS][64 * 8 * CT];  // [k part][weight row * 8 CT + column]
-    threadgroup float part[64][8 * CT];
+    threadgroup float red[KS][64 * 8];  // [k part][weight row * 8 + column]
+    threadgroup float part[64][8];
     device const LinJob &j = jobs[tg.y];
     const uint ncol = j.ncol;
     if (ncol == 0) return;
-    const uint tile = sg % 8u, kpart = sg / 8u;
+    constexpr uint TS = 8u / uint(R);  // tile slots
+    const uint tile0 = (sg % TS) * uint(R), kpart = sg / TS;
     const uint q = lane / 4u;
     const uint fm = (q & 4u) + (lane / 2u) % 4u, fn = (q & 2u) * 2u + (lane % 2u) * 2u;
-    device const float *xp[2 * CT];
-    for (int t = 0; t < CT; t++)
-        for (int e = 0; e < 2; e++) {
-            const uint c = fn + uint(e) + 8u * uint(t), cc = c < ncol ? c : 0u;
-            xp[2 * t + e] = X + (ulong)j.xrow[cc] * a.x_stride + j.xoff;
-        }
+    device const float *xp[2];
+    for (int e = 0; e < 2; e++) {
+        const uint c = fn + uint(e), cc = c < ncol ? c : 0u;
+        xp[e] = X + (ulong)j.xrow[cc] * a.x_stride + j.xoff;
+    }
     const uint m0 = tg.x * 32u;
-    const bool up = tile >= 4u;
+    const bool up = tile0 >= 4u;  // R <= 4: a slot's tiles are all gate or all up
     device const uchar *wb = (up ? W3b + a.w3 : Wb + a.w1) + j.woff;
     device const uchar *sb = (up ? S3b + a.s3 : Sb + a.s1) + j.soff;
-    float v[CT][2];
-    rows_xmma<F, L, KS, CT>(wb, sb, m0 + (tile & 3u) * 8u, a.inter, a.nblk, a.srow_stride, xp, kpart, lane, v);
-    for (int t = 0; t < CT; t++)
-        for (int e = 0; e < 2; e++) red[kpart][(tile * 8u + fm) * 8u * CT + 8u * uint(t) + fn + uint(e)] = v[t][e];
+    float v[R][2];
+    rows_xmma<F, L, KS, R>(wb, sb, m0 + (tile0 & 3u) * 8u, a.inter, a.nblk, a.srow_stride, xp, kpart, lane, v);
+    for (int t = 0; t < R; t++)
+        for (int e = 0; e < 2; e++) red[kpart][((tile0 + uint(t)) * 8u + fm) * 8u + fn + uint(e)] = v[t][e];
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = sg * 32u + lane; i < 64u * 8u * CT; i += nsg * 32u)
-        part[i / (8u * CT)][i % (8u * CT)] = xmma_finish<KS>(&red[0][0], 64u * 8u * CT, i);
+    for (uint i = sg * 32u + lane; i < 64u * 8u; i += nsg * 32u) part[i / 8u][i % 8u] = xmma_finish<KS>(&red[0][0], 64u * 8u, i);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    swiglu_quant<8 * CT>(part, j, a, MID, GU, m0, ncol, sg, nsg, lane);
+    swiglu_quant<8>(part, j, a, MID, GU, m0, ncol, sg, nsg, lane);
 }
 
 // ---- SwiGLU + FP8 act quant on its own: gu [col][2][inter] (gate then up sums) -> mid [col][mid_stride] ---------------
@@ -827,22 +832,24 @@ kernel void lin_swiglu_quant(device const float *GU [[buffer(0)]], device float 
 // Pairs (position j < n, rank k < topk) of ids / w / hit / slot ([.][kt] int32 / float). Pass 0 takes the pairs with
 // hit != 0, pass 1 the others. The pairs of one slot make one job (an expert read once), its columns in pair order:
 // column c = (j, k) reads x row j and writes row j kt + k (mid and output). Jobs with at least big_min columns (big_min >
-// 0) go to the second table (the simdgroup-matrix kernels), the others to the first; within a table jobs are numbered
-// in the order of their first pair. ind: 4 x MTLDispatchThreadgroupsIndirectArguments: (gu_x, small jobs, 1), (dn_small,
-// small jobs, 1), (gu_x, big jobs, 1), (dn_big, big jobs, 1). Threadgroup 0 (256 threads, n topk <= 256) builds; the
+// 0) go to the big table, else those with at least mid_min (mid_min > 0) to the mid table, the others to the small one;
+// within a table jobs are numbered in the order of their first pair. ind: 4 (6 with mid_min) x
+// MTLDispatchThreadgroupsIndirectArguments: (gu_x, small jobs, 1), (dn_small, small jobs, 1), (gu_x, big jobs, 1),
+// (dn_big, big jobs, 1), (gu_x, mid jobs, 1), (dn_mid, mid jobs, 1). Threadgroup 0 (256 threads, n topk <= 256) builds; the
 // others (quant != 0) write xq = act_quant_fp8(x) of the n rows of dim values, 256 values each.
 struct PrepArgs {
     ulong expert_bytes;
     uint n, topk, kt, pass;
-    uint dim, quant, big_min, pad;
-    uint gu_x, dn_small, dn_big, pad2;
+    uint dim, quant, big_min, mid_min;
+    uint gu_x, dn_small, dn_big, dn_mid;
 };
 
 kernel void lin_route_prep(device const float *w [[buffer(0)]], device const int *hit [[buffer(1)]],
                            device const int *slot [[buffer(2)]], device LinJob *jsmall [[buffer(3)]],
                            device LinJob *jbig [[buffer(4)]], device uint *ind [[buffer(5)]],
                            device const float *X [[buffer(6)]], device float *XQ [[buffer(7)]],
-                           constant PrepArgs &a [[buffer(8)]], uint tg [[threadgroup_position_in_grid]],
+                           constant PrepArgs &a [[buffer(8)]], device LinJob *jmid [[buffer(9)]],
+                           uint tg [[threadgroup_position_in_grid]],
                            uint t [[thread_index_in_threadgroup]]) {
     if (tg > 0) {
         const uint i = (tg - 1u) * 256u + t;
@@ -875,26 +882,29 @@ kernel void lin_route_prep(device const float *w [[buffer(0)]], device const int
                 }
                 cnt++;
             }
-    const bool big = a.big_min > 0u && cnt >= a.big_min;
-    slead[t] = sel && col == 0, sbig[t] = big, sfirst[t] = first;
+    // the table: 2 (big) from big_min columns, 1 (mid) from mid_min, else 0 (small)
+    const uint tb = a.big_min > 0u && cnt >= a.big_min ? 2u : a.mid_min > 0u && cnt >= a.mid_min ? 1u : 0u;
+    slead[t] = sel && col == 0, sbig[t] = tb, sfirst[t] = first;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (t == 0) {
-        uint ns = 0, nb = 0;
+        uint ns = 0, nb = 0, nm = 0;
         for (uint q = 0; q < np; q++)
             if (slead[q]) {
-                if (sbig[q]) nb++;
+                if (sbig[q] == 2u) nb++;
+                else if (sbig[q] == 1u) nm++;
                 else ns++;
             }
         ind[0] = a.gu_x, ind[1] = ns, ind[2] = 1u;
         ind[3] = a.dn_small, ind[4] = ns, ind[5] = 1u;
         ind[6] = a.gu_x, ind[7] = nb, ind[8] = 1u;
         ind[9] = a.dn_big, ind[10] = nb, ind[11] = 1u;
+        if (a.mid_min > 0u) ind[12] = a.gu_x, ind[13] = nm, ind[14] = 1u, ind[15] = a.dn_mid, ind[16] = nm, ind[17] = 1u;
     }
     if (!sel) return;
     uint ji = 0;  // the job's number: leaders of the same table before the group's first pair
     for (uint q = 0; q < first; q++)
-        if (slead[q] && sbig[q] == uint(big)) ji++;
-    device LinJob &jb = big ? jbig[ji] : jsmall[ji];
+        if (slead[q] && sbig[q] == tb) ji++;
+    device LinJob &jb = tb == 2u ? jbig[ji] : tb == 1u ? jmid[ji] : jsmall[ji];
     if (col == 0) {
         jb.woff = jb.soff = (ulong)sl * a.expert_bytes;
         jb.ncol = cnt, jb.yoff = 0u, jb.xoff = 0u, jb.rows = 0u;
@@ -1110,13 +1120,13 @@ kernel void lin_bw_read4(device const uint4 *src [[buffer(0)]], device uint *sin
         device const uchar *, device const uchar *, device const float *, device float *, constant GemvArgs &,        \
         device const LinJob *, uint2, uint);
 
-#define LIN_XMMA(F, FN, L, NSG, CT)                                                                                     \
-    template [[host_name("lin_xmma_" #FN "_l" #L "_s" #NSG "_t" #CT)]] kernel void lin_gemv_xmma<F, L, NSG, CT>(       \
+#define LIN_XMMA(F, FN, L, NSG, R)                                                                                      \
+    template [[host_name("lin_xmma_" #FN "_l" #L "_s" #NSG "_r" #R)]] kernel void lin_gemv_xmma<F, L, NSG, R>(         \
         device const uchar *, device const uchar *, device const float *, device float *, constant GemvArgs &,        \
         device const LinJob *, uint2, uint, uint);
 
-#define LIN_GU_XMMA(F, FN, L, KS, CT)                                                                                   \
-    template [[host_name("lin_guxmma_" #FN "_l" #L "_s" #KS "_t" #CT)]] kernel void lin_gate_up_xmma<F, L, KS, CT>(   \
+#define LIN_GU_XMMA(F, FN, L, KS, R)                                                                                    \
+    template [[host_name("lin_guxmma_" #FN "_l" #L "_s" #KS "_r" #R)]] kernel void lin_gate_up_xmma<F, L, KS, R>(     \
         device const uchar *, device const uchar *, device const float *, device float *, constant GateUpArgs &,      \
         device const LinJob *, device float *, device const uchar *, device const uchar *, uint2, uint, uint, uint);
 

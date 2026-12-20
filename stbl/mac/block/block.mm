@@ -237,7 +237,7 @@ Block *load(Ctx *c, st::Model *k, const ModelCfg &cfg, std::string &err) {
         const linear::Linear::FastScope fast;  // the screening pass's choice (head() below)
         for (int nc : {1, 2, 3, 4, 6, 8, 12, 16}) {
             const linear::Cfg q = linear::Linear::pick(linear::Fmt::FP8, (int)V, (int)D, nc);
-            if (q.mma == 3 ? !b->lin.pipeline("xmma", linear::Fmt::FP8, q.g, q.nsg, 1, &le)
+            if (q.mma == 3 ? !b->lin.pipeline("xmma", linear::Fmt::FP8, q.g, q.nsg, q.rs, &le)
                 : q.mma ? !b->lin.pipeline("mma", linear::Fmt::FP8, 0, q.rs, nc > 8 ? 2 : 1, &le)
                       : !b->lin.pipeline("gemv", linear::Fmt::FP8, q.g, q.rs, nc, &le)) {
                 err = "block: linear: " + le;

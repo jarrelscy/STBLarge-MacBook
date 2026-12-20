@@ -48,12 +48,13 @@ a row are contiguous, and rows are `stride` floats apart.
   the CUDA engine keeps activations: per 32 values, s = 2^ceil(log2(max(amax, 1e-4) / 448)), v -> bf16(e4m3(v / s) s).
 - `expert_jobs(...)` builds the job tables on the GPU (see `routed`).
 - `routed(Step&, ModelCfg, pool, expert_bytes, topk, Acts, n, Route, pass)` is exactly the engine's expected signature.
-  It encodes into `step_encoder(s)` and runs four dispatches (n <= 2) or six:
+  It encodes into `step_encoder(s)` and runs three dispatches at one position, five at two and
+  seven from three (fast mode: three up to two, five above):
   1. `lin_route_prep` (one dispatch) reads `Route.w / hit / slot` on the GPU and builds the job tables. Pass 0 takes the
      pairs with `hit`, pass 1 the others. The pairs of one slot become one job, so each expert is read once per pass.
-     Jobs of 1-2 positions go to one table and jobs of 3+ to another. It writes the indirect grids and quantizes
-     `acts.xn` to FP8 in the same dispatch.
-  2. Gate/up and down for each table: the row-dot kernels for 1-2 columns, the simdgroup-matrix kernels for 3+.
+     Jobs of 1 position, of 2 and of 3+ go to three tables (fast mode: 1-2 and 3+), so a one-position job runs decode's
+     own kernel. It writes the indirect grids and quantizes `acts.xn` to FP8 in the same dispatch.
+  2. Gate/up and down for each table: the row-dot kernels for 1 and 2 columns, the simdgroup-matrix kernels for 3+.
 
   Each (j, k) writes row j * kMaxTopk + k of `acts.routed`, BF16, with the weight applied inside the SwiGLU
   (`WeightAt::kInAct`). Rows of the other pass are untouched. `routed_encode` is the same call without the engine's
@@ -112,7 +113,9 @@ k = Q, A[m][Q] = w[m][32 kb + 4 Q + i] and B[Q][n] = x[n][32 kb + 4 Q + i] is 8 
 lane kb mod L (L = 32 / G lanes per row) for 8 rows x 8 columns. A simdgroup holds the chains of the lanes congruent to
 its index modulo NSG, at most 4 lanes in registers at a time (more spill: 30x slower). It adds the 4 chains pairwise and
 does the butterfly's upper levels in registers, and the lower levels across simdgroups through threadgroup memory, in
-the row-dot kernel's order. The gate/up variant runs 8 row tiles (4 gate, 4 up) x KS k parts.
+the row-dot kernel's order. R = 2 row tiles per simdgroup (one lane at a time then) read each input fragment once for 16
+rows: x is 8 times the weight bytes for FP4 and 4 times for FP8, so this pays for FP4, the shared gate/up, the BF16 head
+and wo_a (R = 4 spills). The gate/up variant runs 8 row tiles (4 gate, 4 up) as 8 / R tile slots x KS k parts.
 
 **Measured limits on this GPU** (`mmabench`, a microbenchmark not kept in the tree): simdgroup MMA runs at about
 7.5 TMAC/s, with FP32 or FP16 operands alike. FP4 at 8 rows needs about 16 MACs per weight byte, roughly 9 TMAC/s at full
@@ -157,7 +160,7 @@ So up to `kExactCols` (8, the engine's widest forward) every kernel gives each c
 - `pick` / `pick_gate_up`: 1-2 columns the row-dot kernel with decode's G (`decode_g`: 32 lanes per row from k 512, 8
   at k 256 and for the routed down projection, 4 below), 3-8 the exact simdgroup-matrix kernel with the same G. RS, NSG
   and the column count do not change the order: a column's chains and butterfly depend only on G.
-- `routed` / `routed_encode`: both job tables (1-2 and 3+ positions per expert) through `pick`.
+- `routed` / `routed_encode`: the job tables (1, 2 and 3+ positions per expert) through `pick`.
 - `shared_gate_up`: the fused kernel up to 8 columns (the scratch path, `gemv_multi` + SwiGLU, has another order and is
   used only above).
 - Above 8 columns the faster simdgroup-matrix and matmul2d kernels are used as before.
@@ -171,17 +174,21 @@ as `stbl.h` states; `stbl_prefill`'s forwards of 8 are not bit for bit `stbl_ste
 use fast mode's kernels), and the layer-wise prefill never was.
 
 **Cost.** The exact kernels are slower than the simdgroup-matrix ones they replace at 3-8 rows (`bench_linear tune`
-with `LIN_TUNE_G`, 6 rows, us per call): wq_b 91 against 78, wo_b 95 / 88, wo_a 80 / 74, shared w2 30 / 26, wkv 12.4 /
+with `LIN_TUNE_G`, 6 rows, us per call): wq_b 91 against 78, wo_b 95 / 88, wo_a 77 / 74, shared w2 30 / 26, wkv 12.4 /
 9.9, indexer wq_b 15.6 / 12.1, router 12.7 / 10.3, compressor 13.7 / 12.1, the BF16 head (5-8 rows, once per
-forward) 2,280 / 2,224; wq_a equal, and the shared gate/up faster (63 / 68). At 2 columns the routed gate/up keeps
-decode's 32 lanes per row: 193 us for 6 two-column jobs against 160 with the earlier 16. About +34 us per layer, or 2 ms
-of a 170 ms verify of 6 rows (c-hashtable: 172.6 against 170.6 ms per pass, same rounds by `SUITE_FORCE_ND`).
-`bench_suite.py --tokens 512`, drafting on, 2026-12-20, against f6a1f4a: where both give the same text the loss is 0 to
-1.2% (c-hashtable 28.47 / 28.36 against 28.77 tok/s, replayed rounds 28.77 / 28.86 against 29.16 / 29.15;
-bfcl-multiple_0 25.20 / 25.32 against 25.45, replayed 25.32 / 25.35 against 25.07 / 25.49). Elsewhere f6a1f4a's
-drafting-on text is not its drafting-off text (chat from token 26, en-story 53, lbw-en-98 14), so the rates compare
-different answers (chat 22.72 / 22.92 against 22.30, en-story 18.70 / 18.59 against 19.29, lbw-en-98 20.17 / 20.26
-against 19.03; the five samples' mean 23.07 against 22.97).
+forward) 2,245 / 2,224, the routed gate/up 252 / 188 and down 122 / 96 for 6 jobs of 6 columns; wq_a equal, and the
+shared gate/up equal (69 / 68). Two row tiles per simdgroup (R = 2) brought the FP4, shared gate/up, head and wo_a
+numbers down from 281, 126, 87, 2,283 and 80. At 2 columns the routed gate/up keeps decode's 32 lanes per row: 193 us
+for 6 two-column jobs against 160 with the earlier 16. The routed one-position jobs of a verify run decode's own
+kernel (their own table) instead of the two-column one. In all, `routed` per layer and verify of 6 positions (GPU time,
+both passes) 880-930 us against 960-970 before those two changes. `bench_suite.py --tokens 512`, drafting on, the same
+tokens, mean of 3 against 1e3ce3c (before them): c-hashtable 29.02 / 28.63 tok/s, py-lru 23.46 / 23.38, chat 23.23 /
+22.50, en-story 18.64 / 18.56, bfcl-multiple_0 25.40 / 25.26. 1e3ce3c against f6a1f4a (the fast kernels), 2026-12-20:
+where both give the same text the loss was 0 to 1.2% (c-hashtable 28.47 / 28.36 against 28.77 tok/s, replayed rounds
+28.77 / 28.86 against 29.16 / 29.15; bfcl-multiple_0 25.20 / 25.32 against 25.45, replayed 25.32 / 25.35 against
+25.07 / 25.49). Elsewhere f6a1f4a's drafting-on text is not its drafting-off text (chat from token 26, en-story 53,
+lbw-en-98 14), so the rates compare different answers (chat 22.72 / 22.92 against 22.30, en-story 18.70 / 18.59
+against 19.29, lbw-en-98 20.17 / 20.26 against 19.03; the five samples' mean 23.07 against 22.97).
 
 The other modules' kernels already compute each row alone: attention (per-row index counts, scores, softmax, PV),
 block's norms, mHC, router scores and head screen, Engram. `tests/mac/engine/rowcount.py` checks the whole forward.

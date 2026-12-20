@@ -24,7 +24,7 @@ struct State {
     id<MTLDevice> dev = nil;
     Linear lin;
     int dim = 0, inter = 0;
-    id<MTLBuffer> xq = nil, mid = nil, jsmall = nil, jbig = nil, ind = nil;
+    id<MTLBuffer> xq = nil, mid = nil, jsmall = nil, jbig = nil, jmid = nil, ind = nil;
 };
 constexpr int kPos = 16, kTop = 16;  // positions, row stride (kt) of the routing at most
 std::mutex g_mu;
@@ -43,8 +43,9 @@ State &state(id<MTLDevice> dev, int dim, int inter) {
         st->mid = [dev newBufferWithLength:(size_t)kPos * kTop * inter * 4 options:o];
         st->jsmall = [dev newBufferWithLength:(size_t)kPos * kTop * sizeof(Job) options:o];
         st->jbig = [dev newBufferWithLength:(size_t)kPos * kTop * sizeof(Job) options:o];
-        st->ind = [dev newBufferWithLength:64 options:o];
-        if (!st->xq || !st->mid || !st->jsmall || !st->jbig || !st->ind) throw std::runtime_error("linear::routed: alloc");
+        st->jmid = [dev newBufferWithLength:(size_t)kPos * kTop * sizeof(Job) options:o];
+        st->ind = [dev newBufferWithLength:96 options:o];
+        if (!st->xq || !st->mid || !st->jsmall || !st->jbig || !st->jmid || !st->ind) throw std::runtime_error("linear::routed: alloc");
         g_state = std::move(st);
     }
     return *g_state;
@@ -75,24 +76,33 @@ void routed_encode(id<MTLComputeCommandEncoder> e, int dim, int inter, float lim
     const ExpertLayout lay = expert_layout(dim, inter, expert_bytes);
     // jobs of 1 or 2 positions and of 3 or more: two tables (the row-dot kernel compiled for 2 and for n columns), each
     // column in decode's order either way (linear.h kExactCols)
-    const int small = std::min(n, 2), big_min = n >= 3 ? 3 : 0;
+    // Forwards: jobs of 1 column (decode's kernel), of 2 (the row-dot kernel for 2) and of 3 or more (the exact
+    // simdgroup-matrix kernel), three tables; each column in decode's order (linear.h kExactCols). Fast mode (the draft
+    // head): 1-2 and 3+, as before row-count independence.
+    const bool three = !Linear::fast_mode() && n >= 2;
+    const int small = three ? 1 : std::min(n, 2), big_min = n >= 3 ? 3 : 0, mid_min = three ? 2 : 0;
     const int njobs = n * topk;
     const Cfg gs = Linear::pick_gate_up(Fmt::FP4, small);
     const Cfg ds = Linear::resolve(Fmt::FP4, dim, inter, small, njobs, Cfg{0, 0, 0, 0});
+    const Cfg gm = Linear::pick_gate_up(Fmt::FP4, 2);
+    const Cfg dm = Linear::resolve(Fmt::FP4, dim, inter, 2, njobs, Cfg{0, 0, 0, 0});
     const Cfg gb = Linear::pick_gate_up(Fmt::FP4, std::max(n, 3));
     const Cfg db = Linear::resolve(Fmt::FP4, dim, inter, std::max(n, 3), njobs,
                                   Linear::fast_mode() ? Cfg{0, 0, 0, 1} : Cfg{});
     const int dn_small = (dim + Linear::rows_per_threadgroup(ds) - 1) / Linear::rows_per_threadgroup(ds);
+    const int dn_mid = (dim + Linear::rows_per_threadgroup(dm) - 1) / Linear::rows_per_threadgroup(dm);
     const int dn_big = (dim + Linear::rows_per_threadgroup(db) - 1) / Linear::rows_per_threadgroup(db);
-    const Buf pb{pool, 0}, midb{st.mid, 0}, xqb{st.xq, 0}, js{st.jsmall, 0}, jb{st.jbig, 0};
+    const Buf pb{pool, 0}, midb{st.mid, 0}, xqb{st.xq, 0}, js{st.jsmall, 0}, jb{st.jbig, 0}, jm{st.jmid, 0};
     st.lin.expert_jobs(e, Buf{w, 0}, Buf{hit, 0}, Buf{slot, 0}, n, topk, kt, pass, expert_bytes, big_min, js, jb,
-                       Buf{st.ind, 0}, inter / 32, dn_small, dn_big, Buf{xn, 0}, xqb, dim, true);
+                       Buf{st.ind, 0}, inter / 32, dn_small, dn_big, Buf{xn, 0}, xqb, dim, true, mid_min, jm, dn_mid);
     // mid rows are the pairs' (j kt + k): the routing's row stride sets them
     ExpertLayout l2 = lay;
     st.lin.expert_gate_up(e, l2, pb, js, njobs, small, xqb, midb, limit, {}, gs, Buf{st.ind, 0});
     if (big_min) st.lin.expert_gate_up(e, l2, pb, jb, njobs, n, xqb, midb, limit, {}, gb, Buf{st.ind, 24});
+    if (mid_min) st.lin.expert_gate_up(e, l2, pb, jm, njobs, 2, xqb, midb, limit, {}, gm, Buf{st.ind, 48});
     st.lin.expert_down(e, l2, pb, js, njobs, small, midb, Buf{out, 0}, ds, Buf{st.ind, 12});
     if (big_min) st.lin.expert_down(e, l2, pb, jb, njobs, n, midb, Buf{out, 0}, db, Buf{st.ind, 36});
+    if (mid_min) st.lin.expert_down(e, l2, pb, jm, njobs, 2, midb, Buf{out, 0}, dm, Buf{st.ind, 60});
 }
 
 #if LINEAR_HAS_ENGINE

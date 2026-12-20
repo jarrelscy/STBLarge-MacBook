@@ -318,6 +318,7 @@ int main(int argc, char **argv) {
             // LIN_TUNE_G=g: row-dot candidates of that G only (the row-count-independent kernels keep decode's G);
             // LIN_TUNE_MAXN=n: column counts up to n
             const int only_g = getenv("LIN_TUNE_G") ? atoi(getenv("LIN_TUNE_G")) : 0;
+            // LIN_TUNE_R=r: exact simdgroup-matrix candidates of r row tiles only
             const int max_n = getenv("LIN_TUNE_MAXN") ? atoi(getenv("LIN_TUNE_MAXN")) : 16;
             printf("tune %s: row-dot G %s, columns up to %d\n", c.name.c_str(), only_g ? std::to_string(only_g).c_str() : "any", max_n);
             for (int nc : ncols) {
@@ -338,8 +339,12 @@ int main(int argc, char **argv) {
                             for (int bk : {64, 128})
                                 if (nc <= bm && 64 * bk / 32 % (32 * n) == 0) cand.push_back({bk, bm, n, 2});
                 if (nc >= 2 && nc <= kExactCols)  // decode's order on simdgroup matrices
-                    for (int n : gu ? std::vector<int>{8, 16, 32} : std::vector<int>{1, 2, 4, 8})
-                        cand.push_back({only_g ? only_g : 1, 1, n, 3});
+                    for (int r : {1, 2})
+                        for (int n : {1, 2, 4, 8}) {
+                            if (gu && n > 4) continue;  // KS <= 4
+                            if (getenv("LIN_TUNE_R") && atoi(getenv("LIN_TUNE_R")) != r) continue;
+                            cand.push_back({only_g ? only_g : 1, r, gu ? 8 / r * n : n, 3});
+                        }
                 if (nc >= 2)
                     for (int rs : {1, 2, 4})
                         for (int n : {1, 2, 4, 8}) {
@@ -350,7 +355,7 @@ int main(int argc, char **argv) {
                 for (const Cfg &cfg : cand) {
                     std::string err;
                     const char *kind = cfg.mma == 3 ? (gu ? "guxmma" : "xmma") : cfg.mma == 2 ? (gu ? "tcgu" : "tcdn") : cfg.mma ? (gu ? "gumma" : "mma") : (gu ? "gate_up" : "gemv");
-                    const bool ok = cfg.mma == 3 ? d.lin.pipeline(kind, fmt, cfg.g, gu ? cfg.nsg / 8 : cfg.nsg, 1, &err) != nil
+                    const bool ok = cfg.mma == 3 ? d.lin.pipeline(kind, fmt, cfg.g, gu ? cfg.nsg * cfg.rs / 8 : cfg.nsg, cfg.rs, &err) != nil
                                                  : d.lin.pipeline(kind, fmt, cfg.g, cfg.rs, cfg.mma == 2 ? cfg.nsg : cfg.mma ? (nc > 8 ? 2 : 1) : Linear::cols_instance(nc), &err) != nil;
                     if (!ok) {
                         fprintf(stderr, "%s\n", err.c_str());
@@ -368,7 +373,7 @@ int main(int argc, char **argv) {
                 const size_t show = getenv("LIN_TUNE_SHOW") ? atoi(getenv("LIN_TUNE_SHOW")) : 4;
                 for (size_t i = 0; i < std::min<size_t>(show, res.size()); i++) {
                     const Cfg &q = res[i].second;
-                    if (q.mma == 3) printf("  xmma g%d s%d %.1f (%3.0f%%)", q.g, q.nsg, res[i].first * 1e6, 100 * c.bytes / res[i].first / 1e9 / g_peak);
+                    if (q.mma == 3) printf("  xmma g%d r%d s%d %.1f (%3.0f%%)", q.g, q.rs, q.nsg, res[i].first * 1e6, 100 * c.bytes / res[i].first / 1e9 / g_peak);
                     else if (q.mma == 2) printf("  tc m%d s%d k%d %.1f (%3.0f%%)", q.rs, q.nsg, q.g, res[i].first * 1e6, 100 * c.bytes / res[i].first / 1e9 / g_peak);
                     else if (q.mma) printf("  mma r%d s%d %.1f (%3.0f%%)", q.rs, q.nsg, res[i].first * 1e6, 100 * c.bytes / res[i].first / 1e9 / g_peak);
                     else printf("  g%d r%d s%d %.1f (%3.0f%%)", q.g, q.rs, q.nsg, res[i].first * 1e6, 100 * c.bytes / res[i].first / 1e9 / g_peak);

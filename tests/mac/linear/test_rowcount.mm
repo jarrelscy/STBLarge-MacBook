@@ -130,6 +130,25 @@ int main(int argc, char **argv) {
                 });
             }
         }
+        // every exact simdgroup-matrix configuration (R row tiles x NSG), 2-8 columns, against decode's one-column call
+        if (argc <= 1 || strstr("xmma configs", argv[1])) {
+            const Shape sw[] = {{"wq_b", Fmt::FP8, 32768, 1280}, {"ragged", Fmt::FP8, 100, 1280}, {"router (bf16)", Fmt::BF16, 384, 5120},
+                                {"f32", Fmt::F32, 136, 5120}, {"fp4 down", Fmt::FP4, 5120, 2304}, {"indexer wk (bf16)", Fmt::BF16, 128, 512}};
+            for (const Shape &s : sw) {
+                const Matrix m = rand_matrix(d, r, s.f, s.rows, s.k);
+                const int g = Linear::decode_g(s.f, s.k);
+                for (int R : {1, 2})
+                    for (int nsg : {1, 2, 4, 8}) {
+                        if ((32 / g) % nsg || nsg > s.k / 32) continue;
+                        char nm[128];
+                        snprintf(nm, sizeof nm, "xmma configs %s [%d x %d] g%d r%d s%d", s.what, s.rows, s.k, g, R, nsg);
+                        check_dense(d, r, nm, s.k, s.rows, s.f != Fmt::BF16 && s.f != Fmt::F32,
+                                    [&](id<MTLComputeCommandEncoder> e, Buf x, Buf y, int n) {
+                                        d.lin.gemv(e, m, x, s.k, y, s.rows, n, false, n == 1 ? Cfg{} : Cfg{g, R, nsg, 3});
+                                    });
+                    }
+            }
+        }
         if (argc <= 1 || strstr("wo_a grouped", argv[1])) {
             const Matrix m = rand_matrix(d, r, Fmt::FP8, 8192, 4096);
             check_dense(d, r, "gemv_grouped wo_a [8 x 1024 x 4096]", 8 * 4096, 8192, true,
@@ -174,6 +193,14 @@ int main(int argc, char **argv) {
                         [&](id<MTLComputeCommandEncoder> e, Buf x, Buf gu, int n) {
                             d.lin.shared_gate_up(e, w1, w3, x, D, mid, I, n, 10.f, gu, {}, scr);
                         });
+            for (int R : {1, 2})
+                for (int ks : {1, 2, 4}) {
+                    char nm[96];
+                    snprintf(nm, sizeof nm, "xmma configs shared gate/up sums r%d k%d", R, ks);
+                    check_dense(d, r, nm, D, 2 * I, true, [&](id<MTLComputeCommandEncoder> e, Buf x, Buf gu, int n) {
+                        d.lin.shared_gate_up(e, w1, w3, x, D, mid, I, n, 10.f, gu, n == 1 ? Cfg{} : Cfg{4, R, 8 / R * ks, 3}, scr);
+                    });
+                }
         }
         if (argc <= 1 || strstr("routed", argv[1])) {
             // the routed experts as the engine calls them (routed_encode, both passes): n positions against each alone.
@@ -270,6 +297,22 @@ int main(int argc, char **argv) {
                     dt += " n" + std::to_string(n) + ":" + std::to_string(bad);
                 }
                 report("expert_gate_up fp4 (gate / up sums), one job of n columns", okg, "values differing from 1 column," + dt);
+                for (int R : {1, 2})
+                    for (int ks : {1, 2, 4}) {
+                        std::string dx;
+                        bool okx = true;
+                        for (int n = 2; n <= kN; n++) {
+                            job(n);
+                            d.run([&](id<MTLComputeCommandEncoder> e) {
+                                d.lin.expert_gate_up(e, lay, pool, jb, 1, n, xq, mid, 10.f, gn, Cfg{1, R, 8 / R * ks, 3});
+                            });
+                            const int bad = count_diff(d.ptr<float>(g1), d.ptr<float>(gn), (size_t)n * 2 * I);
+                            if (bad) okx = false;
+                            dx += " n" + std::to_string(n) + ":" + std::to_string(bad);
+                        }
+                        report("xmma configs expert_gate_up fp4 r" + std::to_string(R) + " k" + std::to_string(ks), okx,
+                               "values differing from 1 column," + dx);
+                    }
             }
             {
                 Buf mq = rand_x(d, r, kN, I, true), y1 = d.buf((size_t)kN * D * 4), yn = d.buf((size_t)kN * D * 4);

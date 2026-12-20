@@ -140,10 +140,11 @@ public:
     // Jobs of big_min or more columns (big_min > 0) go to jobs_big, the others to jobs_small (each n topk jobs of room);
     // ind (48 bytes) gets the indirect grids for expert_gate_up / expert_down of the two tables: offsets 0 / 12
     // (small), 24 / 36 (big), with dn_small / dn_big the down kernels' x. quant: also xq = act_quant_fp8(x), n rows of
-    // dim. n topk <= 256.
+    // dim. n topk <= 256. mid_min > 0: jobs of mid_min .. big_min - 1 columns go to jobs_mid instead, with their grids
+    // at ind offsets 48 / 60 (72 bytes; dn_mid the down kernel's x).
     void expert_jobs(id<MTLComputeCommandEncoder> enc, Buf w, Buf hit, Buf slot, int n, int topk, int kt, int pass,
                      uint64_t expert_bytes, int big_min, Buf jobs_small, Buf jobs_big, Buf ind, int gu_x, int dn_small,
-                     int dn_big, Buf x, Buf xq, int dim, bool quant);
+                     int dn_big, Buf x, Buf xq, int dim, bool quant, int mid_min = 0, Buf jobs_mid = {}, int dn_mid = 0);
 
     // The shared expert (FP8 w1 / w3 [inter][dim], w2 [dim][inter]) on ncol input rows: mid as expert_gate_up with
     // weight 1 (then gemv(w2, mid, round_bf16 = true) gives its output). scratch (ncol * 2 * inter floats, optional):
