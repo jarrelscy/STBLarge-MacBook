@@ -96,5 +96,6 @@ const std::string &source(const Store *x);
 void io_stats(const Store *x, uint64_t *bytes, double *wait_s, uint64_t *blocking);
 // A debug check of the state between forwards: {slots pinned, slots reading, groups holding a lease}.
 void idle(const Store *x, int64_t out[3]);
+int verify(const Store *x, uint64_t *bad, int cap);  // ExpertCache::verify (a debug check)
 
 }  // namespace stbl::mac::experts

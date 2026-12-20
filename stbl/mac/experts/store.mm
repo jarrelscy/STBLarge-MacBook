@@ -350,6 +350,8 @@ void io_stats(const Store* x, uint64_t* bytes, double* wait_s, uint64_t* blockin
   *blocking = s.waits_blocked;
 }
 
+int verify(const Store* x, uint64_t* bad, int cap) { return x->cache->verify(bad, cap); }
+
 void idle(const Store* x, int64_t out[3]) {
   int pinned = 0, reading = 0;
   x->cache->pin_counts(&pinned, &reading);

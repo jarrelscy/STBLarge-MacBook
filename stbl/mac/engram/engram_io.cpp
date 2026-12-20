@@ -1,6 +1,7 @@
 // The Engram rows reader (engram.h RowReader): pread on a pool of threads into the staging, a CLOCK row cache per Engram
 // layer, per-layer completion of a prepare. macOS has no io_uring: the threads are the queue depth (the CUDA engine's
 // fallback is the same, 32 threads; its io_uring ring is the Linux path).
+#include "../engine/fault.h"
 #include <fcntl.h>
 #include <string.h>
 #include <unistd.h>
@@ -182,6 +183,7 @@ struct RowReader::Impl {
             ok = pread(sfd[li], dst + kRowBytes, kScaleBytes, (off_t)(soff[li] + r.row * kScaleBytes)) == kScaleBytes;
             bytes = kScaleBytes;
         }
+        if (ok && !r.prefetch && stbl::mac::fault::hit(stbl::mac::fault::kEngramRead)) ok = false;  // stbl_mac_fault (tests)
         n_reads++, n_bytes += bytes;
         if (r.prefetch) {
             if (r.parts.fetch_sub(1) == 1) {
@@ -330,10 +332,10 @@ void RowReader::fill(int slot, const int32_t *tokens, int64_t pos0, const uint8_
     Impl::Slot &s = m.slots[slot];
     if (!s.busy || s.filled) throw std::runtime_error("engram: fill of a slot not reserved");
     const int n = s.n;
+    m.push_history(tokens, pos0, n, dead);  // (first: when it throws the slot has no reads, release() waits for none)
     s.filled = true, s.t0 = Clock::now();
     int used = 0;
     for (int j = 0; j < m.o.max_pos; j++) s.dead[j] = j < n && dead ? dead[j] : 0;
-    m.push_history(tokens, pos0, n, dead);
     std::vector<Impl::Job> &jobs = m.jobs;
     jobs.clear();
     int count[16] = {};

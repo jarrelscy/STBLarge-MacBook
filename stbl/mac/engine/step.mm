@@ -459,6 +459,9 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits, int *next) 
     } catch (...) {
         if (has_engram) experts::hold(md.experts, false);
         f.drain();
+        // the GPU is done with this forward: its experts' pins and its Engram slot go now, not at the next forward
+        for (int il = 0; il < c.layers; il++) experts::release(md.experts, il);
+        if (has_engram) engram::abandon(md.engram);
         throw;
     }
     // the head: the full logits, or the screened greedy tokens (with a full pass when the screen could not decide)

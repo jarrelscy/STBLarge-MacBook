@@ -10,6 +10,7 @@
 #include <stdexcept>
 
 #include "engine/engine.h"
+#include "engine/fault.h"
 #include "engine/routed.h"
 #include "stbl.h"
 
@@ -504,6 +505,20 @@ int stbl_mac_idle(const stbl_model *m, int64_t *out, int n) {
     return 7;
 }
 
+// Tests: every cached expert's bytes against the checkpoint's CRC32C (layer << 32 | expert of those that differ into bad,
+// up to cap); returns how many differ, -1 without CRCs. Slow: between forwards only.
+int stbl_mac_verify_experts(const stbl_model *m, uint64_t *bad, int cap) {
+    return m && m->mods.experts ? experts::verify(m->mods.experts, bad, cap) : -1;
+}
+
+// Tests: the n-th expert read (kind 0: a forward's own, not a guess's) or Engram row read (kind 1: not a prefetch's) from
+// now fails as a short read would; n 0 disarms. Process-wide. Returns 0, or -1 for an unknown kind.
+int stbl_mac_fault(stbl_model *, int kind, int n) {
+    if (kind < 0 || kind >= fault::kKinds) return -1;
+    fault::arm(kind, n);
+    return 0;
+}
+
 int stbl_cache_free_slots(const stbl_model *m) { return m && m->mods.experts ? experts::free_slots(m->mods.experts) : 0; }
 int stbl_slot_pools(const stbl_model *, int64_t *, int) { return 0; }  // one slot size
 
@@ -625,7 +640,7 @@ int stbl_last_route(const stbl_model *m, int *ids) {
 }
 
 int stbl_prefill_fast(stbl_model *m, int mode) {
-    if (mode <= 0) return 0;  // exact, the only mode here
+    if (mode <= 0) return 0;  // the one prompt path here (not bit for bit the decode path: docs/mac/engine.md "Bits")
     return unsupported(m, "STBL_PF_FAST");
 }
 

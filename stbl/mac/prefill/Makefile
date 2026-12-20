@@ -2,7 +2,8 @@
 # shapes; the real-weight test when its shard is complete), `make bench` the timings at real shapes.
 CXX ?= clang++
 CXXFLAGS := -O2 -std=c++17 -ffp-contract=off -fobjc-arc -Wall -Wextra -Wno-unused-parameter -I. -Ibuild
-LDFLAGS := -framework Metal -framework Foundation -pthread
+# -U: the engine library's Metal table (pf_kernels.mm's weak stbl_mac_metal_sources) is absent from the test programs
+LDFLAGS := -framework Metal -framework Foundation -pthread -Wl,-U,_stbl_mac_metal_sources
 T := ../../../tests/mac/prefill
 SRC := pf_kernels.mm pf_plan.cpp
 HDR := pf_kernels.h pf_ctx.h pf_plan.h build/prefill.metal.inc
@@ -28,12 +29,11 @@ else
 	$(CXX) $(CXXFLAGS) -I$(T) -I$(CORE_DIR) $< $(SRC) $(CORE_DIR)safetensors.cpp $(LDFLAGS) -o $@
 endif
 
-# the engine-facing entry points compile against the engine's published types (shared copy until merged)
-ENGINE_SHARED ?= $(HOME)/src/external/mac-dsv41-shared
+# the engine-facing entry points compile against this tree's engine headers (stbl/mac, as the library build includes them)
 api: build/prefill_api.o
-build/prefill_api.o: prefill.mm prefill.h pf_kernels.h pf_ctx.h
+build/prefill_api.o: prefill.mm prefill.h pf_kernels.h pf_ctx.h build/prefill.metal.inc
 	@mkdir -p build
-	@if [ -f $(ENGINE_SHARED)/engine/types.h ]; then $(CXX) $(CXXFLAGS) -std=c++20 -I$(ENGINE_SHARED) -c prefill.mm -o $@; else echo "api: skipped (no engine/types.h)"; touch $@; fi
+	$(CXX) $(CXXFLAGS) -std=c++20 -I.. -I../.. -c prefill.mm -o $@
 
 test: build/test_prefill build/test_real api
 	./build/test_prefill

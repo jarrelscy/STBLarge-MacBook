@@ -145,6 +145,10 @@ Why it is exact and safe:
   engine's rank order); the hit/miss split changes only when a row is computed, not the arithmetic.
 - A failing forward sets both events past every value it uses, so everything committed runs out, then rethrows;
   the sequence is marked half written (`stbl_reset` or a state load before the next forward), as the CUDA engine does.
+  Once the GPU is done, every layer's expert pins are released and its Engram slot given back (a failed row read is
+  not reported again by the next forward). The layers the host never served run their miss pass with the lookup's
+  slot -1: `lin_route_prep` leaves such pairs out (up to b4af294 they made one job of up to 48 columns,
+  past a job's 16, whose writes corrupted cached experts; `tests/mac/engine/faults.py` checks the cache's CRCs).
 
 Where the SSD reads overlap: a miss's read starts when the host sees R(il) (the GPU then runs the shared expert and the
 hit experts meanwhile, about 0.3 ms at decode); the guesses for il + 1 start reading at the same time and land while layer
@@ -399,7 +403,66 @@ sections' sizes), then attn's, Engram's and the drafter's sections, each from th
 CUDA engine's state (`STBLSES2`) or another model's is refused: prefill again. A state without the drafter's part loads
 with the drafter's windows empty. The expert cache is not part of it.
 
+## 8a. Bits: what the Mac guarantees
+
+`stbl.h` states the CUDA engine's contract: `stbl_step_n` is bit for bit n `stbl_step` calls, and `stbl_prefill` is bit
+for bit `stbl_step_n` in chunks of 8, so how a prompt is cut never changes a bit. On the Mac:
+
+| Property | Mac | Checked by |
+|---|---|---|
+| `stbl_step_n` (n <= 8) = n `stbl_step` calls, every stage | yes (linear.md "Row-count independence") | `tests/mac/engine/rowcount.py` |
+| drafting on = drafting off (greedy) | yes | bench_suite A/B |
+| the same calls from the same state give the same bits: run to run, process to process, whatever the expert cache holds | yes | `prefill_bits.py` `same` (cold cache, then warm) |
+| a state saved and loaded goes on as the sequence it was saved from | yes | `prefill_bits.py` `saved@N` |
+| `stbl_prefill` = `stbl_step_n` in chunks of 8 | **no** | `prefill_bits.py` `exact`, `short` |
+| one `stbl_prefill` of a prompt = several over its pieces | **no** (a cut at 4,096, a whole pass, measured bit for bit) | `prefill_bits.py` `split@N` |
+
+Why not: a pass of 64 positions or more (`prefill::run`) computes each layer for up to 4,096 positions at once, with the
+matmul2d tensor kernels and the prompt pass's own attention, in another FP32 order than a forward; under 64 positions
+the forwards of 8 run in `linear::Linear::FastScope`, the simdgroup-matrix kernels from 3 columns, whose sums depend on
+the column count (kept so that a prompt's state stayed bit for bit f6a1f4a's). The logits differ by rounding, so the
+tokens differ only where two are within a rounding of each other.
+
+What it would cost to match. The prompt pass would have to give every position the bits of a one-row forward: the
+row-count independent kernels (linear's xmma / row-dot chains, decode's attention order) at prompt widths, reading the
+weights once per 8 positions instead of once per pass of up to 4,096. The nearest measure is the decode path itself,
+`stbl_step_n` in chunks of 8: 29.6 tok/s against the pass's 222 tok/s on the same 4,500 tokens (`prefill_bits.py
+--sample tau-airline-113 --n 4500`, 2026-12-20; bench_suite's long prompts give the pass 286-290), 7.5 to 10 times
+slower. Prefill must stay at 286-290 tok/s, so the pass keeps its order, and the table above is what the Mac promises.
+Only the forwards of 8 under 64 tokens could follow `stbl_step_n` cheaply (FastScope off), but that changes the bits,
+and so the tokens at near ties, of every short prompt against b4af294: not done.
+
+Measured (`prefill_bits.py`, the same run): one prompt twice, cold cache then warm: bit for bit. Saved after 1,000,
+4,096 and 4,100 tokens and loaded: bit for bit with the same cut unsaved. Cut at 1,000 or 4,100: logits differ (max
+2.68 and 1.38), greedy tokens of 16 decode steps equal; cut at 4,096 (a whole pass): bit for bit. The pass against
+`stbl_step_n` chunks: max 3.57, tokens equal. 40 tokens (forwards of 8 in fast mode) against `stbl_step_n` chunks: max
+2.98, greedy tokens differ from the 5th decode step on (a near tie). For scale, the official implementation's own logits
+move by up to 4.5 when only its chunking changes (docs/mac/ref.md).
+
+What serve.py does with it. It relies on the four "yes" rows and on nothing else:
+
+- A prefix snapshot is made by prefilling the prefix, saving, then prefilling the rest; a later "prefix hit" loads it and
+  prefills the rest: the same calls from the same state, so a hit gives exactly what the request that made it gave. A
+  request for the same prompt without the snapshot (a system prompt under `--prefix-min` tokens, a first request with no system message) prefills it in one call
+  and may differ at near ties.
+- A conversation's checkpoint (`ckpt_at`) cuts the turn's prefill at its history's end. Resumed at that checkpoint, the
+  next turn prefills only the new tokens; the same whole prompt sent fresh prefills it in one or two other pieces. Both
+  are correct and deterministic, and may differ at near ties (seen: the 20th token of a 3,000-word second turn).
+- `--prefill-chunk-s` cuts a streamed prompt's prefill into timed pieces, whose sizes depend on timing: the one case where
+  the Mac's tokens can depend on timing. With `stbl_cancel` the Mac does not need it (leave it at 0).
+
+Nothing in serve.py compares states or logits across different cuts; the comments that say "bit for bit" name the CUDA
+engine's contract and now say so.
+
 ## 9. Tests
+
+`make -C stbl/mac test` runs every module's tests (`make -C stbl/mac/<module> test`), the engine's below, and serve.py's on
+the stand-in library (`stbl/test_serve.py`, `tests/mac/serve/test_harden.py`; no weights). `make -C stbl/mac test-model`
+runs the suites that load the model (take the engine lock first on a shared machine; `STBL_MEM_CAP_GIB=90` by default):
+`tests/mac/engine/rowcount.py`, `faults.py` (a failed expert or Engram read in forwards of 8, a decode step and the
+prompt pass, through `stbl_mac_fault`: the forward fails, `stbl_mac_idle` shows no pin, lease or Engram ticket left,
+the same sequence after `stbl_reset` gives the same tokens twice, and `stbl_mac_verify_experts` finds every cached expert
+equal to the checkpoint's CRC32C) and `prefill_bits.py` (section 8a). `make -C stbl/mac test-all`: both.
 
 `make -C stbl/mac/engine test` (builds the library first):
 

@@ -231,6 +231,9 @@ bool rows_ready(Engram *e, uint64_t timeout_ns, std::string &err);
 // GPU: layer il's Engram on acts.h [n][4][5120] (the layer's input, before its mHC), from the rows begin read. Encodes
 // into s's compute encoder; the caller makes the GPU wait for the rows (rows_ready + its event) before it.
 void apply(Engram *e, Step &s, int il, const Acts &acts, int n);
+// Host, after a forward failed (its command buffers completed or drained): its rows' slot is given back now, waiting for
+// the reads in flight; a failed read is not reported again (the forward already failed on it).
+void abandon(Engram *e);
 void rollback(Engram *e, int pos);  // the history back to pos positions
 int tickets(const Engram *e);  // a debug check: tickets prepared and not released (at most the last forward's between forwards)
 void reset(Engram *e);

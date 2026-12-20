@@ -1,7 +1,8 @@
 # The Mac engine: stbl/libstbl.dylib, the C interface of stbl/stbl.h for DeepSeek-V4.1 on Metal (docs/mac/engine.md).
 #
 #   make -C stbl/mac            the library (stbl/libstbl.dylib)
-#   make -C stbl/mac test       every module's tests (make -C stbl/mac/<module> test), then the engine's
+#   make -C stbl/mac test       every module's tests (make -C stbl/mac/<module> test), the engine's, serve.py's (stand-in)
+#   make -C stbl/mac test-model the suites that load the model (engine lock first on a shared machine); test-all: both
 #   make -C stbl/mac modules    which modules are built in and which are stubs
 #   make -C stbl/mac clean
 #
@@ -63,7 +64,7 @@ LDFLAGS := -dynamiclib -install_name @rpath/libstbl.dylib -framework Metal -fram
 OBJS := $(patsubst %,$(BUILD)/%.o,$(MAC_SRCS)) $(BUILD)/metal_sources.cpp.o $(SHARED_OBJS)
 DEPS := $(OBJS:.o=.d)
 
-.PHONY: all lib test modules clean
+.PHONY: all lib test test-model test-all modules clean
 .DEFAULT_GOAL := all
 all: $(OUT)
 lib: $(OUT)
@@ -101,10 +102,24 @@ modules:
 	@echo "in:    $(or $(strip $(PRESENT)),none)"
 	@echo "stubs: $(or $(STUBS),none)"
 
-# each present module's own tests, then the engine's (the library first: the engine's tests load it)
+# each present module's own tests, then the engine's (the library first: the engine's tests load it), then serve.py's on
+# the stand-in library (no weights). test-model: the suites that load the model (about 90 GiB: on a shared machine take the
+# engine lock first; STBL_MEM_CAP_GIB=90 by default). test-all: both.
+PY ?= $(firstword $(wildcard $(STBL)/../.venv/bin/python) python3)
+TESTS := $(abspath $(STBL)/../tests/mac)
 test: $(OUT)
 	@set -e; for m in $(PRESENT); do if [ -f $(MAC)/$$m/Makefile ]; then echo "== $$m"; $(MAKE) -C $(MAC)/$$m test; fi; done
 	@echo "== engine"; $(MAKE) -C $(MAC)/engine test
+	@echo "== serve (stand-in library)"; $(PY) $(STBL)/test_serve.py && $(PY) $(TESTS)/serve/test_harden.py
+
+test-model: $(OUT)
+	@set -e; export STBL_MEM_CAP_GIB=$${STBL_MEM_CAP_GIB:-90}; \
+	echo "== rowcount"; if [ -d $(STBL)/../bench/inputs ]; then $(PY) $(TESTS)/engine/rowcount.py; \
+	else echo "rowcount: skipped (no bench/inputs: copy it from another checkout)"; fi; \
+	echo "== faults"; $(PY) $(TESTS)/engine/faults.py; \
+	echo "== prefill_bits"; $(PY) $(TESTS)/engine/prefill_bits.py
+
+test-all: test test-model
 
 clean:
 	rm -rf $(BUILD) $(OUT)

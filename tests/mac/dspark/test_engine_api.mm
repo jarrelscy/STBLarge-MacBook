@@ -21,7 +21,7 @@
 #include "experts/experts.h"
 namespace stbl::mac::experts {
 int resolve(Store *, int, const Route &) { throw std::runtime_error("test: no expert store"); }
-bool wait(Store *, int, uint64_t, std::string &) { return false; }
+bool wait(Store *, int, uint64_t, std::string &, const std::atomic<int64_t> *) { return false; }
 void release(Store *, int) {}
 id<MTLBuffer> pool(const Store *) { return nil; }
 size_t expert_bytes(const Store *, int) { return 0; }

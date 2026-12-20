@@ -867,8 +867,11 @@ kernel void lin_route_prep(device const float *w [[buffer(0)]], device const int
     bool sel = false;
     int sl = -1;
     if (t < np) {
-        sel = (hit[j * a.kt + k] != 0) == (a.pass == 0u);
         sl = slot[j * a.kt + k];
+        // a pair without a slot (-1: a miss the host has not resolved; the layers a failed forward's drain runs) is
+        // left out: grouped by slot, every such pair would be one job of up to n * topk columns, past LinJob's 16
+        // (its writes then went far outside the tables, into the expert pool). Resolved pairs always have one.
+        sel = (hit[j * a.kt + k] != 0) == (a.pass == 0u) && sl >= 0;
     }
     ssel[t] = sel, ssl[t] = sl;
     threadgroup_barrier(mem_flags::mem_threadgroup);

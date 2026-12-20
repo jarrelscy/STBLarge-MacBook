@@ -4,6 +4,7 @@
 #include "cache.h"
 
 #include "../../core/crc32c.h"
+#include "../engine/fault.h"
 
 #include <algorithm>
 #include <chrono>
@@ -329,6 +330,7 @@ void ExpertCache::reader_main() {
       got += r;
     }
     lk.lock();
+    if (ok && !x.guess && fault::hit(fault::kExpertRead)) ok = false;  // stbl_mac_fault (tests): a read someone pinned
     if (--inflight_ < cfg_.hold_inflight && hold_) cv_readers_.notify_one();
     if (is_guess && guess_inflight_-- == cfg_.guess_readers && !guess_q_.empty()) cv_readers_.notify_one();
     st_.bytes_read += got;
@@ -688,6 +690,23 @@ void ExpertCache::pin_counts(int* pinned, int* reading) const {
   int p = 0, r = 0;
   for (uint32_t s = 0; s < cfg_.slots; ++s) p += slots_[s].pins > 0, r += slots_[s].st == St::Reading;
   *pinned = p, *reading = r;
+}
+
+int ExpertCache::verify(uint64_t* bad, int cap) const {
+  std::lock_guard<std::mutex> g(mu_);
+  int n = 0, checked = 0;
+  for (uint32_t s = 0; s < cfg_.slots; ++s) {
+    const Slot& x = slots_[s];
+    if (x.st != St::Ready || x.key < 0) continue;
+    const uint32_t want = src_->crc(x.key / cfg_.max_experts, x.key % cfg_.max_experts);
+    if (!want) continue;
+    ++checked;
+    if (stblcrc::crc32c(0, slot_data(s), kSlotBytes) != want) {
+      if (n < cap) bad[n] = (uint64_t)(x.key / cfg_.max_experts) << 32 | (uint64_t)(x.key % cfg_.max_experts);
+      ++n;
+    }
+  }
+  return checked ? n : -1;
 }
 
 void ExpertCache::reset_stats() {
