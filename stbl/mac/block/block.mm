@@ -234,9 +234,11 @@ Block *load(Ctx *c, st::Model *k, const ModelCfg &cfg, std::string &err) {
             unload(b);
             return nullptr;
         }
+        const linear::Linear::FastScope fast;  // the screening pass's choice (head() below)
         for (int nc : {1, 2, 3, 4, 6, 8, 12, 16}) {
             const linear::Cfg q = linear::Linear::pick(linear::Fmt::FP8, (int)V, (int)D, nc);
-            if (q.mma ? !b->lin.pipeline("mma", linear::Fmt::FP8, 0, q.rs, nc > 8 ? 2 : 1, &le)
+            if (q.mma == 3 ? !b->lin.pipeline("xmma", linear::Fmt::FP8, q.g, q.nsg, 1, &le)
+                : q.mma ? !b->lin.pipeline("mma", linear::Fmt::FP8, 0, q.rs, nc > 8 ? 2 : 1, &le)
                       : !b->lin.pipeline("gemv", linear::Fmt::FP8, q.g, q.rs, nc, &le)) {
                 err = "block: linear: " + le;
                 unload(b);
@@ -391,7 +393,10 @@ void head(Block *b, Step &s, const Acts &a, int n, bool full) {
     // candidates and exact re-score
     linear::Matrix q;
     q.fmt = linear::Fmt::FP8, q.w = {b->hs.q, 0}, q.s = {b->hs.s, 0}, q.rows = V, q.k = D;
-    b->lin.gemv(e, q, {a.xn, 0}, D, {b->z, 0}, V, n, false);
+    {
+        const linear::Linear::FastScope fast;  // any order: the bound holds for every order, the winner is re-scored
+        b->lin.gemv(e, q, {a.xn, 0}, D, {b->z, 0}, V, n, false);
+    }
     if (conc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
     blk_head_screen_z(b->k, e, b->hs, B(b->head), B(a.xn), B(b->z), ids, vals, B(b->counts), B(b->screen_scr), n, V);
 }

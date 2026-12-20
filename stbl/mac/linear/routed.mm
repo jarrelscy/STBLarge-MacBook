@@ -73,13 +73,15 @@ void routed_encode(id<MTLComputeCommandEncoder> e, int dim, int inter, float lim
     if (n > kPos || topk < 1 || topk > kt || kt > kTop) throw std::invalid_argument("linear::routed: n / topk / kt");
     State &st = state(pool.device, dim, inter);
     const ExpertLayout lay = expert_layout(dim, inter, expert_bytes);
-    // jobs of 1 or 2 positions: the row-dot kernels; 3 or more: the simdgroup-matrix ones
+    // jobs of 1 or 2 positions and of 3 or more: two tables (the row-dot kernel compiled for 2 and for n columns), each
+    // column in decode's order either way (linear.h kExactCols)
     const int small = std::min(n, 2), big_min = n >= 3 ? 3 : 0;
     const int njobs = n * topk;
     const Cfg gs = Linear::pick_gate_up(Fmt::FP4, small);
     const Cfg ds = Linear::resolve(Fmt::FP4, dim, inter, small, njobs, Cfg{0, 0, 0, 0});
     const Cfg gb = Linear::pick_gate_up(Fmt::FP4, std::max(n, 3));
-    const Cfg db = Linear::resolve(Fmt::FP4, dim, inter, std::max(n, 3), njobs, Cfg{0, 0, 0, 1});
+    const Cfg db = Linear::resolve(Fmt::FP4, dim, inter, std::max(n, 3), njobs,
+                                  Linear::fast_mode() ? Cfg{0, 0, 0, 1} : Cfg{});
     const int dn_small = (dim + Linear::rows_per_threadgroup(ds) - 1) / Linear::rows_per_threadgroup(ds);
     const int dn_big = (dim + Linear::rows_per_threadgroup(db) - 1) / Linear::rows_per_threadgroup(db);
     const Buf pb{pool, 0}, midb{st.mid, 0}, xqb{st.xq, 0}, js{st.jsmall, 0}, jb{st.jbig, 0};

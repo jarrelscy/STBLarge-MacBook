@@ -51,6 +51,7 @@
 #include "engram/engram.h"
 #include "experts/experts.h"
 #include "experts/layout.h"
+#include "linear/linear.h"
 #include "pf_kernels.h"
 
 namespace stbl::mac::prefill {
@@ -306,6 +307,8 @@ Bufs make_bufs(Prefill *p, int P, int N, int qcap, bool engram, id<MTLBuffer> hb
 
 int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::string &err) {
     const auto t_run = clk::now();
+    // the prompt pass keeps its kernels of before row-count independence (linear.h FastScope): its state as it was
+    const linear::Linear::FastScope fast_kernels;
     // the cache keeps each layer's most used experts of the prompt (STBL_PROMPT_KEEP=0: the plain eviction rule)
     static const bool keep_hot = !getenv("STBL_PROMPT_KEEP") || atoi(getenv("STBL_PROMPT_KEEP")) != 0;
     struct PromptMode {

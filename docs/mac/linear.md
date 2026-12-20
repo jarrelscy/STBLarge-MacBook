@@ -1,7 +1,8 @@
 # linear: the matrix-vector kernels of decode and verify on Metal
 
 `stbl/mac/linear/` holds the kernels that multiply the checkpoint's weights, in their stored formats, by 1 to 16 activation
-rows. It covers decode (1 row) and the speculative verify (2 to 16 rows). It also holds the routed-expert path the engine
+rows. It covers decode (1 row) and the speculative verify (2 to 8 rows), giving each row the same bits whatever the row
+count up to 8 ("Row-count independence"). It also holds the routed-expert path the engine
 calls (`routed`), the fused gate+up+SwiGLU kernels of the routed and shared experts, and the FP8 activation quantization
 those inputs need. Nothing is requantized: FP8 E4M3 with 32x32 UE8M0 scales, FP4 E2M1 with 1x32 UE8M0 scales, BF16 and
 F32 are read as the shards store them.
@@ -103,6 +104,16 @@ the thread holding B elements needs S contiguous inputs. Each input fragment the
 row-dot kernel's input re-reads: that kernel is load-bound beyond 1-2 rows. The sum over k does not depend on the
 permutation.
 
+**Exact simdgroup-matrix (`lin_gemv_xmma`, `lin_gate_up_xmma`)** handles 3-8 rows of forwards (`kExactCols`). It gives
+each column the bits of the row-dot kernel at one column, at the simdgroup-matrix kernel's work per weight. FP32
+`simdgroup_multiply_accumulate` is a sequential FMA chain over its 8 k steps, starting from C: on the M5 Max it matched
+`fma(a7, b7, .. fma(a0, b0, c))` bit for bit on 1.28 M random elements (a probe, not kept in the tree). So one MMA with
+k = Q, A[m][Q] = w[m][32 kb + 4 Q + i] and B[Q][n] = x[n][32 kb + 4 Q + i] is 8 steps of the row-dot kernel's chain i of
+lane kb mod L (L = 32 / G lanes per row) for 8 rows x 8 columns. A simdgroup holds the chains of the lanes congruent to
+its index modulo NSG, at most 4 lanes in registers at a time (more spill: 30x slower). It adds the 4 chains pairwise and
+does the butterfly's upper levels in registers, and the lower levels across simdgroups through threadgroup memory, in
+the row-dot kernel's order. The gate/up variant runs 8 row tiles (4 gate, 4 up) x KS k parts.
+
 **Measured limits on this GPU** (`mmabench`, a microbenchmark not kept in the tree): simdgroup MMA runs at about
 7.5 TMAC/s, with FP32 or FP16 operands alike. FP4 at 8 rows needs about 16 MACs per weight byte, roughly 9 TMAC/s at full
 bandwidth. So FP4 experts with 3+ columns are compute-bound at about 60% of bandwidth. In practice that is rare: in a
@@ -120,9 +131,9 @@ verify most experts are shared by only 1-2 positions, and `routed` sends those j
   (NaN in the format) decode to +-480. No checkpoint tensor has them; the tests cover all 256 codes with these semantics.
 - **Accumulation order** differs from the official kernels, which accumulate an FP8 MMA per 32-k block and then add
   scaled block sums in FP32. The CUDA engine uses a 32-product xor tree per block, then block sums in order. Here:
-  - row-dot: 4 FMA chains per lane, then a butterfly;
-  - simdgroup-matrix: one FP32 accumulator per (row, column) per simdgroup over its chunks (MMA order inside), then the
-    simdgroups in order.
+  - row-dot, and the exact simdgroup-matrix kernel (3-8 rows): 4 FMA chains per lane, then a butterfly;
+  - simdgroup-matrix (9-16 rows, and fast mode): one FP32 accumulator per (row, column) per simdgroup over its chunks
+    (MMA order inside), then the simdgroups in order.
 
   All of them are FP32 sums of the same exact products, so they differ only in rounding. The measured error against
   FP64, relative to sum |terms|, is about 1e-8 for FP8/FP4 (exact products) and up to 2.7e-7 for BF16 x FP32 at 6
@@ -137,6 +148,44 @@ verify most experts are shared by only 1-2 positions, and `routed` sends those j
   official `w2` linear does.
 - Fast math is off for every kernel (`MTLMathModeSafe`).
 
+## Row-count independence
+
+A speculative verify runs 1 + d positions in one forward, and d depends on timing. If a position's values depended on
+the row count, a near-tie between two tokens could resolve differently from run to run, and differently from decode.
+So up to `kExactCols` (8, the engine's widest forward) every kernel gives each column the bits of the one-column call:
+
+- `pick` / `pick_gate_up`: 1-2 columns the row-dot kernel with decode's G (`decode_g`: 32 lanes per row from k 512, 8
+  at k 256 and for the routed down projection, 4 below), 3-8 the exact simdgroup-matrix kernel with the same G. RS, NSG
+  and the column count do not change the order: a column's chains and butterfly depend only on G.
+- `routed` / `routed_encode`: both job tables (1-2 and 3+ positions per expert) through `pick`.
+- `shared_gate_up`: the fused kernel up to 8 columns (the scratch path, `gemv_multi` + SwiGLU, has another order and is
+  used only above).
+- Above 8 columns the faster simdgroup-matrix and matmul2d kernels are used as before.
+
+Fast mode (`Linear::FastScope`, per thread) restores the earlier choice (the simdgroup-matrix kernels from 3 columns)
+for work whose bits cannot reach the tokens through the row count: the prompt pass (`stbl_prefill`, layer-wise and its
+forwards of 8; so a prompt's state is bit for bit f6a1f4a's), the draft head (drafts only change speed) and the output
+head's FP8 screening pass (the bound holds for any order, and the winner is re-scored exactly). Forwards
+(`stbl_step_n`: decode and verify) run with it off. On the Mac `stbl_step_n` is now bit for bit n `stbl_step` calls,
+as `stbl.h` states; `stbl_prefill`'s forwards of 8 are not bit for bit `stbl_step_n` in chunks of 8 any more (they
+use fast mode's kernels), and the layer-wise prefill never was.
+
+**Cost.** The exact kernels are slower than the simdgroup-matrix ones they replace at 3-8 rows (`bench_linear tune`
+with `LIN_TUNE_G`, 6 rows, us per call): wq_b 91 against 78, wo_b 95 / 88, wo_a 80 / 74, shared w2 30 / 26, wkv 12.4 /
+9.9, indexer wq_b 15.6 / 12.1, router 12.7 / 10.3, compressor 13.7 / 12.1, the BF16 head (5-8 rows, once per
+forward) 2,280 / 2,224; wq_a equal, and the shared gate/up faster (63 / 68). At 2 columns the routed gate/up keeps
+decode's 32 lanes per row: 193 us for 6 two-column jobs against 160 with the earlier 16. About +34 us per layer, or 2 ms
+of a 170 ms verify of 6 rows (c-hashtable: 172.6 against 170.6 ms per pass, same rounds by `SUITE_FORCE_ND`).
+`bench_suite.py --tokens 512`, drafting on, 2026-12-20, against f6a1f4a: where both give the same text the loss is 0 to
+1.2% (c-hashtable 28.47 / 28.36 against 28.77 tok/s, replayed rounds 28.77 / 28.86 against 29.16 / 29.15;
+bfcl-multiple_0 25.20 / 25.32 against 25.45, replayed 25.32 / 25.35 against 25.07 / 25.49). Elsewhere f6a1f4a's
+drafting-on text is not its drafting-off text (chat from token 26, en-story 53, lbw-en-98 14), so the rates compare
+different answers (chat 22.72 / 22.92 against 22.30, en-story 18.70 / 18.59 against 19.29, lbw-en-98 20.17 / 20.26
+against 19.03; the five samples' mean 23.07 against 22.97).
+
+The other modules' kernels already compute each row alone: attention (per-row index counts, scores, softmax, PV),
+block's norms, mHC, router scores and head screen, Engram. `tests/mac/engine/rowcount.py` checks the whole forward.
+
 ## Tests (`make -C stbl/mac/linear test`)
 
 Tolerance: a sum must be within gamma_n x sum |terms| of the FP64 reference, with gamma_n = n u / (1 - n u),
@@ -146,7 +195,7 @@ passes. The roundings are checked bit for bit against the same operations applie
 (BF16 outputs, FP8 act quant, SwiGLU). For the SwiGLU, up to 0.1% of values may sit one FP8 step off, where `exp` differs
 by an ulp between the CPU and the GPU; none have so far.
 
-`make test` runs three programs, 142 checks, all passing (2026-12-19):
+`make test` runs four programs, all passing (2026-12-20):
 
 - `test_linear`, synthetic data at the model's shapes:
   - Every FP8 E4M3 code (all 256) at three scales, and every FP4 code byte (both nibbles) at three scales, decoded exactly.
@@ -162,6 +211,14 @@ by an ulp between the CPU and the GPU; none have so far.
 - `test_routed`: `linear::routed` through core's `Step` and the engine's `Acts` / `Route` (the shared copies of their
   headers) for 1, 2, 3, 6 and 8 positions, two passes. Every row is bit-identical to the direct kernels run on that
   pair alone, and no foreign value is written. Up to 36 jobs, 11 of them with 3+ columns.
+- `test_rowcount`: every entry point (gemv on each dense shape and format, with and without BF16 output; grouped;
+  multi; shared gate/up and its sums; `routed_encode`; expert gate/up and down as `routed` configures them) gives each
+  column of a 2-8 column call bit for bit the value of that column alone. All 35 cases pass with 0 differing values.
+- `tests/mac/engine/rowcount.py` (the model; takes the engine lock): prefills a sample's prompt but its last 8 tokens,
+  then runs those 8 as forwards of 1x8, 8, 2x4, 4x2, 3+5, 5+3, 6+2, 7+1, 1+7 and 2+3+3 rows with `STBL_MAC_DUMP`, and
+  compares every stage of every layer of each position bit for bit with the 1-row forwards. At f6a1f4a the first
+  difference was in layer 0 (attention output, shared expert) from 3 rows, and the greedy tokens differed. Now: no
+  difference in any stage, `ROWCOUNT PASS`.
 - `test_real`, on the checkpoint's own tensors (all 48 shards present), layer 2: wq_a, wq_b, wkv, wo_a (grouped),
   wo_b, compressor wkv / wgate (BF16), indexer wq_b / weights_proj / wk, router, shared w1 / w2, the head, mtp.0
   main_proj [5,120 x 15,360], and routed experts {0, 7, 42, 133, 256, 383} read into slots as two preads each (which

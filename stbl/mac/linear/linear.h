@@ -28,6 +28,11 @@ namespace stbl::mac::linear {
 enum class Fmt : int { FP8 = 0, FP4 = 1, BF16 = 2, F32 = 3 };
 
 constexpr int kMaxCols = 16;  // input rows per job (verify of up to 16 positions)
+// Up to this many columns (the engine's widest forward), every kernel computes each column in the order of the
+// one-column (decode) kernel: the row-dot kernels with decode's lanes per row (G), whatever the column count, RS or NSG.
+// So a position's values do not depend on how many positions its forward has (docs/mac/linear.md, "Row-count
+// independence"). Beyond it (the prompt pass's wider calls) the faster simdgroup-matrix and matmul2d kernels are used.
+constexpr int kExactCols = 8;
 
 // One matrix applied to ncol input rows (the job table of lin_gemv / lin_gate_up; layout shared with linear.metal).
 // Column c reads x[xrow[c] * x_stride + xoff ..] and writes y[yrow[c] * y_stride + yoff + r] (gate/up: mid[yrow[c] *
@@ -165,6 +170,21 @@ public:
     // The configuration gemv picks for a shape.
     static Cfg pick(Fmt fmt, int rows, int k, int ncol, int njobs = 1);
     static Cfg pick_gate_up(Fmt fmt, int ncol);
+    // The row-dot kernel's lanes-per-row split G of decode (one column) for a shape: the order every column count up to
+    // kExactCols keeps.
+    static int decode_g(Fmt fmt, int k);
+    // Fast mode (FastScope, per thread): pick / pick_gate_up and the shared expert's path choose as before row-count
+    // independence, for speed only (the simdgroup-matrix kernels from 3 columns, whose order depends on the column count).
+    // For work whose bits do not reach the model's tokens through a row-count dependence: the layer-wise prompt pass
+    // (stbl/mac/prefill: its state stays bit for bit what it was), the draft head (drafts only change speed) and the
+    // output head's FP8 screening pass (block: the winner is re-scored exactly). Forwards (stbl_step_n) run with it off.
+    static void set_fast_mode(bool on);
+    static bool fast_mode();
+    struct FastScope {
+        bool prev;
+        FastScope() : prev(fast_mode()) { set_fast_mode(true); }
+        ~FastScope() { set_fast_mode(prev); }
+    };
     // cfg with its zero fields filled as gemv / gemv_jobs fill them, and the output rows one threadgroup covers.
     static Cfg resolve(Fmt fmt, int rows, int k, int max_ncol, int njobs, Cfg cfg);
     static int rows_per_threadgroup(const Cfg &c);

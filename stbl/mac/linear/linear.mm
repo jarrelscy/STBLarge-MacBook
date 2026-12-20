@@ -132,7 +132,9 @@ id<MTLComputePipelineState> Linear::pipeline(const char *kind, Fmt fmt, int g, i
     const bool tc = strcmp(kind, "tcgu") == 0 || strcmp(kind, "tcdn") == 0;
     const bool wide = strcmp(kind, "wide") == 0;
     const bool mma = strcmp(kind, "mma") == 0 || strcmp(kind, "gumma") == 0;
+    const bool xmma = strcmp(kind, "xmma") == 0 || strcmp(kind, "guxmma") == 0;  // g: G (lanes 32 / G), rs: NSG / KS
     if (wide) snprintf(name, sizeof name, "lin_wide_%s_r%d_t%d", fmt_name(fmt), rs, nc);
+    else if (xmma) snprintf(name, sizeof name, "lin_%s_%s_l%d_s%d_t%d", kind, fmt_name(fmt), 32 / g, rs, nc);
     else if (tc) snprintf(name, sizeof name, "lin_%s_m%d_s%d_k%d", kind, rs, nc, g ? g : 64);
     else if (mma) snprintf(name, sizeof name, "lin_%s_%s_r%d_t%d", kind, fmt_name(fmt), rs, nc);
     else snprintf(name, sizeof name, "lin_%s_%s_g%d_r%d_c%d", kind, fmt_name(fmt), g, rs, nc);
@@ -142,6 +144,9 @@ id<MTLComputePipelineState> Linear::pipeline(const char *kind, Fmt fmt, int g, i
     char inst[160];
     if (wide)
         snprintf(inst, sizeof inst, "\nLIN_WIDE(%s, %s, %d, %d)\n", fmt_enum(fmt), fmt_name(fmt), rs, nc);
+    else if (xmma)
+        snprintf(inst, sizeof inst, "\n%s(%s, %s, %d, %d, %d)\n", strcmp(kind, "xmma") == 0 ? "LIN_XMMA" : "LIN_GU_XMMA",
+                 fmt_enum(fmt), fmt_name(fmt), 32 / g, rs, nc);
     else if (tc)
         snprintf(inst, sizeof inst, "\nLIN_TC(%d, %d, %d)\n", rs, nc, g ? g : 64);
     else if (mma)
@@ -171,13 +176,18 @@ bool Linear::mma_ok(Fmt fmt, int k) {
     return k % (fmt == Fmt::FP4 ? 128 : 64) == 0;
 }
 
-// Measured on the M5 Max (bench_linear tune, docs/mac/linear.md): one row: the row-dot kernel with 32 lanes per row;
-// two rows: the same (FP8 / FP4) or the simdgroup-matrix kernel (BF16); more: the simdgroup-matrix kernel, one row tile
-// per threadgroup (four above 8 columns on large matrices), its simdgroups splitting k 8 ways on small grids, 4 else.
-Cfg Linear::pick(Fmt fmt, int rows, int k, int ncol, int njobs) {
+namespace {
+thread_local bool g_fast = false;
+
+// Fast mode's choice (Linear::FastScope): the kernels as before row-count independence (f6a1f4a), so the
+// layer-wise prefill's state is what it was. Measured on the M5 Max (bench_linear tune, docs/mac/linear.md): one row:
+// the row-dot kernel with 32 lanes per row; two rows: the same (FP8 / FP4) or the simdgroup-matrix kernel (BF16); more:
+// the simdgroup-matrix kernel, one row tile per threadgroup (four above 8 columns on large matrices), its simdgroups
+// splitting k 8 ways on small grids, 4 else.
+Cfg pick_fast(Fmt fmt, int rows, int k, int ncol, int njobs) {
     const int nblk = k / 32;
     Cfg c;
-    const bool mma = mma_ok(fmt, k) && (ncol >= 3 || (ncol == 2 && fmt == Fmt::BF16));
+    const bool mma = Linear::mma_ok(fmt, k) && (ncol >= 3 || (ncol == 2 && fmt == Fmt::BF16));
     if (mma && fmt == Fmt::FP4 && ncol > 8 && k % 128 == 0) {  // FP4 at 9-16 columns: matmul2d (faster only there)
         c.mma = 2, c.g = 128, c.rs = 16, c.nsg = 8;
         return c;
@@ -201,7 +211,7 @@ Cfg Linear::pick(Fmt fmt, int rows, int k, int ncol, int njobs) {
     return c;
 }
 
-Cfg Linear::pick_gate_up(Fmt fmt, int ncol) {
+Cfg pick_gate_up_fast(Fmt fmt, int ncol) {
     Cfg c;
     if (ncol > 8 && fmt == Fmt::FP4) {  // matmul2d: BM 16 columns, 8 simdgroups, k steps of 128 (faster only here)
         c.mma = 2, c.g = 128, c.rs = 16, c.nsg = 8;
@@ -223,6 +233,84 @@ Cfg Linear::pick_gate_up(Fmt fmt, int ncol) {
     c.nsg = 64 / (c.g * c.rs);
     return c;
 }
+}  // namespace
+
+void Linear::set_fast_mode(bool on) { g_fast = on; }
+bool Linear::fast_mode() { return g_fast; }
+
+// The row-dot kernel's G at one column: 32 lanes per row for k of 512 and more, 8 at k 256, 4 below; the routed down
+// projection (FP4, k 2304) 8 lanes (9 blocks each).
+int Linear::decode_g(Fmt fmt, int k) {
+    const int nblk = k / 32;
+    if (fmt == Fmt::FP4 && nblk == 72) return 4;
+    return nblk >= 16 ? 1 : nblk >= 8 ? 4 : 8;
+}
+
+// Measured on the M5 Max (bench_linear tune, docs/mac/linear.md). Up to kExactCols columns: the row-dot kernel with
+// decode's G (row-count independence), RS / NSG by column count. More: the simdgroup-matrix kernel, one row tile per
+// threadgroup (four on large matrices), its simdgroups splitting k 8 ways on small grids, 4 else; FP4 the matmul2d one.
+Cfg Linear::pick(Fmt fmt, int rows, int k, int ncol, int njobs) {
+    if (fast_mode()) return pick_fast(fmt, rows, k, ncol, njobs);
+    Cfg c;
+    if (ncol > kExactCols && mma_ok(fmt, k)) {
+        if (fmt == Fmt::FP4 && k % 128 == 0) {  // FP4 at 9-16 columns: matmul2d (faster only there)
+            c.mma = 2, c.g = 128, c.rs = 16, c.nsg = 8;
+            return c;
+        }
+        c.mma = 1;
+        c.rs = (long)rows * njobs >= 2048 ? (fmt == Fmt::FP4 ? 2 : 4) : 1;
+        const int nch = k / (fmt == Fmt::FP4 ? 128 : 64);
+        const long tiles = (long)(rows + 8 * c.rs - 1) / (8 * c.rs) * njobs;
+        c.nsg = tiles < 400 ? 8 : fmt == Fmt::FP4 ? 2 : 4;
+        while (c.nsg > 1 && c.nsg > nch) c.nsg /= 2;
+        return c;
+    }
+    if (ncol >= 3 && ncol <= kExactCols) {  // decode's order on simdgroup matrices: NSG simdgroups split the blocks (NSG divides 32 / G)
+        // 8 simdgroups at 32 lanes, 4 at 8 (M5 Max, tests/mac/linear/bench_linear tune with LIN_TUNE_G)
+        c.mma = 3, c.g = decode_g(fmt, k), c.rs = 1;
+        c.nsg = c.g == 1 ? 8 : 4;
+        while (c.nsg > 1 && ((32 / c.g) % c.nsg || c.nsg > k / 32)) c.nsg /= 2;
+        return c;
+    }
+    c.mma = 0;
+    c.g = decode_g(fmt, k);
+    c.rs = fmt == Fmt::BF16 && ncol == 1 ? 2 : 1;
+    c.nsg = ncol == 1 ? 4 : 2;
+    // small grids: fewer rows per threadgroup so that the grid fills the GPU
+    while (c.nsg > 1 && (long)(rows + c.nsg * c.g * c.rs - 1) / (c.nsg * c.g * c.rs) * njobs < 160) c.nsg /= 2;
+    return c;
+}
+
+// Up to kExactCols columns the row-dot kernel with decode's G: the routed experts (FP4) 32 lanes per row, the shared
+// expert (FP8) 8 lanes. More: the simdgroup-matrix kernel (matmul2d for FP4).
+Cfg Linear::pick_gate_up(Fmt fmt, int ncol) {
+    if (fast_mode()) return pick_gate_up_fast(fmt, ncol);
+    Cfg c;
+    if (ncol > kExactCols && fmt == Fmt::FP4) {  // matmul2d: BM 16 columns, 8 simdgroups, k steps of 128
+        c.mma = 2, c.g = 128, c.rs = 16, c.nsg = 8;
+        return c;
+    }
+    if (ncol > kExactCols) {  // simdgroup-matrix: R tiles per simdgroup, NSG = (8 / R) x the k split (4)
+        c.mma = 1, c.rs = 4;
+        c.nsg = 8 / c.rs * 4;
+        return c;
+    }
+    if (ncol >= 3) {  // decode's order on simdgroup matrices: 8 tiles x KS k parts (FP4 4, FP8 2)
+        c.mma = 3, c.g = fmt == Fmt::FP4 ? 1 : 4, c.rs = 1;
+        c.nsg = 8 * (fmt == Fmt::FP4 ? 4 : 2);
+        return c;
+    }
+    c.mma = 0;
+    if (fmt == Fmt::FP4) {  // routed: 32 lanes x 4 rows at one column, 2 above
+        c.g = 1;
+        c.rs = ncol == 1 ? 4 : 2;
+    } else {  // shared (FP8): 8 lanes, 1 row at one column, 4 at two
+        c.g = 4;
+        c.rs = ncol == 1 ? 1 : 4;
+    }
+    c.nsg = 64 / (c.g * c.rs);
+    return c;
+}
 
 namespace {
 // a job table passed inline (setBytes, at most 4 KB: 18 jobs)
@@ -234,9 +322,9 @@ void set_inline_jobs(id<MTLComputeCommandEncoder> enc, const std::vector<Job> &j
 Cfg Linear::resolve(Fmt fmt, int rows, int k, int max_ncol, int njobs, Cfg cfg) {
     const Cfg d = pick(fmt, rows, k, max_ncol, njobs);
     if (cfg.mma < 0) cfg.mma = d.mma;
-    if (cfg.mma && !mma_ok(fmt, k)) throw std::invalid_argument("linear::gemv: no simdgroup-matrix kernel for the shape");
+    if (cfg.mma && cfg.mma != 3 && !mma_ok(fmt, k)) throw std::invalid_argument("linear::gemv: no simdgroup-matrix kernel for the shape");
     if (cfg.mma != d.mma) {  // the other kernel's defaults
-        const Cfg o = cfg.mma == 2 ? Cfg{128, 16, 8, 2} : cfg.mma ? Cfg{0, 1, 4, 1} : Cfg{1, 1, 2, 0};
+        const Cfg o = cfg.mma == 3 ? Cfg{decode_g(fmt, k), 1, 4, 3} : cfg.mma == 2 ? Cfg{128, 16, 8, 2} : cfg.mma ? Cfg{0, 1, 4, 1} : Cfg{1, 1, 2, 0};
         if (!cfg.g) cfg.g = o.g;
         if (!cfg.rs) cfg.rs = o.rs;
         if (!cfg.nsg) cfg.nsg = o.nsg;
@@ -247,7 +335,9 @@ Cfg Linear::resolve(Fmt fmt, int rows, int k, int max_ncol, int njobs, Cfg cfg) 
     return cfg;
 }
 
-int Linear::rows_per_threadgroup(const Cfg &c) { return c.mma == 2 ? 64 : c.mma ? 8 * c.rs : c.nsg * c.g * c.rs; }
+int Linear::rows_per_threadgroup(const Cfg &c) {
+    return c.mma == 3 ? 8 : c.mma == 2 ? 64 : c.mma ? 8 * c.rs : c.nsg * c.g * c.rs;
+}
 
 void Linear::encode_gemv(id<MTLComputeCommandEncoder> enc, Fmt fmt, int rows, int k, Buf wbuf, uint64_t w_base,
                          Buf sbuf, uint64_t s_base, Buf jobs, const void *inline_jobs, int njobs, int max_ncol, Buf x,
@@ -267,6 +357,11 @@ void Linear::encode_gemv(id<MTLComputeCommandEncoder> enc, Fmt fmt, int rows, in
         if (fmt != Fmt::FP4 || k % 64 || max_ncol > cfg.rs) throw std::invalid_argument("linear::gemv: matmul2d config");
         p = pipeline("tcdn", fmt, cfg.g, cfg.rs, cfg.nsg, &err);
         per_tg = 64;
+    } else if (cfg.mma == 3) {  // decode's order on simdgroup matrices: NSG divides the lanes per row
+        if (cfg.nsg < 1 || cfg.nsg > 8 || (32 / cfg.g) % cfg.nsg || max_ncol > kExactCols)
+            throw std::invalid_argument("linear::gemv: exact simdgroup-matrix config");
+        p = pipeline("xmma", fmt, cfg.g, cfg.nsg, 1, &err);
+        per_tg = 8;
     } else if (cfg.mma) {
         if (cfg.nsg > 8 || cfg.rs > 4) throw std::invalid_argument("linear::gemv: simdgroup-matrix config");
         p = pipeline("mma", fmt, 0, cfg.rs, max_ncol > 8 ? 2 : 1, &err);
@@ -407,13 +502,19 @@ void encode_gate_up(Linear &L, id<MTLComputeCommandEncoder> enc, Fmt fmt, Buf w1
     const int nc = Linear::cols_instance(max_ncol);
     Cfg d = Linear::pick_gate_up(fmt, max_ncol);
     if (cfg.mma < 0) cfg.mma = d.mma;
-    if (cfg.mma != d.mma) d = cfg.mma == 2 ? Cfg{128, 16, 8, 2} : cfg.mma ? Cfg{0, 2, 8, 1} : Cfg{2, 1, 32, 0};
+    if (cfg.mma != d.mma)
+        d = cfg.mma == 3 ? Cfg{Linear::decode_g(fmt, a.k), 1, 16, 3} : cfg.mma == 2 ? Cfg{128, 16, 8, 2} : cfg.mma ? Cfg{0, 2, 8, 1} : Cfg{2, 1, 32, 0};
     if (!cfg.g) cfg.g = d.g;
     if (!cfg.rs) cfg.rs = d.rs;
     if (!cfg.nsg) cfg.nsg = d.nsg;
     std::string err;
     id<MTLComputePipelineState> p;
-    if (cfg.mma == 2) {
+    if (cfg.mma == 3) {  // decode's order on simdgroup matrices: 8 tiles x KS k parts, KS dividing the lanes per row
+        const int ks = cfg.nsg / 8;
+        if (cfg.nsg % 8 || ks < 1 || ks > 4 || (32 / cfg.g) % ks || max_ncol > kExactCols)
+            throw std::invalid_argument("linear: gate_up exact simdgroup-matrix config");
+        p = L.pipeline("guxmma", fmt, cfg.g, ks, 1, &err);
+    } else if (cfg.mma == 2) {
         if (fmt != Fmt::FP4 || a.k % 64 || max_ncol > cfg.rs) throw std::invalid_argument("linear: gate_up matmul2d config");
         p = L.pipeline("tcgu", fmt, cfg.g, cfg.rs, cfg.nsg, &err);
     } else if (cfg.mma) {
@@ -481,7 +582,7 @@ void Linear::shared_gate_up(id<MTLComputeCommandEncoder> enc, const Matrix &w1, 
     if (w1.fmt != Fmt::FP8 || w3.fmt != Fmt::FP8 || w1.rows != w3.rows || w1.k != w3.k || w1.rows % 32 ||
         ncol < 1 || ncol > kMaxCols)
         throw std::invalid_argument("linear::shared_gate_up: bad shape");
-    if (scratch.buf && ncol >= 3 && w1.w.buf == w3.w.buf && (w1.s.buf == w3.s.buf)) {
+    if (scratch.buf && ncol > (fast_mode() ? 2 : kExactCols) && w1.w.buf == w3.w.buf && (w1.s.buf == w3.s.buf)) {
         const int inter = w1.rows;
         const Matrix m[2] = {w1, w3};
         const Buf y[2] = {scratch, Buf{scratch.buf, scratch.off + (uint64_t)inter * 4}};
@@ -550,17 +651,27 @@ bool Linear::prepare(std::string *err) {
                          {(int)Fmt::FP8, 1024, 4096},  {(int)Fmt::FP8, 5120, 8192},  {(int)Fmt::FP8, 5120, 2304},
                          {(int)Fmt::FP8, 2304, 5120},  {(int)Fmt::BF16, 129280, 5120}, {(int)Fmt::BF16, 384, 5120},
                          {(int)Fmt::FP4, 5120, 2304}};
-    for (int nc : {1, 2, 3, 4, 6, 8, 12, 16}) {
+    // both choices: forwards' and fast mode's (the prompt pass, the draft head; FastScope)
+    const bool was_fast = fast_mode();
+    struct Restore {
+        bool v;
+        ~Restore() { set_fast_mode(v); }
+    } restore{was_fast};
+    for (const bool fast : {false, true})
+    for (int nc : {1, 2, 3, 4, 5, 6, 7, 8, 12, 16}) {
+        set_fast_mode(fast);
         for (auto &s : ks) {
             const Cfg c = pick((Fmt)s[0], s[1], s[2], nc, s[0] == (int)Fmt::FP4 ? 6 : 1);
-            if (c.mma == 2 ? !pipeline("tcdn", (Fmt)s[0], c.g, c.rs, c.nsg, err)
+            if (c.mma == 3   ? !pipeline("xmma", (Fmt)s[0], c.g, c.nsg, 1, err)
+                : c.mma == 2 ? !pipeline("tcdn", (Fmt)s[0], c.g, c.rs, c.nsg, err)
                 : c.mma    ? !pipeline("mma", (Fmt)s[0], 0, c.rs, nc > 8 ? 2 : 1, err)
                            : !pipeline("gemv", (Fmt)s[0], c.g, c.rs, nc, err))
                 return false;
         }
         for (Fmt f : {Fmt::FP4, Fmt::FP8}) {
             const Cfg c = pick_gate_up(f, nc);
-            if (c.mma == 2 ? !pipeline("tcgu", f, c.g, c.rs, c.nsg, err)
+            if (c.mma == 3   ? !pipeline("guxmma", f, c.g, c.nsg / 8, 1, err)
+                : c.mma == 2 ? !pipeline("tcgu", f, c.g, c.rs, c.nsg, err)
                 : c.mma    ? !pipeline("gumma", f, 0, c.rs, nc > 8 ? 2 : 1, err)
                            : !pipeline("gate_up", f, c.g, c.rs, nc, err))
                 return false;

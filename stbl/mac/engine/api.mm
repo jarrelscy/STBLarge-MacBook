@@ -315,6 +315,10 @@ int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits) {
         if (m->cancel.load(std::memory_order_relaxed)) throw std::runtime_error("cancelled");  // nothing written yet
         int r = -1;
         seq_forward(m, [&] {
+            // the prompt pass keeps the kernels of before row-count independence, layer-wise and in forwards of 8 alike,
+            // so a prompt's state is bit for bit f6a1f4a's (docs/mac/linear.md "Row-count independence"); the forwards
+            // of stbl_step_n (decode, verify) are each position's decode values whatever their row count
+            const linear::Linear::FastScope fast_kernels;
             Modules &md = m->mods;
             if (md.prefill && n >= prefill::min_tokens(md.prefill)) {
                 std::string e;
@@ -331,7 +335,7 @@ int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits) {
                 m->pos += n;
                 return;
             }
-            // forwards of 8 positions; the last one's logits (stbl.h: bit for bit as stbl_step_n in chunks of 8)
+            // forwards of 8 positions; the last one's logits (as stbl_step_n in chunks of 8 with fast mode's kernels)
             std::vector<float> lg(logits ? (size_t)kMaxPos * m->cfg.vocab : 0);
             int nx[kMaxPos];
             for (int p = 0; p < n; p += kMaxPos) {

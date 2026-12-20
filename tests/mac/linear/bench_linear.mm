@@ -156,6 +156,8 @@ int main(int argc, char **argv) {
         }
         dense("router bf16 [384 x 5120]", Fmt::BF16, 384, 5120, false);
         dense("head bf16 [129280 x 5120]", Fmt::BF16, 129280, 5120, false);
+        dense("compressor wkv bf16 [512 x 5120]", Fmt::BF16, 512, 5120, false);
+        dense("indexer wq_b fp8 [4096 x 1280]", Fmt::FP8, 4096, 1280, true);
         {
             // routed experts: 6 experts (jobs) per call, in slots of one buffer of >= 512 MiB
             ExpertLayout lay;
@@ -313,10 +315,17 @@ int main(int argc, char **argv) {
             if (only && !strstr(c.name.c_str(), only)) continue;
             const bool gu = c.name.find("gate+up") != std::string::npos;
             const Fmt fmt = c.name.find("fp4") != std::string::npos ? Fmt::FP4 : c.name.find("bf16") != std::string::npos ? Fmt::BF16 : Fmt::FP8;
+            // LIN_TUNE_G=g: row-dot candidates of that G only (the row-count-independent kernels keep decode's G);
+            // LIN_TUNE_MAXN=n: column counts up to n
+            const int only_g = getenv("LIN_TUNE_G") ? atoi(getenv("LIN_TUNE_G")) : 0;
+            const int max_n = getenv("LIN_TUNE_MAXN") ? atoi(getenv("LIN_TUNE_MAXN")) : 16;
+            printf("tune %s: row-dot G %s, columns up to %d\n", c.name.c_str(), only_g ? std::to_string(only_g).c_str() : "any", max_n);
             for (int nc : ncols) {
+                if (nc > max_n) continue;
                 const int reps = std::max(4, std::min(40, (int)(3e9 / c.bytes)));
                 std::vector<Cfg> cand;
                 for (int g : {1, 2, 4, 8})
+                    if (!only_g || g == only_g)
                     for (int rs : {1, 2, 4, 8})
                         for (int nsg : gu ? std::vector<int>{0} : std::vector<int>{1, 2, 4, 8}) {
                             if (gu && 64 / (g * rs) > 32) continue;
@@ -328,6 +337,9 @@ int main(int argc, char **argv) {
                         for (int n : {4, 8})
                             for (int bk : {64, 128})
                                 if (nc <= bm && 64 * bk / 32 % (32 * n) == 0) cand.push_back({bk, bm, n, 2});
+                if (nc >= 2 && nc <= kExactCols)  // decode's order on simdgroup matrices
+                    for (int n : gu ? std::vector<int>{8, 16, 32} : std::vector<int>{1, 2, 4, 8})
+                        cand.push_back({only_g ? only_g : 1, 1, n, 3});
                 if (nc >= 2)
                     for (int rs : {1, 2, 4})
                         for (int n : {1, 2, 4, 8}) {
@@ -337,8 +349,10 @@ int main(int argc, char **argv) {
                 std::vector<std::pair<double, Cfg>> res;
                 for (const Cfg &cfg : cand) {
                     std::string err;
-                    const char *kind = cfg.mma == 2 ? (gu ? "tcgu" : "tcdn") : cfg.mma ? (gu ? "gumma" : "mma") : (gu ? "gate_up" : "gemv");
-                    if (!d.lin.pipeline(kind, fmt, cfg.g, cfg.rs, cfg.mma == 2 ? cfg.nsg : cfg.mma ? (nc > 8 ? 2 : 1) : Linear::cols_instance(nc), &err)) {
+                    const char *kind = cfg.mma == 3 ? (gu ? "guxmma" : "xmma") : cfg.mma == 2 ? (gu ? "tcgu" : "tcdn") : cfg.mma ? (gu ? "gumma" : "mma") : (gu ? "gate_up" : "gemv");
+                    const bool ok = cfg.mma == 3 ? d.lin.pipeline(kind, fmt, cfg.g, gu ? cfg.nsg / 8 : cfg.nsg, 1, &err) != nil
+                                                 : d.lin.pipeline(kind, fmt, cfg.g, cfg.rs, cfg.mma == 2 ? cfg.nsg : cfg.mma ? (nc > 8 ? 2 : 1) : Linear::cols_instance(nc), &err) != nil;
+                    if (!ok) {
                         fprintf(stderr, "%s\n", err.c_str());
                         continue;
                     }
@@ -351,9 +365,11 @@ int main(int argc, char **argv) {
                 const double tdef = time_case(d, c, nc, {}, reps);
                 printf("%-42s n=%-2d default %7.1f us (%3.0f%%)  best:", c.name.c_str(), nc, tdef * 1e6,
                        100 * c.bytes / tdef / 1e9 / g_peak);
-                for (size_t i = 0; i < std::min<size_t>(4, res.size()); i++) {
+                const size_t show = getenv("LIN_TUNE_SHOW") ? atoi(getenv("LIN_TUNE_SHOW")) : 4;
+                for (size_t i = 0; i < std::min<size_t>(show, res.size()); i++) {
                     const Cfg &q = res[i].second;
-                    if (q.mma == 2) printf("  tc m%d s%d k%d %.1f (%3.0f%%)", q.rs, q.nsg, q.g, res[i].first * 1e6, 100 * c.bytes / res[i].first / 1e9 / g_peak);
+                    if (q.mma == 3) printf("  xmma g%d s%d %.1f (%3.0f%%)", q.g, q.nsg, res[i].first * 1e6, 100 * c.bytes / res[i].first / 1e9 / g_peak);
+                    else if (q.mma == 2) printf("  tc m%d s%d k%d %.1f (%3.0f%%)", q.rs, q.nsg, q.g, res[i].first * 1e6, 100 * c.bytes / res[i].first / 1e9 / g_peak);
                     else if (q.mma) printf("  mma r%d s%d %.1f (%3.0f%%)", q.rs, q.nsg, res[i].first * 1e6, 100 * c.bytes / res[i].first / 1e9 / g_peak);
                     else printf("  g%d r%d s%d %.1f (%3.0f%%)", q.g, q.rs, q.nsg, res[i].first * 1e6, 100 * c.bytes / res[i].first / 1e9 / g_peak);
                 }

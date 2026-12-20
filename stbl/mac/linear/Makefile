@@ -12,7 +12,7 @@ T := $(ROOT)/tests/mac/linear
 # core's safetensors reader: the branch's stbl/mac/core once merged, else the shared copy core publishes
 CORE ?= $(if $(wildcard ../core/safetensors.cpp),../core,$(HOME)/src/external/mac-dsv41-shared/core)
 
-all: lib $(B)/test_linear $(B)/bench_linear $(B)/test_real $(B)/test_routed
+all: lib $(B)/test_linear $(B)/bench_linear $(B)/test_real $(B)/test_routed $(B)/test_rowcount
 
 lib: $(B)/liblinear.a
 
@@ -42,6 +42,9 @@ $(B)/test_wide: $(T)/test_wide.mm $(T)/harness.h $(B)/liblinear.a $(B)/mac_ctx.o
 $(B)/test_routed: $(T)/test_routed.mm $(T)/ref.h $(T)/harness.h $(B)/liblinear.a $(B)/mac_ctx.o $(B)/safetensors.o
 	$(CXX) $(CXXFLAGS) $(REF_FLAGS) $< $(B)/liblinear.a $(B)/mac_ctx.o $(B)/safetensors.o $(LIBS) -o $@
 
+$(B)/test_rowcount: $(T)/test_rowcount.mm $(T)/ref.h $(T)/harness.h $(B)/liblinear.a $(B)/mac_ctx.o $(B)/safetensors.o
+	$(CXX) $(CXXFLAGS) $(REF_FLAGS) $< $(B)/liblinear.a $(B)/mac_ctx.o $(B)/safetensors.o $(LIBS) -o $@
+
 $(B)/safetensors.o: $(CORE)/safetensors.cpp $(CORE)/safetensors.h | $(B)
 	$(CXX) -O2 -std=c++17 -I$(CORE) -c $< -o $@
 
@@ -51,10 +54,11 @@ $(B)/test_real: $(T)/test_real.mm $(T)/ref.h $(T)/harness.h $(B)/liblinear.a $(B
 $(B):
 	mkdir -p $@
 
-test: $(B)/test_linear $(B)/test_routed $(B)/test_real $(B)/test_wide
+test: $(B)/test_linear $(B)/test_routed $(B)/test_real $(B)/test_wide $(B)/test_rowcount
 	$(B)/test_linear
 	$(B)/test_wide
 	$(B)/test_routed
+	$(B)/test_rowcount
 	$(B)/test_real
 
 test-quick: $(B)/test_linear

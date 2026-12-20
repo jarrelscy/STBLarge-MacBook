@@ -77,9 +77,10 @@ commit `4b0b8a2`, under the default 90 GiB memory cap. Spark figures are upstrea
 - With drafting off, the output is identical across cache sizes, and with the stall-time guess on or off. Each
   speed change above was checked to give identical tokens, with drafting off and with drafting on
   (`SUITE_FORCE_ND` replays the number of drafts of each round of an earlier run).
-- Known gap: some kernels add in a different order depending on how many rows they process. With drafting on,
-  a near-tie between two tokens can then depend on timing. Making the kernels independent of the row count is
-  the next correctness fix.
+- With drafting on, the output is the same tokens as with drafting off, and the same from run to run. Every
+  kernel of a forward gives a position the same bits whatever the forward's row count (up to 8): the matrix
+  kernels keep the one-row order at 2 to 8 rows (`docs/mac/linear.md`, "Row-count independence";
+  `tests/mac/engine/rowcount.py` checks every stage of every layer). Drafting-off output is unchanged.
 
 ### What you need
 
@@ -159,14 +160,13 @@ python scripts/bench_suite.py summary OUT
 
 ### Next
 
-1. Kernels that give the same bits whatever the row count, so drafting never changes the text.
-2. A lone expert miss takes about 1.9 ms to read, more than one layer's compute. Answers with few accepted drafts
+1. A lone expert miss takes about 1.9 ms to read, more than one layer's compute. Answers with few accepted drafts
    (chat, stories) read only 7 to 8 GB/s of the SSD's 13.7, waiting on misses one layer at a time.
-3. The stall-time guess holds its layer until it finishes, even when the layer's reads land first. That happens in
+2. The stall-time guess holds its layer until it finishes, even when the layer's reads land first. That happens in
    25 to 35% of the layers that wait for reads. The guess writes the next layer's attention cache rows, so letting
    the layer go on needs the guess's attention to write to scratch rows of its own.
-4. Compute each missing expert as soon as its read lands, so a layer does not wait for all of its misses.
-5. Faster prefill of short prompts (under about 1,000 tokens), which still wait on SSD reads.
+3. Compute each missing expert as soon as its read lands, so a layer does not wait for all of its misses.
+4. Faster prefill of short prompts (under about 1,000 tokens), which still wait on SSD reads.
 
 The Metal work builds on [Yide-Milo-Li/STBLarge-MacBook](https://github.com/Yide-Milo-Li/STBLarge-MacBook)'s
 earlier Metal port (its dispatcher and SSD expert cache design). Licence: AGPL-3.0, as upstream.
