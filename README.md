@@ -30,33 +30,35 @@ It is a work in progress. It produces correct text. Its average decode speed is 
 
 Decode speed in tokens per second, from `scripts/bench_suite.py` at its defaults: one sample per process,
 cold start, greedy, DSpark drafting on. Measured on an Apple M5 Max (40-core GPU, 128 GB) on 2026-12-20, at
-commit `4b0b8a2`, under the default 90 GiB memory cap. Spark figures are upstream's chart.
+commit `91c509c`, under the default 90 GiB memory cap. Spark figures are upstream's chart.
 
 | Sample | Mac, 90 GiB cap | DGX Spark |
 |---|---:|---:|
-| Code, C | 30.0 | 31.0 |
-| Code, Python | 25.2 | 26.7 |
-| Tool call, simple | 25.3 | 26.4 |
-| Tool call, parallel | 21.4 | 26.2 |
-| Tool call, multiple | 25.1 | 26.2 |
-| Airline support | 20.2 | 22.2 |
-| Chat | 21.5 | 19.3 |
-| Long document 1 (15,834-token prompt) | 17.8 | 21.3 |
-| Long writing, English | 21.0 | 18.4 |
-| Long writing, Chinese | 20.4 | 19.0 |
-| Essay, Chinese | 19.9 | 17.4 |
-| Story, English | 19.9 | 15.5 |
+| Code, C | 29.5 | 31.0 |
+| Code, Python | 25.4 | 26.7 |
+| Tool call, simple | 25.2 | 26.4 |
+| Tool call, parallel | 21.2 | 26.2 |
+| Tool call, multiple | 25.4 | 26.2 |
+| Airline support | 19.3 | 22.2 |
+| Chat | 22.9 | 19.3 |
+| Long document 1 (15,834-token prompt) | 18.1 | 21.3 |
+| Long writing, English | 21.3 | 18.4 |
+| Long writing, Chinese | 20.6 | 19.0 |
+| Essay, Chinese | 19.5 | 17.4 |
+| Story, English | 18.8 | 15.5 |
 | **Average of these 12** | **22.3** | **22.5** |
 
-- Long document 2 (a 22,435-token prompt) decodes at 18.9 tokens per second.
-- Prefill of the two long prompts is 284 and 292 tokens per second, against the Spark's 277. The prompt pass runs
+- Long document 2 (a 22,435-token prompt) decodes at 19.7 tokens per second.
+- Prefill of the two long prompts is 286 and 290 tokens per second, against the Spark's 277. The prompt pass runs
   layer by layer, so each layer's experts are read from the SSD once per prompt, and the next layer's are read while
   this one computes. Its attention runs 128 rows per call, with each row's sums in the same order as before.
 - What limits decode is reading routed experts from the SSD. The expert cache is 75.6 GiB under the 90 GiB cap,
   against about 104 GiB on the Spark.
-- Under a 100 GiB cap (`STBL_MEM_CAP_GIB=100`) the average is 23.2, above the Spark's 22.5 (Code, C 31.5; Airline
+- Under a 100 GiB cap (`STBL_MEM_CAP_GIB=100`) the average was 23.2 (at `12383f0`, before exact drafting), above the Spark's 22.5 (Code, C 31.5; Airline
   support 22.3; Long document 2 20.2). The cache is then 80.6 GiB: it is one Metal buffer, and that is the largest
   this GPU allows. macOS can start to swap at this cap when other large apps are open.
+- Since drafting became exact (see Quality), drafting-on runs write the drafting-off text. Some samples changed
+  text and so changed speed: Airline support 20.6 to 19.3, Story 19.9 to 18.8, Chat 21.5 to 22.9.
 - The speed went from 19.4 to 22.3 in these changes:
   - The expert store guesses only one layer ahead (`STBL_MAC_LOOKAHEAD`, default 1, was 3).
   - The drafter's routed experts go through the expert store, as the model's own do. This took 6.7 GiB of
@@ -75,12 +77,20 @@ commit `4b0b8a2`, under the default 90 GiB memory cap. Spark figures are upstrea
   median, the same size as the official implementation's own differences when only its chunking changes. The
   largest differences are somewhat bigger (6.8 against 4.5).
 - With drafting off, the output is identical across cache sizes, and with the stall-time guess on or off. Each
-  speed change above was checked to give identical tokens, with drafting off and with drafting on
-  (`SUITE_FORCE_ND` replays the number of drafts of each round of an earlier run).
+  speed change above was checked to give identical tokens.
 - With drafting on, the output is the same tokens as with drafting off, and the same from run to run. Every
   kernel of a forward gives a position the same bits whatever the forward's row count (up to 8): the matrix
   kernels keep the one-row order at 2 to 8 rows (`docs/mac/linear.md`, "Row-count independence";
-  `tests/mac/engine/rowcount.py` checks every stage of every layer). Drafting-off output is unchanged.
+  `tests/mac/engine/rowcount.py` checks every stage of every layer). Drafting-off output is unchanged, and the
+  speed cost is won back by faster exact kernels.
+
+### Serving
+
+- `stblarge serve` closes a connection when a read or write waits longer than `--io-timeout-s` (60 s), for
+  example when a client stops reading a stream. Bad requests get a 400 or 413 reply.
+- When a client leaves during a prompt pass, the pass stops within about a second, and the engine goes back to
+  its state before the request.
+- A second SIGINT or SIGTERM cuts the running request; a third exits at once.
 
 ### What you need
 
