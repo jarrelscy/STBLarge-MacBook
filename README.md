@@ -49,9 +49,9 @@ commit `4b0b8a2`, under the default 90 GiB memory cap. Spark figures are upstrea
 | **Average of these 12** | **22.3** | **22.5** |
 
 - Long document 2 (a 22,435-token prompt) decodes at 18.9 tokens per second.
-- Prefill of the two long prompts is 241 and 245 tokens per second, against the Spark's 277. The prompt pass runs
+- Prefill of the two long prompts is 284 and 292 tokens per second, against the Spark's 277. The prompt pass runs
   layer by layer, so each layer's experts are read from the SSD once per prompt, and the next layer's are read while
-  this one computes. What limits it now is GPU compute.
+  this one computes. Its attention runs 128 rows per call, with each row's sums in the same order as before.
 - What limits decode is reading routed experts from the SSD. The expert cache is 75.6 GiB under the 90 GiB cap,
   against about 104 GiB on the Spark.
 - Under a 100 GiB cap (`STBL_MEM_CAP_GIB=100`) the average is 23.2, above the Spark's 22.5 (Code, C 31.5; Airline
@@ -166,7 +166,7 @@ python scripts/bench_suite.py summary OUT
    25 to 35% of the layers that wait for reads. The guess writes the next layer's attention cache rows, so letting
    the layer go on needs the guess's attention to write to scratch rows of its own.
 4. Compute each missing expert as soon as its read lands, so a layer does not wait for all of its misses.
-5. Faster prefill: the attention part of the prompt pass runs 16 rows per call.
+5. Faster prefill of short prompts (under about 1,000 tokens), which still wait on SSD reads.
 
 The Metal work builds on [Yide-Milo-Li/STBLarge-MacBook](https://github.com/Yide-Milo-Li/STBLarge-MacBook)'s
 earlier Metal port (its dispatcher and SSD expert cache design). Licence: AGPL-3.0, as upstream.
