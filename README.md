@@ -172,10 +172,14 @@ python scripts/bench_suite.py summary OUT
 
 1. A lone expert miss takes about 1.9 ms to read, more than one layer's compute. Answers with few accepted drafts
    (chat, stories) read only 7 to 8 GB/s of the SSD's 13.7, waiting on misses one layer at a time.
-2. The stall-time guess holds its layer until it finishes, even when the layer's reads land first. That happens in
-   25 to 35% of the layers that wait for reads. The guess writes the next layer's attention cache rows, so letting
-   the layer go on needs the guess's attention to write to scratch rows of its own.
-3. Compute each missing expert as soon as its read lands, so a layer does not wait for all of its misses.
+2. The stall-time guess held its layer until it finished, even when the layer's reads landed first. It is now committed
+   only if the reads are still going when the GPU reaches it (`STBL_MAC_SPEC_LAZY`, docs/mac/engine.md); what still
+   holds layers is 0.25 to 0.5 s per 512 tokens. Letting those go too needs the guess's attention to write to scratch
+   rows of its own.
+3. Compute each missing expert as soon as its read lands. Measured, it would save about 36 us per extra miss (0.17 s per
+   512 tokens on chat), less than the extra waits and dispatches every layer would carry: not worth it as such. Of the
+   stall-time guesses, about half are routed but nearly all land late, and the half not routed (134 of 246 GB read on
+   chat) take SSD time from the demand reads.
 4. Faster prefill of short prompts (under about 1,000 tokens), which still wait on SSD reads.
 
 The Metal work builds on [Yide-Milo-Li/STBLarge-MacBook](https://github.com/Yide-Milo-Li/STBLarge-MacBook)'s

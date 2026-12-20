@@ -245,6 +245,11 @@ bool wait(Store* x, int group, uint64_t timeout_ns, std::string& err, const std:
   return x->cache->wait_for(l, timeout_ns, &err, stop);
 }
 
+int pending(Store* x, int group) {
+  const Lease& l = x->leases[group];
+  return l.valid() ? x->cache->pending(l) : 0;
+}
+
 void prefetch(Store* x, int group, const int32_t* ids, int n) {
   if (!x || group < 0 || group >= x->groups || n <= 0) return;
   x->cache->prefetch(group, ids, std::min(n, kMaxGuess));

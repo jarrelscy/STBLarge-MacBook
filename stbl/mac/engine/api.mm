@@ -175,6 +175,7 @@ void load(stbl_model *m, const char *path, int ctx, int expert_slots) {
     m->guess_top = (int)env_int("STBL_PREFETCH", 5);
     // 7 (was 8): forced rounds, 512 tokens, 12 samples +0.4 to +2.0%, same tokens; 6 lost 6% on short tool calls, 4 and 12 lost
     m->spec_top = (int)std::max(0L, std::min(16L, env_int("STBL_MAC_SPEC", 7)));
+    m->spec_lazy = env_int("STBL_MAC_SPEC_LAZY", 1) != 0;
     m->commit_layers = (int)std::max(1L, env_int("STBL_MAC_COMMIT_LAYERS", 4));
     m->spin_ns = (uint64_t)std::max(0L, env_int("STBL_MAC_SPIN_US", 200)) * 1000;
     Modules &md = m->mods;
@@ -659,9 +660,10 @@ void stbl_close(stbl_model *m) {
             stbl::mac::experts::prefetch_stats(m->mods.experts, g);
             stbl::mac::experts::io_stats(m->mods.experts, &by, &ws, &bl);
             fprintf(stderr, "stbl: profile: lookups hit %llu missed %llu | guesses read %llu, routed and landed %llu, routed but late %llu, "
-                    "not routed %llu | %.1f GB read; stall-time guesses %llu runs, %llu experts\n", (unsigned long long)h,
-                    (unsigned long long)mi, (unsigned long long)g[0], (unsigned long long)g[1], (unsigned long long)g[2],
-                    (unsigned long long)g[3], by / 1e9, (unsigned long long)m->spec_runs, (unsigned long long)m->spec_guesses);
+                    "not routed %llu | %.1f GB read; stall-time guesses %llu runs, %llu experts, %llu dropped (reads first)\n",
+                    (unsigned long long)h, (unsigned long long)mi, (unsigned long long)g[0], (unsigned long long)g[1],
+                    (unsigned long long)g[2], (unsigned long long)g[3], by / 1e9, (unsigned long long)m->spec_runs,
+                    (unsigned long long)m->spec_guesses, (unsigned long long)m->spec_dropped);
         }
     }
     try {

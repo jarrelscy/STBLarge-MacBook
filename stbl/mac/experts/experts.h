@@ -42,6 +42,8 @@ int resolve(Store *x, int n, const Route &r);
 // (timeout_ns 0: none). stop: when given, the wait also ends (false, err "cancelled") once *stop is non-zero (looked at
 // every 20 ms; stbl_cancel's flag).
 bool wait(Store *x, int group, uint64_t timeout_ns, std::string &err, const std::atomic<int64_t> *stop = nullptr);
+// The group's distinct experts still being read (0: wait would not block).
+int pending(Store *x, int group);
 // The GPU is past the group's experts: its pins go.
 void release(Store *x, int group);
 // Reads the listed experts of `group` ahead (guesses: demand reads go first; a guess not routed when its group is acquired

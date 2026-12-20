@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
 
 #include "attn/attn_core.h"
 #include "engine/engine.h"
@@ -29,6 +30,33 @@ namespace {
 
 using clk = std::chrono::steady_clock;
 double since(clk::time_point t) { return std::chrono::duration<double>(clk::now() - t).count(); }
+
+// STBL_MAC_PROF_OVERLAP=1 (profiling): for each layer that waits for reads with a stall-time guess, the host polls the
+// guess and the reads instead of waiting, and records when each read lands and when the guess ends; printed at exit.
+struct OverlapProf {
+    bool on = getenv("STBL_MAC_PROF_OVERLAP") && atoi(getenv("STBL_MAC_PROF_OVERLAP"));
+    uint64_t layers = 0, guess_late = 0, misses = 0, multi = 0;
+    double reads_s = 0, guess_s = 0, excess_s = 0, spread_s = 0, first_s = 0, hist[8] = {};
+    double p_s = 0, gpu_s = 0, late_p_s = 0, late_gpu_s = 0, late_land_s = 0, late_spec_s = 0;
+    ~OverlapProf() {
+        if (!on || !layers) return;
+        fprintf(stderr,
+                "overlap profile: %llu stalled layers with a guess, %llu misses (%llu layers with 2+); reads %.1f ms "
+                "(mean %.3f), guess %.1f ms (mean %.3f); guess ended after the reads in %llu layers, holding them %.1f ms "
+                "(mean per layer %.3f ms); first-to-last landing %.1f ms over the 2+ layers; first landing %.1f ms\n",
+                (unsigned long long)layers, (unsigned long long)misses, (unsigned long long)multi, reads_s * 1e3,
+                reads_s * 1e3 / layers, guess_s * 1e3, guess_s * 1e3 / layers, (unsigned long long)guess_late,
+                excess_s * 1e3, excess_s * 1e3 / layers, spread_s * 1e3, first_s * 1e3);
+        fprintf(stderr, "overlap profile: P(il) reached after %.3f ms mean, guess GPU %.3f ms mean; in the late layers: P %.3f, "
+                "GPU %.3f, reads landed %.3f, guess done %.3f ms mean\n", p_s * 1e3 / layers, gpu_s * 1e3 / layers,
+                late_p_s * 1e3 / std::max<uint64_t>(guess_late, 1), late_gpu_s * 1e3 / std::max<uint64_t>(guess_late, 1),
+                late_land_s * 1e3 / std::max<uint64_t>(guess_late, 1), late_spec_s * 1e3 / std::max<uint64_t>(guess_late, 1));
+        fprintf(stderr, "overlap profile: misses per stalled layer:");
+        for (int i = 1; i < 8; i++) fprintf(stderr, " %d:%.0f", i, hist[i]);
+        fprintf(stderr, "\n");
+    }
+};
+OverlapProf g_oprof;
 
 struct Forward {
     stbl_model *m;
@@ -123,7 +151,8 @@ struct Forward {
     // spec_top experts per position into sroute.guess. It writes nothing the forward reads after S(il) except attention
     // cache rows at this forward's positions of layer il + 1, which that layer's real attention writes again before
     // reading them (attn_core.h: every cache is addressed by absolute position). The host waits for it before S(il).
-    Step spec(int il) {
+    // commit false: encoded only; the caller commits it (step_commit) or drops it (step_cmdbuf, never committed).
+    Step spec(int il, bool commit = true) {
         Modules &md = m->mods;
         const ModelCfg &c = m->cfg;
         const Acts &a = m->acts, &g = m->sacts;
@@ -160,7 +189,8 @@ struct Forward {
             step_cmdbuf(k);
             throw;
         }
-        step_commit(k);
+        if (commit) step_commit(k);
+        else step_cmdbuf(k);
         return k;
     }
 
@@ -323,10 +353,61 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits, int *next) 
             const int misses = experts::resolve(md.experts, n, m->routes[il]);
             if (il < 64 && misses > 0) m->prof_layer[il][m->forwards < 20 ? 0 : 1] += misses;
             double waited = 0;
-            // the stall-time guess of layer il + 1, beside this layer's reads (they were started by resolve)
-            if (misses > 0 && m->spec_top > 0 && il + 1 < c.layers && f.stub.empty()) {
-                const auto ts = clk::now();
-                Step sk = f.spec(il);
+            // the stall-time guess of layer il + 1, beside this layer's reads (they were started by resolve). Lazy
+            // (STBL_MAC_SPEC_LAZY, default on): encoded now, committed only if the reads are still going when the GPU
+            // reaches P(il) (the guess's start: the shared and cached experts done); if they land first, the guess is
+            // dropped and the layer goes on at once. In a verify forward the cached experts take long, the reads (often
+            // guessed and started a layer before) land first, and a committed guess held the layer about 0.5 ms more.
+            // The guess only chooses reads, so this changes no value.
+            bool spec_go = misses > 0 && m->spec_top > 0 && il + 1 < c.layers && f.stub.empty();
+            Step sk;
+            const auto ts = clk::now();
+            double polled = 0;  // a dropped guess: the seconds polled for the reads (read wait)
+            if (spec_go) {
+                sk = f.spec(il, !m->spec_lazy);
+                if (m->spec_lazy) {
+                    for (int spin = 0;; spin++) {
+                        if (experts::pending(md.experts, il) == 0) {
+                            spec_go = false;  // dropped: never committed
+                            m->spec_dropped++;
+                            polled = since(ts);
+                            break;
+                        }
+                        if ([m->ev_p signaledValue] >= f.P(il)) {
+                            step_commit(sk);
+                            break;
+                        }
+                        if (spin > 64) std::this_thread::sleep_for(std::chrono::microseconds(10));
+                    }
+                }
+            }
+            if (spec_go) {
+                if (g_oprof.on) {  // poll: the reads' landings and the guess's end
+                    double t_land = -1, t_first = -1, t_spec = -1, t_p = -1;
+                    int left = misses;
+                    for (;;) {
+                        const int p = experts::pending(md.experts, il);
+                        if (p < left) {
+                            if (t_first < 0) t_first = since(ts);
+                            left = p;
+                            if (p == 0) t_land = since(ts);
+                        }
+                        if (t_p < 0 && [m->ev_p signaledValue] >= f.P(il)) t_p = since(ts);
+                        if (t_spec < 0 && sk.cb.status >= MTLCommandBufferStatusCompleted) t_spec = since(ts);
+                        if (t_spec >= 0 && t_land >= 0) break;
+                        std::this_thread::sleep_for(std::chrono::microseconds(5));
+                    }
+                    g_oprof.layers++, g_oprof.misses += misses, g_oprof.hist[std::min(misses, 7)]++;
+                    g_oprof.reads_s += t_land, g_oprof.guess_s += t_spec, g_oprof.first_s += t_first;
+                    if (misses > 1) g_oprof.multi++, g_oprof.spread_s += t_land - t_first;
+                    if (t_p < 0) t_p = t_spec;
+                    const double gpu = sk.cb.GPUEndTime - sk.cb.GPUStartTime;
+                    g_oprof.p_s += t_p, g_oprof.gpu_s += gpu;
+                    if (t_spec > t_land) {
+                        g_oprof.guess_late++, g_oprof.excess_s += t_spec - t_land;
+                        g_oprof.late_p_s += t_p, g_oprof.late_gpu_s += gpu, g_oprof.late_land_s += t_land, g_oprof.late_spec_s += t_spec;
+                    }
+                }
                 step_wait(sk);
                 const int32_t *gs = buf_as<const int32_t>(m->sroute.guess);
                 const int ng = std::min<int>(gs[0], kMaxGuess);
@@ -337,7 +418,7 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits, int *next) 
                 const auto tr = clk::now();
                 std::string e;
                 if (!experts::wait(md.experts, il, m->timeout_ns, e)) throw std::runtime_error("layer " + std::to_string(il) + " experts: " + e);
-                waited = since(tr);
+                waited = since(tr) + polled;
                 m->read_wait_s += waited;
                 m->miss_layers++;
                 uint64_t *w = &m->rwait[(size_t)il * 4];  // stbl_read_wait: waits, stalls (> 50 us), their nanoseconds

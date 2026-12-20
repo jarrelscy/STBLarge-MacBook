@@ -67,7 +67,8 @@ struct stbl_model {
     id<MTLSharedEvent> ev_p = nil;       // layer il's cached experts are done (the guess reads their rows)
     uint64_t p_next = 0;
     id<MTLCommandQueue> spec_q = nil;
-    uint64_t spec_runs = 0, spec_guesses = 0;
+    uint64_t spec_runs = 0, spec_guesses = 0, spec_dropped = 0;  // spec_dropped: lazy guesses not committed (step.mm)
+    bool spec_lazy = true;                                        // STBL_MAC_SPEC_LAZY
     double spec_s = 0;                   // host seconds from the guess's commit to its prefetches
 
     // STBL_TIMING-like counters (stbl_timing): host seconds by section

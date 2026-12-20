@@ -375,7 +375,22 @@ ref: `scripts/bench_suite.py` defaults `--lib` to `stbl/libstbl.so`; on macOS it
 `STBL_DSPARK` (the drafter; serve and bench set 1), `STBL_DRAFT_LAZY` (1), `STBL_HEAD_SCREEN`, `STBL_PREFETCH` (guesses
 per position, 5; 0 none), `STBL_MEM_CAP_GIB` (90), `STBL_CACHE_HEADROOM_GIB`, `STBL_CACHE_RESERVE_GIB`,
 `STBL_CACHE_MAX_GIB`, `STBL_MAC_COMMIT_LAYERS` (layers per command buffer, 4), `STBL_MAC_SPIN_US` (host spin before
-sleeping, 200), `STBL_MAC_STUBS` (open a build with stub modules).
+sleeping, 200), `STBL_MAC_STUBS` (open a build with stub modules), `STBL_MAC_SPEC` (the stall-time guess's experts per
+position, 7; 0 off), `STBL_MAC_SPEC_LAZY` (1: the guess is committed only if the layer's reads are still going when the
+GPU reaches it, else dropped; see below), `STBL_MAC_PROF_OVERLAP` (1: a profile of the stalled layers' reads and
+guesses, printed at exit; it polls, so it slows the run).
+
+**The stall-time guess and the layer's reads** (`STBL_MAC_PROF_OVERLAP`, 512 tokens, drafting on, 2026-12-20). The guess
+of layer il + 1 starts on the GPU only after layer il's shared and cached experts (P(il)), on average 0.5 ms after the
+host commits it (in verify forwards, with many cached experts, up to 1.7 ms), and then runs about 0.5 ms. In 15 to 25%
+of the stalled layers the reads landed first and the guess held the layer on (chat 1,264 of 5,116 layers; en-story 973
+of 6,295), most often before the guess had even started. Lazy: the host encodes the guess, then polls the reads and
+P(il); if the reads land first the guess is never committed and S(il) is set at once (chat 381, en-story 567 guesses
+dropped per 512 tokens), else it is committed as before. What still holds a layer: 0.25 s (chat) and 0.47 s (en-story)
+per 512 tokens, the cases where the reads land while the guess runs; letting those go too would need the guess's
+attention on scratch rows of its own. Computing each missing expert as its read lands would save one expert's compute
+(about 36 us at one position) per extra miss: chat has 4,750 extra misses per 512 tokens, about 0.17 s, less than the
+extra event waits and dispatches every layer would carry. Neither changes a value (the guess only chooses reads).
 
 ## 8. State
 
