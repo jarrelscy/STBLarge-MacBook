@@ -203,10 +203,6 @@ void load(stbl_model *m, const char *path, int ctx, int expert_slots) {
     }
     const int64_t cache = cache_bytes(m, ctx, expert_slots);
     if (!(md.experts = experts::open(md.ctx, md.ckpt, m->cfg, cache, e))) throw std::runtime_error("expert cache: " + e);
-    if (expert_slots <= 0 && cache > 0 && (double)experts::slots(md.experts) * experts::expert_bytes(md.experts, 0) < 0.98 * cache)
-        fprintf(stderr, "stbl: memory: the expert cache holds %d slots (%.1f GiB), one MTLBuffer's most (maxBufferLength %.2f GB)\n",
-                experts::slots(md.experts), experts::slots(md.experts) * (double)experts::expert_bytes(md.experts, 0) / kGiB,
-                md.ctx->dev.maxBufferLength / 1e9);
     warm_routed(m);
     md.prefill = prefill::open(md, ctx, e);  // none: forwards of 8
     if (!md.prefill && !e.empty()) throw std::runtime_error("prefill: " + e);

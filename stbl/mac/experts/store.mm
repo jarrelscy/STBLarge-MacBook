@@ -114,16 +114,21 @@ Store* open(Ctx* c, st::Model* k, const ModelCfg& cfg, int64_t cache_bytes, std:
     x->src = std::make_unique<ShardSource>(x->map, true);
     x->source = "shards " + cfg.dir + " (no packed copy: " + why + ")";
   }
-  uint64_t max_slots = [c->dev maxBufferLength] / kSlotBytes;
+  const uint64_t buf_slots = [c->dev maxBufferLength] / kSlotBytes;  // one MTLBuffer's most
   uint64_t want = cache_bytes < 0 ? (uint64_t)(-cache_bytes) : (uint64_t)cache_bytes / kSlotBytes;
   CacheConfig cc;
-  cc.slots = (uint32_t)std::min(want, max_slots);
+  cc.slots = (uint32_t)std::min<uint64_t>(want, INT32_MAX / 2);
   if (cc.slots < (uint32_t)(2 * kMaxPos * kMaxTopk)) {
     err = "experts: " + std::to_string(cc.slots) + " slots is too few (a verify forward pins up to " +
           std::to_string(2 * kMaxPos * kMaxTopk) + ")";
     return nullptr;
   }
-  cc.max_buffer_bytes = (uint64_t)cc.slots * kSlotBytes;  // one buffer: the engine binds a single pool
+  // As many slots as one MTLBuffer holds; past that, more buffers with one GPU slot numbering (CacheConfig::contiguous):
+  // the kernels bind pool() alone and reach GPU slot g at g * kSlotBytes from its start, as with a single buffer.
+  uint64_t per_buf = buf_slots;  // STBL_MAC_POOL_BUF_SLOTS (testing): fewer, to split a smaller cache over several buffers
+  if (const char* v = getenv("STBL_MAC_POOL_BUF_SLOTS"); v && *v) per_buf = std::max<uint64_t>(3, std::min<uint64_t>(buf_slots, atoll(v)));
+  cc.max_buffer_bytes = std::min<uint64_t>(cc.slots, per_buf) * kSlotBytes;
+  cc.contiguous = true;
   cc.max_layers = x->groups;
   cc.max_experts = kExperts;
   cc.readers = 4;  // 4 x 4 MiB in flight reach the SSD's 13.7 GB/s; more only queues deeper (and delays Engram's rows)
@@ -138,9 +143,20 @@ Store* open(Ctx* c, st::Model* k, const ModelCfg& cfg, int64_t cache_bytes, std:
   cc.verify_crc = vc && strcmp(vc, "1") == 0;
   x->cache = ExpertCache::create(cc, x->src.get(), &err);
   if (!x->cache) return nullptr;
-  if (x->cache->buffer_count() != 1) {
-    err = "experts: the pool did not fit one MTLBuffer";
-    return nullptr;
+  if (x->cache->buffer_count() > 1) {
+    if (!x->cache->gpu_numbered()) {
+      err = "experts: the pool takes several buffers but has no GPU slot numbering";
+      return nullptr;
+    }
+    // The kernels reach the other buffers through pool(): each encoder that binds it calls use_reach (core/mac_ctx.h),
+    // which useResources them. (A residency set on the queues instead cost a third of the decode speed: c-hashtable
+    // 21.1 against 33.1 tok/s at the 100 GiB cap, 47 s of system time against 16.)
+    NSMutableArray<id<MTLBuffer>>* o = [NSMutableArray array];
+    for (int i = 0; i < x->cache->buffer_count(); ++i)
+      if (i != x->cache->pool_buffer()) [o addObject:(__bridge id<MTLBuffer>)x->cache->metal_buffer(i)];
+    buf_reach(pool(x.get()), o);
+    fprintf(stderr, "stbl: experts: %u slots (%.1f GiB) in %d buffers (GPU slot numbers up to %d)\n", cc.slots,
+            (double)cc.slots * kSlotBytes / (1ull << 30), x->cache->buffer_count(), x->cache->gpu_slot((int)cc.slots - 1));
   }
   try {
     x->lookup = ctx_pipeline(c, ctx_library_source(c, "experts_lookup", kLookupSrc), "experts_lookup");
@@ -177,7 +193,7 @@ void close(Store* x) {
 int slots(const Store* x) { return (int)x->cache->config().slots; }
 int free_slots(const Store* x) { return x->cache->free_slots(); }
 size_t expert_bytes(const Store*, int) { return kSlotBytes; }
-id<MTLBuffer> pool(const Store* x) { return (__bridge id<MTLBuffer>)x->cache->metal_buffer(0); }
+id<MTLBuffer> pool(const Store* x) { return (__bridge id<MTLBuffer>)x->cache->metal_buffer(x->cache->pool_buffer()); }
 
 void lookup(Store* x, Step& s, int n, const Route& r) {
   id<MTLComputeCommandEncoder> e = step_encoder(s);
@@ -214,13 +230,11 @@ int resolve(Store* x, int n, const Route& r) {
   if (l.valid()) x->cache->release(l);  // a group served twice without release: the earlier pins go
   l = x->cache->acquire(g, distinct.data(), (int)distinct.size());
   if (!l.valid()) return -1;  // cannot happen with >= 2 * kMaxPos * kMaxTopk slots and only two groups pinned
-  const uint64_t stride = kSlotBytes;
   for (int j = 0; j < n; ++j)
     for (int k = 0; k < tk; ++k) {
       int e = ids[j * kMaxTopk + k];
       size_t i = std::find(distinct.begin(), distinct.end(), e) - distinct.begin();
-      SlotRef ref = x->cache->slot_ref(l.slots[i]);
-      slot[j * kMaxTopk + k] = (int32_t)(ref.offset / stride);
+      slot[j * kMaxTopk + k] = (int32_t)x->cache->gpu_slot(l.slots[i]);  // at slot * stride from pool()'s start
     }
   int pending = x->cache->pending(l);
   // The next group's guesses (block::guess), within the same model (main layers or drafter layers).
@@ -262,14 +276,17 @@ void release(Store* x, int group) {
   x->kept[group].clear();
 }
 
-int64_t borrow(Store* x, size_t bytes) {
+int64_t borrow(Store* x, size_t bytes, id<MTLBuffer>* buf) {
   if (!x || x->borrow_s0 >= 0) return -1;
   const int m = (int)((bytes + kSlotBytes - 1) / kSlotBytes);
-  const int s0 = x->cache->borrow(m);
+  const int s0 = x->cache->borrow(m);  // within one buffer
   if (s0 < 0) return -1;
   x->borrow_s0 = s0, x->borrow_m = m;
-  return (int64_t)s0 * kSlotBytes;
+  const SlotRef r = x->cache->slot_ref(s0);
+  *buf = (__bridge id<MTLBuffer>)x->cache->metal_buffer((int)r.buffer);
+  return (int64_t)r.offset;
 }
+
 
 void give_back(Store* x) {
   if (!x || x->borrow_s0 < 0) return;

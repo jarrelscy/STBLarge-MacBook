@@ -29,34 +29,36 @@ It is a work in progress. It produces correct text. Its average decode speed is 
 ### Speed
 
 Decode speed in tokens per second, from `scripts/bench_suite.py` at its defaults: one sample per process,
-cold start, greedy, DSpark drafting on. Measured on an Apple M5 Max (40-core GPU, 128 GB) on 2026-12-20, at
-commit `91c509c`, under the default 90 GiB memory cap. Spark figures are upstream's chart.
+cold start, greedy, DSpark drafting on. Measured on an Apple M5 Max (40-core GPU, 128 GB) on 2026-12-20: under the
+default 90 GiB memory cap at commit `91c509c`, under a 100 GiB cap (`STBL_MEM_CAP_GIB=100`) at `43e2be9`. Both write
+the same tokens. Spark figures are upstream's chart.
 
-| Sample | Mac, 90 GiB cap | DGX Spark |
-|---|---:|---:|
-| Code, C | 29.5 | 31.0 |
-| Code, Python | 25.4 | 26.7 |
-| Tool call, simple | 25.2 | 26.4 |
-| Tool call, parallel | 21.2 | 26.2 |
-| Tool call, multiple | 25.4 | 26.2 |
-| Airline support | 19.3 | 22.2 |
-| Chat | 22.9 | 19.3 |
-| Long document 1 (15,834-token prompt) | 18.1 | 21.3 |
-| Long writing, English | 21.3 | 18.4 |
-| Long writing, Chinese | 20.6 | 19.0 |
-| Essay, Chinese | 19.5 | 17.4 |
-| Story, English | 18.8 | 15.5 |
-| **Average of these 12** | **22.3** | **22.5** |
+| Sample | Mac, 90 GiB cap | Mac, 100 GiB cap | DGX Spark |
+|---|---:|---:|---:|
+| Code, C | 29.5 | 32.5 | 31.0 |
+| Code, Python | 25.4 | 28.3 | 26.7 |
+| Tool call, simple | 25.2 | 28.0 | 26.4 |
+| Tool call, parallel | 21.2 | 23.2 | 26.2 |
+| Tool call, multiple | 25.4 | 28.1 | 26.2 |
+| Airline support | 19.3 | 22.6 | 22.2 |
+| Chat | 22.9 | 24.1 | 19.3 |
+| Long document 1 (15,834-token prompt) | 18.1 | 20.5 | 21.3 |
+| Long writing, English | 21.3 | 21.0 | 18.4 |
+| Long writing, Chinese | 20.6 | 20.4 | 19.0 |
+| Essay, Chinese | 19.5 | 20.4 | 17.4 |
+| Story, English | 18.8 | 19.5 | 15.5 |
+| **Average of these 12** | **22.3** | **24.1** | **22.5** |
 
-- Long document 2 (a 22,435-token prompt) decodes at 19.7 tokens per second.
+- Long document 2 (a 22,435-token prompt) decodes at 19.7 tokens per second (21.7 under the 100 GiB cap).
 - Prefill of the two long prompts is 286 and 290 tokens per second, against the Spark's 277. The prompt pass runs
   layer by layer, so each layer's experts are read from the SSD once per prompt, and the next layer's are read while
   this one computes. Its attention runs 128 rows per call, with each row's sums in the same order as before.
-- What limits decode is reading routed experts from the SSD. The expert cache is 75.6 GiB under the 90 GiB cap,
-  against about 104 GiB on the Spark.
-- Under a 100 GiB cap (`STBL_MEM_CAP_GIB=100`) the average was 23.2 (at `12383f0`, before exact drafting), above the Spark's 22.5 (Code, C 31.5; Airline
-  support 22.3; Long document 2 20.2). The cache is then 80.6 GiB: it is one Metal buffer, and that is the largest
-  this GPU allows. macOS can start to swap at this cap when other large apps are open.
+- What limits decode is reading routed experts from the SSD. The expert cache is 75.6 GiB under the 90 GiB cap and
+  85.6 GiB under the 100 GiB cap, against about 104 GiB on the Spark.
+- Under the 100 GiB cap the cache takes two Metal buffers, since one is at most 80.6 GiB on this GPU
+  (`docs/mac/experts.md`, "Memory"). Before, it stopped at 80.6 GiB, for an average of 23.2 (at `12383f0`, before
+  exact drafting). The process's peak footprint is 99.0 GiB, on the 22,435-token prompt, and macOS did not swap during
+  the run. macOS can still swap at this cap when other large apps are open.
 - Since drafting became exact (see Quality), drafting-on runs write the drafting-off text. Some samples changed
   text and so changed speed: Airline support 20.6 to 19.3, Story 19.9 to 18.8, Chat 21.5 to 22.9.
 - The speed went from 19.4 to 22.3 in these changes:
@@ -151,7 +153,7 @@ The engine keeps about 18 GiB of weights resident: attention, shared experts, th
 and Engram's small parts. Everything left under the cap is the expert cache.
 
 - The default cap is **90 GiB**. That leaves room for macOS and a few apps.
-- Use `--mem-cap 100` (or `STBL_MEM_CAP_GIB=100`) when little else is open. It is about 5% faster on average.
+- Use `--mem-cap 100` (or `STBL_MEM_CAP_GIB=100`) when little else is open. It is about 8% faster on average (24.1 against 22.3 tokens per second).
 - Upstream's `--reserve`, `--headroom` and `--cache-max-gib` still work.
 - Nothing else large can run at the same time.
 

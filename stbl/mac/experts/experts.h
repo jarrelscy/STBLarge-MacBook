@@ -20,13 +20,17 @@ namespace stbl::mac::experts {
 struct Store;
 
 // groups: the main model's layers (0 .. layers - 1), then the drafter's (layers .. layers + ds_layers - 1).
-// cache_bytes >= 0: the slots may take that many bytes; < 0: -cache_bytes slots. Either is clamped to one MTLBuffer
-// (the device's maxBufferLength: 86.59 GB on the M5 Max = 4,599 slots of 18,825,216 bytes, 80.6 GiB).
+// cache_bytes >= 0: the slots may take that many bytes; < 0: -cache_bytes slots. Past one MTLBuffer's most (the device's
+// maxBufferLength: 86.59 GB on the M5 Max = 4,599 slots of 18,825,216 bytes, 80.6 GiB) the slots go on in more buffers,
+// numbered on the GPU so that pool() still reaches every slot at slot * expert_bytes (cache.h, CacheConfig::contiguous).
 Store *open(Ctx *c, st::Model *k, const ModelCfg &cfg, int64_t cache_bytes, std::string &err);
 void close(Store *x);
 int slots(const Store *x);
 int free_slots(const Store *x);
 size_t expert_bytes(const Store *x, int group);  // the slot stride: slot s starts at s * expert_bytes in pool()
+// The slots' buffer the kernels bind. With several buffers, the slots of the others lie past its end in GPU addresses (the
+// slot numbers the store gives, r.slot and its device table, are GPU numbers); an encoder whose kernels read slots calls
+// use_reach(e, pool) (core/mac_ctx.h), which makes the others resident for it.
 id<MTLBuffer> pool(const Store *x);
 
 // GPU: for the n positions, r.ids -> r.slot (the slot, or -1) and r.hit (1/0) through the device slot table, and
@@ -74,9 +78,10 @@ void prompt_counts(Store *x, int group, const int *experts, const int *counts, i
 void keep(Store *x, int group);
 int pin_ahead(Store *x, int group, const int32_t *ids, int n);
 // The prompt pass's residual streams live in the cache's memory while it runs: borrow(x, bytes) takes enough contiguous
-// slots out of the cache (their experts dropped; none pinned or being read) and returns the byte offset in pool() where
-// they start, or -1; give_back(x) returns them (once the GPU is done with them). One borrow at a time.
-int64_t borrow(Store *x, size_t bytes);
+// slots out of the cache (their experts dropped; none pinned or being read), all in one buffer, and returns that buffer in
+// *buf and the byte offset in it where they start, or -1; give_back(x) returns them (once the GPU is done with them). One
+// borrow at a time.
+int64_t borrow(Store *x, size_t bytes, id<MTLBuffer> *buf);
 void give_back(Store *x);
 void stats(const Store *x, uint64_t *hits, uint64_t *misses);
 int keys(const Store *x, uint64_t *keys, int cap);  // layer << 32 | expert, the most used first

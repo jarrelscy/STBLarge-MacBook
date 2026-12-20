@@ -320,9 +320,24 @@ release.
 
 - 18,825,216 B per slot.
 - The engine's 90 GiB cap leaves about 70 to 72 GB, which is 3,700 to 3,830 slots.
-- **One `MTLBuffer` is at most 86.59 GB on this device (`maxBufferLength`), so at most 4,599 slots (80.6 GiB).** The
-  engine binds a single `pool`. A cache above 80.6 GiB would need a second pool buffer, and `linear::routed` would have
-  to take (buffer, offset) per slot. Not needed under the 90 GiB cap.
+- **One `MTLBuffer` is at most 86.59 GB on this device (`maxBufferLength`), so at most 4,599 slots (80.6 GiB).** A
+  larger cache takes more buffers (`CacheConfig::contiguous`), and the kernels still bind one `pool` and take a slot as
+  `slot * kSlotBytes` from its start:
+  - The slots get GPU numbers. The pool is the buffer at the lowest GPU address. A slot of another buffer is numbered by
+    its GPU address's distance from the pool's start, in slots. Each buffer holds one slot fewer and places its first
+    slot within that slack so that the distance is a whole number of slots.
+  - The device slot table and `r.slot` hold GPU numbers (`ExpertCache::gpu_slot`). Nothing else changes: the route
+    kernels, the prompt pass and the drafter compute the same offsets from the pool.
+  - The other buffers are reached through the pool's pointer, not bound. Each encoder that binds the pool calls
+    `use_reach(e, pool)` (core), which calls `useResource` on the others: the engine's routed experts, `linear::routed_encode`
+    (the drafter's) and the prompt pass's experts. Without it the GPU reads stale or wrong bytes from them and the tokens
+    change. A residency set on the queues also gives the right tokens, but it cost a third of the decode speed
+    (c-hashtable at the 100 GiB cap: 21.1 against 33.1 tok/s, 47 s of system time against 16).
+  - `STBL_MAC_POOL_BUF_SLOTS=N` (testing) puts at most N slots in a buffer, to run the several-buffer path at a smaller cap.
+  - A Metal heap cannot do this: on this device a heap is also at most `maxBufferLength`. Plain buffers allocated one after
+    another land 32 KiB apart on the GPU, but nothing promises that, hence the numbering.
+  - The prompt pass's borrowed slots stay within one buffer, which it binds with its own offset.
+  - With one buffer (any cache up to 80.6 GiB, so the 90 GiB cap) the allocation and numbering are as before.
 - Small fixed costs: the device slot table is 66 KB and each reader thread's pieces are in the slots themselves.
 - The UBC stays empty for expert reads, because the reads are aligned and use F_NOCACHE.
 
@@ -476,7 +491,6 @@ Tools:
   to pick reads. That belongs to the engine and block; the store already settles such guesses.
 - **Accept-heat** (`accept_heat.h`, off by default upstream): subtracting counts of experts routed only by rejected
   draft positions. The policy has no hook for it yet.
-- **A second pool buffer** for caches above 80.6 GiB. Not needed under the 90 GiB cap.
 - **The prefetch queue's depth** is not capped by count. Guesses yield to demand pieces and are dropped when their
   layer routes, but a burst of 32 guesses queues 32 x 5 pieces.
 - **Timings with the GPU running the model alongside.** The SSD's reads and the GPU's memory traffic share the memory
@@ -489,8 +503,6 @@ Tools:
     `rows_ready`.
   - Read `experts::io_stats` for `stbl_io_bytes`, `stbl_read_wait` and `stbl_blocking`.
   - Both functions are in `experts.h` but not in the expected header yet.
-  - The cache is clamped to 4,599 slots (80.6 GiB, one MTLBuffer). The engine's "about 82 GiB" under the 100 GiB cap
-    would be clamped.
   - Write route traces (`<token> <layer> <ids...>`) from a run, for the simulator.
 - **linear.**
   - `routed` reads slot s at `s * expert_bytes(x, group)` in `pool(x)`, with the six tensors at `SlotOffsets::`

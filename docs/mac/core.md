@@ -193,7 +193,8 @@ Some tensors exist on only one of them:
 - No offline `.metallib`: the Metal Toolchain is not installed (`xcodebuild -downloadComponent MetalToolchain` would
   add it). The runtime compile of each library takes tens of ms and happens once per process. The library cache does
   not watch file mtimes.
-- No `MTLResidencySet` or heap helpers yet. Add them if `engine` or `experts` measure residency faults.
+- No `MTLResidencySet` or heap helpers. `buf_reach` / `use_reach` make the buffers a kernel reaches through another
+  buffer's pointer resident for an encoder (`useResource`): the expert pool's other slot buffers (docs/mac/experts.md).
 - No GPU-side timestamp counters inside a command buffer: timing is per step (command buffer). For finer timing, split
   the work into several steps in a test.
 

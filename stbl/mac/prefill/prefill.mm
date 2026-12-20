@@ -391,10 +391,11 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
             attn_set_rows(am, arows);
         }
         int64_t h_off = -1;
+        id<MTLBuffer> h_buf = nil;
         const int borrow_slots = (int)((h_bytes + experts::expert_bytes(md.experts, 0) - 1) / experts::expert_bytes(md.experts, 0));
-        if (borrow_h && experts::slots(md.experts) - borrow_slots >= 3 * E + 64 && (h_off = experts::borrow(md.experts, h_bytes)) >= 0)
+        if (borrow_h && experts::slots(md.experts) - borrow_slots >= 3 * E + 64 && (h_off = experts::borrow(md.experts, h_bytes, &h_buf)) >= 0)
             cleanup.borrowed = true;
-        Bufs b = make_bufs(p, Pmax, n, std::min(p->rows_cap, Pmax * K), eng != nullptr, h_off >= 0 ? experts::pool(md.experts) : nil,
+        Bufs b = make_bufs(p, Pmax, n, std::min(p->rows_cap, Pmax * K), eng != nullptr, h_off >= 0 ? h_buf : nil,
                            h_off >= 0 ? (size_t)h_off : 0);
         const st::Tensor &emb = md.ckpt->need("embed.weight");
         if (masks) KEEP = ctx_alloc(cx, (size_t)n * ks + 64);
@@ -599,6 +600,7 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                         ex.cnt = PB(ab, o_cnt), ex.yi = PB(ab, o_yi), ex.wt = PB(ab, o_wt), ex.items = PB(ab, o_it);
                         ex.gu = PB(b.gu), ex.midq = PB(b.midq), ex.eo = PB(b.EO);
                         ex.ne = nb, ex.Q = rows, ex.widest = 0, ex.D = (int)D, ex.I = (int)I, ex.limit = c.swiglu_limit, ex.lay = lay;
+                        use_reach(ee, experts::pool(md.experts));  // the pool's other slot buffers, reached through it
                         pf_experts(p->k, ee, ex);
                         barrier(ee);
                         a = z;

@@ -217,9 +217,9 @@ the cap, the fixed part, the headroom and the cache; `stblarge doctor` shows the
 Measured at load (ctx 32,768): fixed 10.0 GiB without the drafter (block, attn, Engram's 0.36 GB, activations); the
 drafter adds 9.99 GB (its experts resident: it does not use the store) and keeps its own 1.32 GB copy of the embedding
 (request below). With the drafter: fixed about 19.3 GiB, head 4.1 + 2 (the chat's reserve), cache about 64.6 GiB =
-3,680 slots of 18,825,216 B (24% of the 15,360 experts). The store keeps its slots in one MTLBuffer, at most
-maxBufferLength (86.59 GB = 4,599 slots, 80.6 GiB); a larger cache is clamped and `stbl_open` says so (a cap of 100 GiB
-without the drafter would reach it).
+3,680 slots of 18,825,216 B (24% of the 15,360 experts). One MTLBuffer holds at most
+maxBufferLength (86.59 GB = 4,599 slots, 80.6 GiB); a larger cache takes more buffers, numbered on the GPU so that the
+kernels still bind one pool (docs/mac/experts.md, "Memory").
 
 ## 4. Time budget: 45 ms per token (22.2 tok/s)
 
