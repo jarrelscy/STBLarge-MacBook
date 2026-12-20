@@ -69,7 +69,7 @@ const char *fmt_enum(Fmt f) {
 // the argument blocks of linear.metal
 struct GemvArgs {
     uint64_t w_base, s_base;
-    uint32_t rows, k, nblk, x_stride, y_stride, round_out, srow_stride, x_by_yrow;
+    uint32_t rows, k, nblk, x_stride, y_stride, round_out, srow_stride, x_by_yrow, wide_cols;
 };
 struct GateUpArgs {
     uint64_t w1, s1, w3, s3;
@@ -130,15 +130,19 @@ int Linear::cols_instance(int ncol) {
 id<MTLComputePipelineState> Linear::pipeline(const char *kind, Fmt fmt, int g, int rs, int nc, std::string *err) {
     char name[96];
     const bool tc = strcmp(kind, "tcgu") == 0 || strcmp(kind, "tcdn") == 0;
+    const bool wide = strcmp(kind, "wide") == 0;
     const bool mma = strcmp(kind, "mma") == 0 || strcmp(kind, "gumma") == 0;
-    if (tc) snprintf(name, sizeof name, "lin_%s_m%d_s%d_k%d", kind, rs, nc, g ? g : 64);
+    if (wide) snprintf(name, sizeof name, "lin_wide_%s_r%d_t%d", fmt_name(fmt), rs, nc);
+    else if (tc) snprintf(name, sizeof name, "lin_%s_m%d_s%d_k%d", kind, rs, nc, g ? g : 64);
     else if (mma) snprintf(name, sizeof name, "lin_%s_%s_r%d_t%d", kind, fmt_name(fmt), rs, nc);
     else snprintf(name, sizeof name, "lin_%s_%s_g%d_r%d_c%d", kind, fmt_name(fmt), g, rs, nc);
     std::lock_guard<std::mutex> lk(impl_->mu);
     auto it = impl_->pipes.find(name);
     if (it != impl_->pipes.end()) return it->second;
     char inst[160];
-    if (tc)
+    if (wide)
+        snprintf(inst, sizeof inst, "\nLIN_WIDE(%s, %s, %d, %d)\n", fmt_enum(fmt), fmt_name(fmt), rs, nc);
+    else if (tc)
         snprintf(inst, sizeof inst, "\nLIN_TC(%d, %d, %d)\n", rs, nc, g ? g : 64);
     else if (mma)
         snprintf(inst, sizeof inst, "\n%s(%s, %s, %d, %d)\n", strcmp(kind, "mma") == 0 ? "LIN_MMA" : "LIN_GU_MMA",
@@ -248,8 +252,13 @@ int Linear::rows_per_threadgroup(const Cfg &c) { return c.mma == 2 ? 64 : c.mma 
 void Linear::encode_gemv(id<MTLComputeCommandEncoder> enc, Fmt fmt, int rows, int k, Buf wbuf, uint64_t w_base,
                          Buf sbuf, uint64_t s_base, Buf jobs, const void *inline_jobs, int njobs, int max_ncol, Buf x,
                          int x_stride, Buf y, int y_stride, bool round_bf16, bool x_by_yrow, Cfg cfg, Buf indirect) {
-    if (k % 32 || rows <= 0 || njobs <= 0 || max_ncol < 1 || max_ncol > kMaxCols)
+    if (k % 32 || rows <= 0 || njobs <= 0 || max_ncol < 1)
         throw std::invalid_argument("linear::gemv: bad shape");
+    if (max_ncol > kMaxCols) {  // many columns: each output as the 16-column call gives it
+        encode_gemv_wide(enc, fmt, rows, k, wbuf, w_base, sbuf, s_base, inline_jobs, njobs, max_ncol, x, x_stride, y, y_stride,
+                         round_bf16, x_by_yrow, cfg, indirect);
+        return;
+    }
     cfg = resolve(fmt, rows, k, max_ncol, njobs, cfg);
     std::string err;
     id<MTLComputePipelineState> p;
@@ -287,6 +296,50 @@ void Linear::encode_gemv(id<MTLComputeCommandEncoder> enc, Fmt fmt, int rows, in
             threadsPerThreadgroup:MTLSizeMake(32 * cfg.nsg, 1, 1)];
 }
 
+// ncol > 16 columns in whole groups of 16, column c reading x row c and writing y row c (the inline jobs' xrow / yrow
+// are the identity): the configuration of a 16-column call (so its NSG, the split of k, that fixes each output's sum
+// order); the simdgroup-matrix kernel over 8 CT columns a threadgroup (lin_gemv_wide: the same sums), else the 16-column
+// calls one after the other.
+void Linear::encode_gemv_wide(id<MTLComputeCommandEncoder> enc, Fmt fmt, int rows, int k, Buf wbuf, uint64_t w_base, Buf sbuf,
+                              uint64_t s_base, const void *inline_jobs, int njobs, int ncol, Buf x, int x_stride, Buf y,
+                              int y_stride, bool round_bf16, bool x_by_yrow, Cfg cfg, Buf indirect) {
+    if (ncol % kMaxCols || !inline_jobs || x_by_yrow || indirect.buf)
+        throw std::invalid_argument("linear::gemv: more than 16 columns only in groups of 16, inline jobs, x row = column");
+    cfg = resolve(fmt, rows, k, kMaxCols, njobs, cfg);
+    std::vector<Job> jb((const Job *)inline_jobs, (const Job *)inline_jobs + njobs);
+    for (Job &j : jb) {
+        j.ncol = kMaxCols;
+        for (int c = 0; c < kMaxCols; c++) j.xrow[c] = c, j.yrow[c] = c;
+    }
+    // row tiles, column tiles per threadgroup (test_wide: 4, 2 the fastest; 0 column tiles: calls of 16)
+    static const int wr = [] { const char *v = getenv("STBL_LIN_WIDE_R"); return v && *v ? atoi(v) : 4; }();
+    static const int wt = [] { const char *v = getenv("STBL_LIN_WIDE_CT"); return v && *v ? atoi(v) : 2; }();
+    if (cfg.mma != 1 || wt <= 0) {
+        for (int c0 = 0; c0 < ncol; c0 += kMaxCols)
+            encode_gemv(enc, fmt, rows, k, wbuf, w_base, sbuf, s_base, {}, jb.data(), njobs, kMaxCols,
+                        Buf{x.buf, x.off + (uint64_t)c0 * x_stride * 4}, x_stride, Buf{y.buf, y.off + (uint64_t)c0 * y_stride * 4},
+                        y_stride, round_bf16, false, cfg);
+        return;
+    }
+    if (cfg.nsg > 8 || wr * wt > 16) throw std::invalid_argument("linear::gemv: wide config");
+    std::string err;
+    id<MTLComputePipelineState> p = pipeline("wide", fmt, 0, wr, wt, &err);
+    if (!p) throw std::runtime_error(err);
+    GemvArgs a = {};
+    a.w_base = w_base, a.s_base = s_base;
+    a.rows = rows, a.k = k, a.nblk = k / 32, a.x_stride = x_stride, a.y_stride = y_stride;
+    a.round_out = round_bf16, a.srow_stride = k / 32, a.x_by_yrow = 0, a.wide_cols = ncol;
+    [enc setComputePipelineState:p];
+    [enc setBuffer:wbuf.buf offset:wbuf.off atIndex:0];
+    [enc setBuffer:(sbuf.buf ? sbuf.buf : wbuf.buf) offset:(sbuf.buf ? sbuf.off : wbuf.off) atIndex:1];
+    [enc setBuffer:x.buf offset:x.off atIndex:2];
+    [enc setBuffer:y.buf offset:y.off atIndex:3];
+    [enc setBytes:&a length:sizeof a atIndex:4];
+    [enc setBytes:jb.data() length:njobs * sizeof(Job) atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake((rows + 8 * wr - 1) / (8 * wr), njobs, (ncol + 8 * wt - 1) / (8 * wt))
+        threadsPerThreadgroup:MTLSizeMake(32 * cfg.nsg, 1, 1)];
+}
+
 void Linear::gemv_jobs(id<MTLComputeCommandEncoder> enc, Fmt fmt, int rows, int k, Buf wbuf, uint64_t w_base, Buf sbuf,
                        uint64_t s_base, Buf jobs, int njobs, int max_ncol, Buf x, int x_stride, Buf y, int y_stride,
                        bool round_bf16, Cfg cfg, bool x_by_yrow) {
@@ -301,7 +354,7 @@ void Linear::gemv(id<MTLComputeCommandEncoder> enc, const Matrix &m, Buf x, int 
 
 void Linear::gemv_grouped(id<MTLComputeCommandEncoder> enc, const Matrix &m, int rows_per_group, int group_x_stride,
                           Buf x, int x_stride, Buf y, int y_stride, int ncol, bool round_bf16, Cfg cfg) {
-    if (rows_per_group <= 0 || m.rows % rows_per_group || ncol < 1 || ncol > kMaxCols)
+    if (rows_per_group <= 0 || m.rows % rows_per_group || ncol < 1)
         throw std::invalid_argument("linear::gemv_grouped: bad shape");
     if (m.fmt == Fmt::FP8 && rows_per_group != m.rows && rows_per_group % 32)
         throw std::invalid_argument("linear: FP8 groups of 32-row blocks");
@@ -316,8 +369,8 @@ void Linear::gemv_grouped(id<MTLComputeCommandEncoder> enc, const Matrix &m, int
         j.soff = m.fmt == Fmt::FP8   ? (uint64_t)g * (rows_per_group / 32) * (m.k / 32)
                  : m.fmt == Fmt::FP4 ? (uint64_t)g * rows_per_group * (m.k / 32)
                                      : 0;
-        j.ncol = ncol, j.yoff = g * rows_per_group, j.xoff = g * group_x_stride;
-        for (int c = 0; c < ncol; c++) j.xrow[c] = c, j.yrow[c] = c, j.weight[c] = 1.f;
+        j.ncol = std::min(ncol, kMaxCols), j.yoff = g * rows_per_group, j.xoff = g * group_x_stride;
+        for (int c = 0; c < std::min(ncol, kMaxCols); c++) j.xrow[c] = c, j.yrow[c] = c, j.weight[c] = 1.f;
     }
     encode_gemv(enc, m.fmt, rows_per_group, m.k, m.w, 0, m.s, 0, {}, jobs.data(), groups, ncol, x, x_stride, y, y_stride,
                 round_bf16, false, cfg);
@@ -325,7 +378,7 @@ void Linear::gemv_grouped(id<MTLComputeCommandEncoder> enc, const Matrix &m, int
 
 void Linear::gemv_multi(id<MTLComputeCommandEncoder> enc, const Matrix *m, const Buf *y, const int *y_stride, int nm,
                         Buf x, int x_stride, int ncol, bool round_bf16, Cfg cfg) {
-    if (nm < 1 || nm > 18 || ncol < 1 || ncol > kMaxCols) throw std::invalid_argument("linear::gemv_multi: bad shape");
+    if (nm < 1 || nm > 18 || ncol < 1) throw std::invalid_argument("linear::gemv_multi: bad shape");
     // one weight buffer, one scale buffer, one output buffer bound: matrices are addressed by their offsets in them
     id<MTLBuffer> wb = m[0].w.buf, sb = m[0].s.buf ? m[0].s.buf : m[0].w.buf, yb = y[0].buf;
     int rows = 0;
@@ -337,8 +390,8 @@ void Linear::gemv_multi(id<MTLComputeCommandEncoder> enc, const Matrix *m, const
         Job &j = jobs[i];
         j.woff = m[i].w.off, j.soff = m[i].s.buf ? m[i].s.off : 0;
         if (y[i].off / 4 > 0xffffffffull) throw std::invalid_argument("linear::gemv_multi: y offset beyond 16 GB");
-        j.ncol = ncol, j.rows = m[i].rows, j.yoff = (uint32_t)(y[i].off / 4);
-        for (int c = 0; c < ncol; c++) j.xrow[c] = c, j.yrow[c] = c, j.weight[c] = 1.f;
+        j.ncol = std::min(ncol, kMaxCols), j.rows = m[i].rows, j.yoff = (uint32_t)(y[i].off / 4);
+        for (int c = 0; c < std::min(ncol, kMaxCols); c++) j.xrow[c] = c, j.yrow[c] = c, j.weight[c] = 1.f;
         rows = std::max(rows, m[i].rows);
     }
     Buf wbuf{wb, 0}, sbuf{sb, 0};

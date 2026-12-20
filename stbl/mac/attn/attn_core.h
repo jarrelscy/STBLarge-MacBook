@@ -78,6 +78,11 @@ void attn_encode(AttnModule *m, id<MTLComputeCommandEncoder> enc, int layer, int
 // position before being written again, so going back to pos needs no copy: the next call just passes pos. This
 // records it and checks that the caller's positions agree.
 void attn_rollback(AttnModule *m, int pos);
+// The rows a call may take (default max_rows, at most 16 at create): the prompt pass raises it to 128 while it runs (its
+// scratch, not counted in attn_resident_bytes) and sets it back. More than 16 rows: n a multiple of 16; each row's
+// result is what the calls of 16 rows give it (the projections run as their 16-row calls would, see linear::gemv).
+// Not while command buffers that use the scratch are in flight.
+void attn_set_rows(AttnModule *m, int rows);
 void attn_set_skip(AttnModule *m, int bits);  // debugging: 1 skips the compressor, 2 the candidate blocks
 // The caches hold positions 0 .. pos - 1 (written by the prefill, or garbage for a timing run): the next call may start
 // at pos.

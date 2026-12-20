@@ -99,6 +99,7 @@ struct GemvArgs {
     uint round_out;        // 1: round outputs to BF16
     uint srow_stride;      // FP8: scale bytes per 32-row block (nblk); FP4: per row (nblk)
     uint x_by_yrow;        // 1: column c reads x row yrow[c] (the routed down projection reads its pair's mid)
+    uint wide_cols;        // lin_gemv_wide: the columns (x row c, y row c; the jobs' xrow / yrow unused)
 };
 
 // ---- formats --------------------------------------------------------------------------------------------------------
@@ -428,6 +429,54 @@ kernel void lin_gemv_mma(device const uchar *Wb [[buffer(0)]], device const ucha
                 float v = red[0][r][t][lane][e];
                 for (uint k = 1; k < nsg; k++) v += red[k][r][t][lane][e];
                 Y[(ulong)j.yrow[c] * a.y_stride + j.yoff + row] = a.round_out ? bf16r(v) : v;
+            }
+    }
+}
+
+// ---- many columns (a prompt pass): the simdgroup-matrix kernel over 8 CT columns a threadgroup ------------------------
+// The same row-dot as lin_gemv_mma (rows_mma: each simdgroup's chunks of k, the simdgroups' sums added in order), so each
+// output has the bits lin_gemv_mma gives it at the same NSG, whatever CT and R: columns c0 .. c0 + 8 CT - 1 of
+// a.wide_cols (grid z), column c reading x row c and writing y row c. Grid: (ceil(rows / 8R), njobs, ceil(cols / 8CT)).
+// R 4, CT 2 (linear.mm): 1.2-1.8x the 16-column calls' speed at the attention's shapes (more R CT spills registers).
+template <int F, int R, int CT>
+kernel void lin_gemv_wide(device const uchar *Wb [[buffer(0)]], device const uchar *Sb [[buffer(1)]],
+                          device const float *X [[buffer(2)]], device float *Y [[buffer(3)]],
+                          constant GemvArgs &a [[buffer(4)]], device const LinJob *jobs [[buffer(5)]],
+                          uint3 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                          uint nsg [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float red[8][R][CT][32][2];  // NSG <= 8
+    device const LinJob &j = jobs[tg.y];
+    const uint ncol = a.wide_cols, c0 = tg.z * 8u * uint(CT);
+    const uint q = lane / 4u;
+    const uint fm = (q & 4u) + (lane / 2u) % 4u, fn = (q & 2u) * 2u + (lane % 2u) * 2u;
+    device const float *xp[2 * CT];
+    for (int t = 0; t < CT; t++)
+        for (int e = 0; e < 2; e++) {
+            const uint c = c0 + fn + uint(e) + 8u * uint(t), cc = c < ncol ? c : c0;
+            xp[2 * t + e] = X + (ulong)cc * a.x_stride + j.xoff;
+        }
+    const uint rows = j.rows ? j.rows : a.rows;
+    const uint row0 = tg.x * 8u * uint(R);
+    if (row0 >= rows) return;  // the whole threadgroup: no barrier is skipped by part of it
+    simdgroup_float8x8 acc[R][CT];
+    rows_mma<F, R, CT>(Wb + a.w_base + j.woff, Sb + a.s_base + j.soff, row0, rows, a.nblk, xp, sg, nsg, lane, acc);
+    for (int r = 0; r < R; r++)
+        for (int t = 0; t < CT; t++) {
+            red[sg][r][t][lane][0] = acc[r][t].thread_elements()[0];
+            red[sg][r][t][lane][1] = acc[r][t].thread_elements()[1];
+        }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0) return;
+    for (int r = 0; r < R; r++) {
+        const uint row = row0 + 8u * uint(r) + fm;
+        if (row >= rows) continue;
+        for (int t = 0; t < CT; t++)
+            for (int e = 0; e < 2; e++) {
+                const uint c = c0 + fn + uint(e) + 8u * uint(t);
+                if (c >= ncol) continue;
+                float v = red[0][r][t][lane][e];
+                for (uint k = 1; k < nsg; k++) v += red[k][r][t][lane][e];
+                Y[(ulong)c * a.y_stride + j.yoff + row] = a.round_out ? bf16r(v) : v;
             }
     }
 }
@@ -833,6 +882,11 @@ kernel void lin_bw_read4(device const uint4 *src [[buffer(0)]], device uint *sin
     template [[host_name("lin_mma_" #FN "_r" #R "_t" #CT)]] kernel void lin_gemv_mma<F, R, CT>(                       \
         device const uchar *, device const uchar *, device const float *, device float *, constant GemvArgs &,        \
         device const LinJob *, uint2, uint, uint, uint);
+
+#define LIN_WIDE(F, FN, R, CT)                                                                                          \
+    template [[host_name("lin_wide_" #FN "_r" #R "_t" #CT)]] kernel void lin_gemv_wide<F, R, CT>(                     \
+        device const uchar *, device const uchar *, device const float *, device float *, constant GemvArgs &,        \
+        device const LinJob *, uint3, uint, uint, uint);
 
 #define LIN_GU_MMA(F, FN, R, CT)                                                                                        \
     template [[host_name("lin_gumma_" #FN "_r" #R "_t" #CT)]] kernel void lin_gate_up_mma<F, R, CT>(                 \
