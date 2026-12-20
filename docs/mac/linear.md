@@ -170,6 +170,19 @@ head's FP8 screening pass (the bound holds for any order, and the winner is re-s
 as `stbl.h` states; `stbl_prefill`'s forwards of 8 are not bit for bit `stbl_step_n` in chunks of 8 any more (they
 use fast mode's kernels), and the layer-wise prefill never was.
 
+**Cost.** The exact kernels are slower than the simdgroup-matrix ones they replace at 3-8 rows (`bench_linear tune`
+with `LIN_TUNE_G`, 6 rows, us per call): wq_b 91 against 78, wo_b 95 / 88, wo_a 80 / 74, shared w2 30 / 26, wkv 12.4 /
+9.9, indexer wq_b 15.6 / 12.1, router 12.7 / 10.3, compressor 13.7 / 12.1, the BF16 head (5-8 rows, once per
+forward) 2,280 / 2,224; wq_a equal, and the shared gate/up faster (63 / 68). At 2 columns the routed gate/up keeps
+decode's 32 lanes per row: 193 us for 6 two-column jobs against 160 with the earlier 16. About +34 us per layer, or 2 ms
+of a 170 ms verify of 6 rows (c-hashtable: 172.6 against 170.6 ms per pass, same rounds by `SUITE_FORCE_ND`).
+`bench_suite.py --tokens 512`, drafting on, 2026-12-20, against f6a1f4a: where both give the same text the loss is 0 to
+1.2% (c-hashtable 28.47 / 28.36 against 28.77 tok/s, replayed rounds 28.77 / 28.86 against 29.16 / 29.15;
+bfcl-multiple_0 25.20 / 25.32 against 25.45, replayed 25.32 / 25.35 against 25.07 / 25.49). Elsewhere f6a1f4a's
+drafting-on text is not its drafting-off text (chat from token 26, en-story 53, lbw-en-98 14), so the rates compare
+different answers (chat 22.72 / 22.92 against 22.30, en-story 18.70 / 18.59 against 19.29, lbw-en-98 20.17 / 20.26
+against 19.03; the five samples' mean 23.07 against 22.97).
+
 The other modules' kernels already compute each row alone: attention (per-row index counts, scores, softmax, PV),
 block's norms, mHC, router scores and head screen, Engram. `tests/mac/engine/rowcount.py` checks the whole forward.
 
