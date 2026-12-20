@@ -932,7 +932,7 @@ static void bench_pieces() {
         AttnTensor w[4], s[4];
         for (int i = 0; i < 4; i++) gen_fp8(r, l.rows, l.k, w[i], s[i]);
         const int kin = l.k * l.groups;
-        for (int n : {1, 8}) {
+        for (int n : {1, 8, 16}) {
             id<MTLBuffer> bx = upload(rand_bf16_vec(r, (size_t)n * kin)), by = newbuf((size_t)n * l.rows * 4);
             char name[128];
             snprintf(name, sizeof name, "linear %s n=%d", l.name, n);
@@ -958,6 +958,33 @@ static void bench_pieces() {
         char name[128];
         snprintf(name, sizeof name, "index score, %d keys", len);
         time(name, 32, [&](id<MTLComputeCommandEncoder> e, int) { attn_index_score(m, e, q, keys, w, sc, len + 8, pos, 1, 1); });
+        {
+            id<MTLBuffer> q16 = upload(rand_bf16_vec(r, 16 * 32 * 128)), w16 = upload(rand_bf16_vec(r, 16 * 32));
+            id<MTLBuffer> sc16 = newbuf((size_t)16 * (len + 8) * 4), keep16 = newbuf(16 * (len / 8 + 16)), picks16 = newbuf(16 * 512 * 4);
+            snprintf(name, sizeof name, "index score, %d keys, 16 rows", len);
+            time(name, 8, [&](id<MTLComputeCommandEncoder> e, int) { attn_index_score(m, e, q16, keys, w16, sc16, len + 8, pos - 15, 1, 16); });
+            {  // 128 rows (the prompt pass's calls), ratio 1 and 2: time and a hash of the scores
+                attn_set_rows(m, 128);
+                id<MTLBuffer> q128 = upload(rand_bf16_vec(r, 128 * 32 * 128)), w128 = upload(rand_bf16_vec(r, 128 * 32));
+                id<MTLBuffer> sc128 = newbuf((size_t)128 * (len + 8) * 4);
+                for (int ratio : {1, 2}) {
+                    memset([sc128 contents], 0, (size_t)128 * (len + 8) * 4);
+                    snprintf(name, sizeof name, "index score, %d keys, 128 rows, ratio %d", len, ratio);
+                    time(name, 2, [&](id<MTLComputeCommandEncoder> e, int) {
+                        attn_index_score(m, e, q128, keys, w128, sc128, len + 8, ratio * len - 128, ratio, 128);
+                    });
+                    uint64_t h = 1469598103934665603ull;
+                    const uint8_t *p = (const uint8_t *)[sc128 contents];
+                    for (size_t i = 0; i < (size_t)128 * (len + 8) * 4; i++) h = (h ^ p[i]) * 1099511628211ull;
+                    printf("  index score, %d keys, 128 rows, ratio %d: scores hash %016llx\n", len, ratio, (unsigned long long)h);
+                }
+                attn_set_rows(m, 16);
+            }
+            snprintf(name, sizeof name, "top-512, %d scores, 16 rows", len);
+            time(name, 8, [&](id<MTLComputeCommandEncoder> e, int) {
+                attn_index_topk(m, e, sc16, len + 8, keep16, len / 8 + 16, false, picks16, 512, pos - 15, 1, 16);
+            });
+        }
         snprintf(name, sizeof name, "candidate blocks, %d scores", len);
         time(name, 32, [&](id<MTLComputeCommandEncoder> e, int) { attn_cand_blocks(m, e, sc, len + 8, keep, len / 8 + 16, pos, 1, 1); });
         snprintf(name, sizeof name, "top-512, %d scores (masked)", len);
@@ -981,6 +1008,38 @@ static void bench_pieces() {
         time("sparse attention, 8 rows", 32, [&](id<MTLComputeCommandEncoder> e, int) {
             attn_sparse(m, e, q, win, comp, picks, sinks, o, pos - 7, 1, 8);
         });
+        id<MTLBuffer> q16 = upload(rand_bf16_vec(r, 16 * 64 * 512)), o16 = newbuf(16 * 64 * 512 * 4);
+        std::vector<int> pk16(16 * 512);
+        for (int i = 0; i < 16 * 512; i++) pk16[i] = (i % 512) * 60;
+        id<MTLBuffer> picks16 = upload(pk16);
+        time("sparse attention, 16 rows", 16, [&](id<MTLComputeCommandEncoder> e, int) {
+            attn_sparse(m, e, q16, win, comp, picks16, sinks, o16, pos - 15, 1, 16);
+        });
+        time("window-only attention (ratio 0), 16 rows", 16, [&](id<MTLComputeCommandEncoder> e, int) {
+            attn_sparse(m, e, q16, win, win, picks16, sinks, o16, pos - 15, 0, 16);
+        });
+        auto hash = [](id<MTLBuffer> b, size_t bytes) {
+            uint64_t h = 1469598103934665603ull;
+            const uint8_t *p = (const uint8_t *)[b contents];
+            for (size_t i = 0; i < bytes; i++) h = (h ^ p[i]) * 1099511628211ull;
+            return h;
+        };
+        printf("  sparse attention, 16 rows: output hash %016llx (STBL_MAC_ATTN_SCORES64_ROWS: the 64-entry scores kernel)\n",
+               (unsigned long long)hash(o16, 16 * 64 * 512 * 4));
+        attn_set_rows(m, 128);
+        id<MTLBuffer> q128 = upload(rand_bf16_vec(r, 128 * 64 * 512)), o128 = newbuf(128 * 64 * 512 * 4);
+        std::vector<int> pk128(128 * 512);
+        for (int i = 0; i < 128 * 512; i++) pk128[i] = ((i % 512) * 60 + i / 512) % (pos + 1);
+        id<MTLBuffer> picks128 = upload(pk128);
+        time("sparse attention, 128 rows", 4, [&](id<MTLComputeCommandEncoder> e, int) {
+            attn_sparse(m, e, q128, win, comp, picks128, sinks, o128, pos - 127, 1, 128);
+        });
+        printf("  sparse attention, 128 rows: output hash %016llx\n", (unsigned long long)hash(o128, 128 * 64 * 512 * 4));
+        time("window-only attention (ratio 0), 128 rows", 4, [&](id<MTLComputeCommandEncoder> e, int) {
+            attn_sparse(m, e, q128, win, win, picks128, sinks, o128, pos - 127, 0, 128);
+        });
+        printf("  window-only attention, 128 rows: output hash %016llx\n", (unsigned long long)hash(o128, 128 * 64 * 512 * 4));
+        attn_set_rows(m, 16);
     }
     attn_destroy(m);
 }

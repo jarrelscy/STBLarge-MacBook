@@ -320,6 +320,67 @@ kernel void k_index_score(device const float *q [[buffer(0)]], device const usho
     }
 }
 
+// k_index_score for 4 rows a threadgroup (rows 4 tg.y ..): each step's 16 keys staged once for the 4 rows, q read as
+// 8x8 tiles from device memory. Each score gets k_index_score's operations in the same order (d = 0, 8, .. 120 with the
+// same tiles, the same head sum), so the same bits. grid (ceil(max n / (16 steps)), ceil(rows / 4)); `rows` the call's.
+kernel void k_index_score4(device const float *q [[buffer(0)]], device const ushort *keys [[buffer(1)]],
+                           device const float *w [[buffer(2)]], device float *score [[buffer(3)]],
+                           constant IdxArgs &a [[buffer(4)]], constant uint &nrows [[buffer(5)]],
+                           uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint QS = 132;
+    threadgroup float ks[16 * QS];    // [key][d] of this step
+    threadgroup float st[2][8 * 33];  // per simdgroup: [key][head]
+    const uint j0 = tg.y * 4, jn = min(4u, nrows - j0);
+    const uint nmax = uint((a.pos0 + int(j0 + jn - 1) + 1) / a.ratio);  // the last row's keys: the most
+    const uint k0 = tg.x * 16 * a.steps;
+    if (k0 >= nmax) return;
+    float wh[4];
+    for (uint r = 0; r < 4; r++) wh[r] = r < jn ? bf16r(w[(j0 + r) * 32 + lane] * a.wscale) : 0.0f;
+    for (uint step = 0; step < a.steps; step++) {
+        const uint kb = k0 + step * 16;
+        if (kb >= nmax) break;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < 16 * 128 / 4; i += 64) {
+            const uint key = kb + (4 * i) / 128, d = (4 * i) % 128;
+            float4 v = 0.0f;
+            if (key < nmax) {
+                const uint2 raw = *(device const uint2 *)(keys + (size_t)key * 128 + d);
+                v = float4(bf16_val(ushort(raw.x & 0xffffu)), bf16_val(ushort(raw.x >> 16)), bf16_val(ushort(raw.y & 0xffffu)),
+                           bf16_val(ushort(raw.y >> 16)));
+            }
+            *(threadgroup float4 *)(ks + ((4 * i) / 128) * QS + d) = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint r = 0; r < jn; r++) {
+            const uint j = j0 + r;
+            const uint n = uint((a.pos0 + int(j) + 1) / a.ratio);
+            if (kb >= n) continue;  // uniform over the threadgroup
+            device const float *qj = q + j * 32 * 128;
+            simdgroup_float8x8 acc[4];
+            for (uint t = 0; t < 4; t++) acc[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            for (uint d = 0; d < 128; d += 8) {
+                simdgroup_float8x8 ka;
+                simdgroup_load(ka, ks + sg * 8 * QS + d, QS);
+                for (uint t = 0; t < 4; t++) {
+                    simdgroup_float8x8 qb;
+                    simdgroup_load(qb, qj + t * 8 * 128 + d, 128, ulong2(0, 0), true);  // q^T [d][heads]
+                    simdgroup_multiply_accumulate(acc[t], ka, qb, acc[t]);
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);  // st's last use done
+            for (uint t = 0; t < 4; t++) simdgroup_store(acc[t], st[sg] + t * 8, 33);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint e = 0; e < 8; e++) {
+                const uint key = kb + sg * 8 + e;
+                const float term = bf16r(max(bf16r(st[sg][e * 33 + lane]), 0.0f) * wh[r]);
+                const float sum = simd_sum(term);
+                if (lane == 0 && key < n) score[j * a.sstride + key] = bf16r(sum);
+            }
+        }
+    }
+}
+
 // ---- top-k (the indexer's picks, the candidate blocks) ------------------------------------------------------------------
 // The keys are bf16 values (the scores are rounded to bf16; a block's key is its best score, or +inf for the newest),
 // so the top 16 bits of the float's order key decide the order exactly. Four dispatches over all rows j:
@@ -556,6 +617,60 @@ kernel void k_attn_scores(device const float *q [[buffer(0)]], device const usho
     device float *o = sc + ((size_t)j * a.heads + sg * 16) * a.lmax + t0;
     simdgroup_store(acc0, o, a.lmax);
     simdgroup_store(acc1, o + 8 * a.lmax, a.lmax);
+}
+
+// k_attn_scores over 64 list entries a threadgroup (q read once per 64 entries, not per 8): the dims in chunks of 64,
+// each simdgroup holding its 16 heads' q for the chunk in registers against the 8 entry tiles staged as floats. Each
+// score gets the multiply-adds of k_attn_scores in the same order (d = 0, 8, .. 504; the same 8x8 operands), so the same
+// bits. Entries past the count get 0 (k_attn_soft clears them). grid (ceil(count / 64), 1, n), 128 threads.
+kernel void k_attn_scores64(device const float *q [[buffer(0)]], device const ushort *win [[buffer(1)]],
+                            device const ushort *comp [[buffer(2)]], device const int *picks [[buffer(3)]],
+                            device float *sc [[buffer(4)]], constant AttnArgs &a [[buffer(5)]],
+                            uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint KS = 68;     // padded stride
+    threadgroup float ks[64 * KS];  // [entry][d of the chunk]
+    const uint j = tg.z, t0 = tg.x * 64;
+    const int pos = a.pos0 + int(j);
+    uint nwin;
+    const uint cnt = attn_count(a, pos, nwin);
+    if (t0 >= cnt) return;
+    device const int *pk = picks + j * a.pstride;
+    // thread tid stages entry tid / 2, dims (tid % 2) * 32 .. + 31 of each chunk
+    const uint me = tid / 2, md = (tid % 2) * 32;
+    device const ushort *mr = t0 + me < cnt ? attn_row(a, win, comp, pk, pos, nwin, t0 + me) : nullptr;
+    device const float *qj = q + ((size_t)j * a.heads + sg * 16) * a.d;
+    simdgroup_float8x8 acc[8][2];
+    for (uint e = 0; e < 8; e++) acc[e][0] = acc[e][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint d0 = 0; d0 < 512; d0 += 64) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = 0; i < 32; i += 4) {
+            float4 v = 0.0f;
+            if (mr) {
+                const uint2 raw = *(device const uint2 *)(mr + d0 + md + i);
+                v = float4(bf16_val(ushort(raw.x & 0xffffu)), bf16_val(ushort(raw.x >> 16)), bf16_val(ushort(raw.y & 0xffffu)),
+                           bf16_val(ushort(raw.y >> 16)));
+            }
+            *(threadgroup float4 *)(ks + me * KS + md + i) = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint dd = 0; dd < 64; dd += 8) {
+            simdgroup_float8x8 q0, q1;
+            simdgroup_load(q0, qj + d0 + dd, 512);
+            simdgroup_load(q1, qj + 8 * 512 + d0 + dd, 512);
+            for (uint e = 0; e < 8; e++) {
+                simdgroup_float8x8 kb;
+                simdgroup_load(kb, ks + e * 8 * KS + dd, KS, ulong2(0, 0), true);  // kv^T [d][entries]
+                simdgroup_multiply_accumulate(acc[e][0], q0, kb, acc[e][0]);
+                simdgroup_multiply_accumulate(acc[e][1], q1, kb, acc[e][1]);
+            }
+        }
+    }
+    device float *o = sc + ((size_t)j * a.heads + sg * 16) * a.lmax + t0;
+    for (uint e = 0; e < 8; e++) {
+        simdgroup_store(acc[e][0], o + e * 8, a.lmax);
+        simdgroup_store(acc[e][1], o + 8 * a.lmax + e * 8, a.lmax);
+    }
 }
 
 // Softmax with the sink, as official sparse_attn_kernel does it: the list in blocks of 64 (the official list: the 128

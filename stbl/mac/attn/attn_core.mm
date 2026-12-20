@@ -149,6 +149,33 @@ size_t attn_kv_bytes_per_token(const AttnConfig &c) {
 }
 size_t attn_resident_bytes(const AttnModule *m) { return m->resident; }
 
+// The scratch of calls of up to R rows ([R][...]): attn_create's (counted in attn_resident_bytes) and attn_set_rows'.
+static void alloc_scratch(AttnModule *m, int rows) {
+    const AttnConfig &c = m->c;
+    const int max_ctx = m->max_ctx;
+    const size_t R = rows, qd = (size_t)c.heads * c.head_dim;
+    m->xq = mk(m, R * c.hidden * 4);
+    m->kv_off = R * c.q_rank * 4;
+    m->qkv = mk(m, 2 * m->kv_off), m->qr = mk(m, R * c.q_rank * 4), m->qrq = mk(m, R * c.q_rank * 4);
+    m->q = mk(m, R * qd * 4), m->o = mk(m, R * qd * 4);
+    m->cg_off = R * c.head_dim * 4;
+    m->ckg = mk(m, 2 * m->cg_off);
+    m->lat = mk(m, R * c.head_dim * 4), m->ik = mk(m, R * c.idx_dim * 4);
+    m->iq = mk(m, R * c.idx_heads * c.idx_dim * 4), m->iw = mk(m, R * c.idx_heads * 4);
+    m->sstride = (size_t)max_ctx + 8;
+    m->iscore = mk(m, R * m->sstride * 4);
+    m->picks = mk(m, R * c.index_topk * 4);
+    m->kstride = ((size_t)max_ctx / std::max(c.cand_block, 1) + 16 + 15) / 16 * 16;  // a multiple of 16 bytes: rows copy as words
+    m->keep = mk(m, R * m->kstride);
+    m->tk_hist = mk(m, R * 65536 * 4), m->tk_sel = mk(m, R * 2 * 4);
+    m->cstride = (size_t)max_ctx / 1024 + 2;
+    m->tk_cnt = mk(m, R * m->cstride * 2 * 4);
+    m->lmax = ((size_t)c.window + c.index_topk + 63) / 64 * 64;  // k_attn_pv reads blocks of 64
+    m->asc = mk(m, R * c.heads * m->lmax * 4);
+    m->apart = mk(m, R * 10 * qd * 4), m->aden = mk(m, R * c.heads * 4);
+    m->low = mk(m, R * c.o_groups * c.o_rank * 4), m->lowq = mk(m, R * c.o_groups * c.o_rank * 4);
+}
+
 AttnModule *attn_create(id<MTLDevice> dev, const AttnConfig &c, int max_ctx) {
     if ((int)c.ratio.size() < c.layers) throw std::runtime_error("attn: compress ratios shorter than the layers");
     if (c.max_rows > 16 || c.max_rows < 1 || c.window + c.max_rows > kRing) throw std::runtime_error("attn: rows");
@@ -174,8 +201,8 @@ AttnModule *attn_create(id<MTLDevice> dev, const AttnConfig &c, int max_ctx) {
     id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opt error:&err];
     if (!lib) throw std::runtime_error(std::string("attn: metal compile: ") + [[err localizedDescription] UTF8String]);
     std::vector<std::string> names = {"k_act_quant_fp8", "k_rope_quant", "k_rms_norm", "k_comp_finish",
-                                      "k_index_score", "k_tk_hist", "k_tk_select", "k_tk_count", "k_tk_emit",
-                                      "k_attn_scores", "k_attn_soft", "k_attn_pv", "k_attn_comb"};
+                                      "k_index_score", "k_index_score4", "k_tk_hist", "k_tk_select", "k_tk_count", "k_tk_emit",
+                                      "k_attn_scores", "k_attn_scores64", "k_attn_soft", "k_attn_pv", "k_attn_comb"};
     for (const std::string &ks : names) {
         const char *k = ks.c_str();
         id<MTLFunction> f = [lib newFunctionWithName:[NSString stringWithUTF8String:k]];
@@ -219,32 +246,21 @@ AttnModule *attn_create(id<MTLDevice> dev, const AttnConfig &c, int max_ctx) {
                 throw std::runtime_error("attn: index source without index keys");
         }
     }
-    // scratch
-    const size_t R = c.max_rows, qd = (size_t)c.heads * c.head_dim;
-    m->xq = mk(m, R * c.hidden * 4);
-    m->kv_off = R * c.q_rank * 4;
-    m->qkv = mk(m, 2 * m->kv_off), m->qr = mk(m, R * c.q_rank * 4), m->qrq = mk(m, R * c.q_rank * 4);
-    m->q = mk(m, R * qd * 4), m->o = mk(m, R * qd * 4);
-    m->cg_off = R * c.head_dim * 4;
-    m->ckg = mk(m, 2 * m->cg_off);
-    m->lat = mk(m, R * c.head_dim * 4), m->ik = mk(m, R * c.idx_dim * 4);
-    m->iq = mk(m, R * c.idx_heads * c.idx_dim * 4), m->iw = mk(m, R * c.idx_heads * 4);
-    m->sstride = (size_t)max_ctx + 8;
-    m->iscore = mk(m, R * m->sstride * 4);
-    m->picks = mk(m, R * c.index_topk * 4);
-    m->kstride = ((size_t)max_ctx / std::max(c.cand_block, 1) + 16 + 15) / 16 * 16;  // a multiple of 16 bytes: rows copy as words
-    m->keep = mk(m, R * m->kstride);
-    m->tk_hist = mk(m, R * 65536 * 4), m->tk_sel = mk(m, R * 2 * 4);
-    m->cstride = (size_t)max_ctx / 1024 + 2;
-    m->tk_cnt = mk(m, R * m->cstride * 2 * 4);
-    m->lmax = ((size_t)c.window + c.index_topk + 63) / 64 * 64;  // k_attn_pv reads blocks of 64
-    m->asc = mk(m, R * c.heads * m->lmax * 4);
-    m->apart = mk(m, R * 10 * qd * 4), m->aden = mk(m, R * c.heads * 4);
-    m->low = mk(m, R * c.o_groups * c.o_rank * 4), m->lowq = mk(m, R * c.o_groups * c.o_rank * 4);
+    alloc_scratch(m, c.max_rows);
     return m;
 }
 
+
 void attn_destroy(AttnModule *m) { delete m; }
+
+void attn_set_rows(AttnModule *m, int rows) {
+    if (rows == m->c.max_rows) return;
+    if (rows < 1 || m->c.window + rows > kRing) throw std::runtime_error("attn: rows");
+    const size_t resident = m->resident;
+    m->c.max_rows = rows;
+    alloc_scratch(m, rows);  // the old scratch goes with its last reference
+    m->resident = resident;
+}
 
 void attn_set_layer(AttnModule *m, int layer, const AttnLayerWeights &w) {
     m->L.at(layer).w = w;
@@ -306,7 +322,7 @@ static stbl::mac::linear::Matrix matrix(const AttnTensor &w, const AttnTensor &s
 void attn_linear(AttnModule *m, id<MTLComputeCommandEncoder> e, const AttnTensor &w, const AttnTensor &s, int rows, int k,
                  int groups, AttnBuf x, size_t xstride, AttnBuf y, size_t ystride, int n, bool round_out) {
     namespace L = stbl::mac::linear;
-    if (n < 1 || n > 16 || k % 32) throw std::runtime_error("attn: linear shape");
+    if (n < 1 || (n > 16 && n % 16) || k % 32) throw std::runtime_error("attn: linear shape");
     const L::Matrix mx = matrix(w, s, rows, k);
     if (groups > 1)
         m->lin.gemv_grouped(e, mx, rows / groups, k, L::Buf{x.buf, x.off}, (int)xstride, L::Buf{y.buf, y.off}, (int)ystride, n,
@@ -374,13 +390,19 @@ void attn_index_score(AttnModule *m, id<MTLComputeCommandEncoder> e, id<MTLBuffe
     const int steps = std::max(1, std::min(8, maxn / (16 * 320)));
     IdxArgs ia{(uint32_t)c.idx_heads, (uint32_t)c.idx_dim, pos0, ratio, (uint32_t)sstride,
                (float)(1.0 / sqrt((double)c.idx_dim) / sqrt((double)c.idx_heads)), (uint32_t)steps};
-    set_ps(m, e, "k_index_score");
+    // more rows than this (the prompt pass): 4 rows a threadgroup (the same scores)
+    static const int r4_min = [] { const char *v = getenv("STBL_MAC_INDEX_SCORE4_ROWS"); return v && *v ? atoi(v) : 17; }();
+    const bool r4 = r4_min > 0 && n >= r4_min;
+    set_ps(m, e, r4 ? "k_index_score4" : "k_index_score");
     [e setBuffer:q offset:0 atIndex:0];
     [e setBuffer:keys offset:0 atIndex:1];
     [e setBuffer:w offset:0 atIndex:2];
     [e setBuffer:score offset:0 atIndex:3];
     [e setBytes:&ia length:sizeof ia atIndex:4];
-    [e dispatchThreadgroups:MTLSizeMake((maxn + 16 * steps - 1) / (16 * steps), n, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    const uint32_t nr = (uint32_t)n;
+    [e setBytes:&nr length:4 atIndex:5];
+    [e dispatchThreadgroups:MTLSizeMake((maxn + 16 * steps - 1) / (16 * steps), r4 ? (n + 3) / 4 : n, 1)
+        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 }
 
 // The four top-k dispatches (attn.metal, "top-k") for rows j at positions pos0 + j: picks (mode 0) or keep flags (1).
@@ -444,14 +466,18 @@ void attn_sparse(AttnModule *m, id<MTLComputeCommandEncoder> e, id<MTLBuffer> q,
     const int cnt = std::min(c.window, last + 1) + (ratio ? std::min(c.index_topk, (last + 1) / ratio) : 0);
     AttnArgs aa{(uint32_t)c.heads, (uint32_t)hd, (uint32_t)c.rope, pos, (uint32_t)c.window, (uint32_t)kRing, ratio,
                 (uint32_t)c.index_topk, (uint32_t)c.index_topk, (uint32_t)m->lmax, (float)(1.0 / sqrt((double)hd))};
-    set_ps(m, e, "k_attn_scores");
+    // more rows than this (the prompt pass): 64 entries a threadgroup (the same scores; fewer threadgroups, which decode's
+    // few rows would leave the GPU short of)
+    static const int s64_min = [] { const char *v = getenv("STBL_MAC_ATTN_SCORES64_ROWS"); return v && *v ? atoi(v) : 17; }();
+    const bool s64 = s64_min > 0 && n >= s64_min;
+    set_ps(m, e, s64 ? "k_attn_scores64" : "k_attn_scores");
     [e setBuffer:q offset:0 atIndex:0];
     [e setBuffer:win offset:0 atIndex:1];
     [e setBuffer:comp offset:0 atIndex:2];
     [e setBuffer:picks offset:0 atIndex:3];
     [e setBuffer:m->asc offset:0 atIndex:4];
     [e setBytes:&aa length:sizeof aa atIndex:5];
-    [e dispatchThreadgroups:MTLSizeMake((cnt + 7) / 8, 1, n) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [e dispatchThreadgroups:MTLSizeMake(s64 ? (cnt + 63) / 64 : (cnt + 7) / 8, 1, n) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     set_ps(m, e, "k_attn_soft");
     [e setBuffer:m->asc offset:0 atIndex:0];
     [e setBuffer:sinks.buf offset:sinks.off atIndex:1];

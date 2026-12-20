@@ -93,7 +93,8 @@ public:
     // Compiles nothing yet: kernels are built on first use (or by prepare()); the source is linear.metal, embedded.
     bool init(id<MTLDevice> dev, std::string *err = nullptr);
 
-    // y[c][yoff + r] = sum_k W[r][k] x[c][k] for c < ncol (1..16), r < rows; x row c at x + c * x_stride floats, y row
+    // y[c][yoff + r] = sum_k W[r][k] x[c][k] for c < ncol (1..16, or a multiple of 16: each output then has the bits the
+    // 16-column call of its group of 16 gives it), r < rows; x row c at x + c * x_stride floats, y row
     // c at y + c * y_stride floats. round_bf16: outputs rounded to BF16 (the official GEMMs' output dtype).
     void gemv(id<MTLComputeCommandEncoder> enc, const Matrix &m, Buf x, int x_stride, Buf y, int y_stride, int ncol,
               bool round_bf16, Cfg cfg = {});
@@ -178,6 +179,9 @@ private:
     void encode_gemv(id<MTLComputeCommandEncoder> enc, Fmt fmt, int rows, int k, Buf wbuf, uint64_t w_base, Buf sbuf,
                      uint64_t s_base, Buf jobs, const void *inline_jobs, int njobs, int max_ncol, Buf x, int x_stride,
                      Buf y, int y_stride, bool round_bf16, bool x_by_yrow, Cfg cfg, Buf indirect = {});
+    void encode_gemv_wide(id<MTLComputeCommandEncoder> enc, Fmt fmt, int rows, int k, Buf wbuf, uint64_t w_base, Buf sbuf,
+                          uint64_t s_base, const void *inline_jobs, int njobs, int ncol, Buf x, int x_stride, Buf y,
+                          int y_stride, bool round_bf16, bool x_by_yrow, Cfg cfg, Buf indirect);
     id<MTLDevice> dev_ = nil;
     id<MTLComputePipelineState> act_quant_ = nil, swiglu_ = nil, prep_ = nil, bw_ = nil, bw4_ = nil, bw8_ = nil;
     struct Impl;

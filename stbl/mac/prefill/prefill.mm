@@ -353,14 +353,27 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
             experts::Store *x;
             Ctx *cx;
             int layers;
+            AttnModule *am;
             bool borrowed = false;
             ~Cleanup() {
                 Step s = step_begin(cx);  // after the earlier command buffers on the one queue
                 step_wait(s);
                 for (int il = 0; il < layers; il++) experts::release(x, il);
                 if (borrowed) experts::give_back(x);
+                try {
+                    attn_set_rows(am, kRows);  // the decode's scratch back
+                } catch (...) {
+                }
             }
-        } cleanup{md.experts, cx, c.layers};
+        } cleanup{md.experts, cx, c.layers, am};
+        // the attention's calls: up to STBL_MAC_PREFILL_ATTN_ROWS rows (default 128, at most 256 - window; 16: as decode)
+        static const int arows_env = (int)std::max(16L, env_long("STBL_MAC_PREFILL_ATTN_ROWS", 128)) / kRows * kRows;
+        const int arows = std::min(arows_env, 256 - ac.window) / kRows * kRows;
+        {
+            Step s0 = step_begin(cx);  // nothing in flight uses the attention's scratch
+            step_wait(s0);
+            attn_set_rows(am, arows);
+        }
         int64_t h_off = -1;
         const int borrow_slots = (int)((h_bytes + experts::expert_bytes(md.experts, 0) - 1) / experts::expert_bytes(md.experts, 0));
         if (borrow_h && experts::slots(md.experts) - borrow_slots >= 3 * E + 64 && (h_off = experts::borrow(md.experts, h_bytes)) >= 0)
@@ -403,6 +416,9 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
         }
         int greedy = -1;
         std::vector<double> lv(7, 0.0);  // verbose 2: the totals at the previous layer's end
+        static const bool prof = env_long("STBL_MAC_PREFILL_PROF", 0) != 0;
+        double prof_part[5] = {0, 0, 0, 0, 0};
+        std::vector<double> prof_attn(c.layers, 0.0);
         for (int il = 0; il < c.layers; il++) {
             const LayerW &l = p->L[il];
             const int ratio = ac.ratio[il];
@@ -416,6 +432,16 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                 const auto ta = clk::now();
                 Step s = step_begin(cx);
                 id<MTLComputeCommandEncoder> e = step_encoder(s);
+                // STBL_MAC_PREFILL_PROF=1: the dense step cut into command buffers by part (slow; for the GPU time of each)
+                auto cut = [&](int part) {
+                    if (!prof) return;
+                    step_wait(s);
+                    const double g = s.cb.GPUEndTime - s.cb.GPUStartTime;
+                    prof_part[part] += g;
+                    if (part == 2) prof_attn[il] += g;
+                    s = step_begin(cx);
+                    e = step_encoder(s);
+                };
                 // Engram on the layer's input streams
                 if (eng && p->eng_layer[il] >= 0) {
                     const int li = p->eng_layer[il];
@@ -440,27 +466,37 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                         barrier(e);
                     }
                 }
+                cut(0);
                 // dspark: the target layers' input streams of the run's last 128 positions
                 if (md.dspark && dspark::is_target(md.dspark, il)) {
                     const int first = std::max(q0p, n - 128);
                     if (first < q0p + P) dspark::capture_rows(md.dspark, s, il, b.H, b.Hoff + (size_t)first * HS * 4, pos0 + first, q0p + P - first);
                     e = step_encoder(s);
                 }
-                // attention half, 16 rows at a time in position order
-                for (int j0 = 0; j0 < P; j0 += kRows) {
-                    const int r = std::min(kRows, P - j0);
-                    blk_hc_front(p->bk, e, BB(b.H, oH + (size_t)j0 * HS * 4), BB(b.PRE, oPRE + (size_t)j0 * c.hc * 4), BB(l.afn), BB(l.asc),
-                                 BB(l.abase), BB(l.anorm), BB(b.APRE, (size_t)j0 * c.hc * 4), BB(b.APOST, (size_t)j0 * c.hc * 4),
-                                 BB(b.ACOMB, (size_t)j0 * c.hc * c.hc * 4), BB(b.XN, (size_t)j0 * D * 4), BlkBuf{}, BlkBuf{}, BB(b.front_scr), r);
+                // attention half in position order: calls of up to arows rows (whole 16s; a last part under 16 rows on its
+                // own), each row computed as in calls of 16 (attn_set_rows); mHC front 16 rows at a time
+                for (int j0 = 0; j0 < P;) {
+                    int r = std::min(arows, P - j0);
+                    if (r > kRows) r = r / kRows * kRows;
+                    for (int k0 = j0; k0 < j0 + r; k0 += kRows) {
+                        const int rk = std::min(kRows, j0 + r - k0);
+                        blk_hc_front(p->bk, e, BB(b.H, oH + (size_t)k0 * HS * 4), BB(b.PRE, oPRE + (size_t)k0 * c.hc * 4), BB(l.afn),
+                                     BB(l.asc), BB(l.abase), BB(l.anorm), BB(b.APRE, (size_t)k0 * c.hc * 4), BB(b.APOST, (size_t)k0 * c.hc * 4),
+                                     BB(b.ACOMB, (size_t)k0 * c.hc * c.hc * 4), BB(b.XN, (size_t)k0 * D * 4), BlkBuf{}, BlkBuf{},
+                                     BB(b.front_scr), rk);
+                    }
                     if (ratio && !idx_src)  // this layer reads the last index source's picks of these positions
                         copy_u32(p, e, b.PICKS, oPK + (size_t)j0 * ac.index_topk * 4, attn_picks(am), 0, (uint32_t)(r * ac.index_topk));
                     if (masks && idx_src && il > ac.cand_layer)
                         copy_u32(p, e, KEEP, oKP + (size_t)j0 * ks, attn_keep(am), 0, (uint32_t)((size_t)r * ks / 4));
+                    cut(1);
                     attn_encode(am, e, il, ppos + j0, r, b.XN, (size_t)j0 * D * 4, b.SUB, (size_t)j0 * D * 4);
+                    cut(2);
                     if (masks && idx_src && il == ac.cand_layer)
                         copy_u32(p, e, attn_keep(am), 0, KEEP, oKP + (size_t)j0 * ks, (uint32_t)((size_t)r * ks / 4));
                     if (idx_src)
                         copy_u32(p, e, attn_picks(am), 0, b.PICKS, oPK + (size_t)j0 * ac.index_topk * 4, (uint32_t)(r * ac.index_topk));
+                    j0 += r;
                 }
                 // FFN half's front and the router, 16 rows at a time
                 for (int j0 = 0; j0 < P; j0 += kRows) {
@@ -474,6 +510,7 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                     blk_router(p->bk, e, BB(b.XN, (size_t)j0 * D * 4), BB(l.gate), BB(l.bias), BB(b.scores), BB(b.IDS, (size_t)j0 * K * 4),
                                BB(b.W, (size_t)j0 * K * 4), r, K);
                 }
+                cut(3);
                 // the shared expert over the pass
                 convert(p, e, "pf_f32_to_bf16", b.XQ, 0, b.XQB, 0, (uint32_t)((size_t)P * D));
                 barrier(e);
@@ -500,6 +537,7 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                     pf_gemm(p->k, e, g2);
                 }
                 step_wait(s);
+                if (prof) prof_part[4] += s.cb.GPUEndTime - s.cb.GPUStartTime;
                 p->t_a += since(ta);
                 p->g_a += s.cb.GPUEndTime - s.cb.GPUStartTime, p->e_a += s.cpu_commit - s.cpu_t0;
                 // the layer's experts: grouped, pinned / read once, computed in batches of rows
@@ -619,6 +657,11 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
             step_wait(s);
             if (logits) memcpy(logits, buf_ptr(md.acts->logits), sizeof(float) * c.vocab);
             greedy = buf_as<int>(md.acts->top)[0];
+        }
+        if (prof) {
+            fprintf(stderr, "stbl: prefill profile (GPU s): Engram %.3f, attention front %.3f, attention %.3f, ffn front + router %.3f, shared expert %.3f\n",
+                    prof_part[0], prof_part[1], prof_part[2], prof_part[3], prof_part[4]);
+            for (int il = 0; il < c.layers; il++) fprintf(stderr, "stbl: prefill profile layer %d attention %.3f\n", il, prof_attn[il]);
         }
         if (er) {  // the engine's Engram history continues from the prompt
             eng->reader().set_history(er->history());
