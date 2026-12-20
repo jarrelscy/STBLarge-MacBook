@@ -173,8 +173,10 @@ void load(stbl_model *m, const char *path, int ctx, int expert_slots) {
     m->draft_ext = env_on("STBL_DRAFT_EXT", false);
     m->rwait.assign((size_t)m->cfg.layers * 4, 0);
     m->guess_top = (int)env_int("STBL_PREFETCH", 5);
-    // 7 (was 8): forced rounds, 512 tokens, 12 samples +0.4 to +2.0%, same tokens; 6 lost 6% on short tool calls, 4 and 12 lost
-    m->spec_top = (int)std::max(0L, std::min(16L, env_int("STBL_MAC_SPEC", 7)));
+    // 6 (was 7, before that 8): the guess is close to the real router, so its 7th per position was nearly never routed
+    // (en-story: 195 of 1,059 read) and read 7 to 10 GB per 512 tokens for nothing. Now (lazy guess, 192869a) 6 is 0.0
+    // to +1.5% on 5 samples; earlier 6 had lost 6% on short tool calls. 4 and 5 lose on chat.
+    m->spec_top = (int)std::max(0L, std::min(16L, env_int("STBL_MAC_SPEC", 6)));
     m->spec_lazy = env_int("STBL_MAC_SPEC_LAZY", 1) != 0;
     m->commit_layers = (int)std::max(1L, env_int("STBL_MAC_COMMIT_LAYERS", 4));
     m->spin_ns = (uint64_t)std::max(0L, env_int("STBL_MAC_SPIN_US", 200)) * 1000;

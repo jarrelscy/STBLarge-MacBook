@@ -177,10 +177,16 @@ python scripts/bench_suite.py summary OUT
    holds layers is 0.25 to 0.5 s per 512 tokens. Letting those go too needs the guess's attention to write to scratch
    rows of its own.
 3. Compute each missing expert as soon as its read lands. Measured, it would save about 36 us per extra miss (0.17 s per
-   512 tokens on chat), less than the extra waits and dispatches every layer would carry: not worth it as such. Of the
-   stall-time guesses, about half are routed but nearly all land late, and the half not routed (134 of 246 GB read on
-   chat) take SSD time from the demand reads.
-4. Faster prefill of short prompts (under about 1,000 tokens), which still wait on SSD reads.
+   512 tokens on chat), less than the extra waits and dispatches every layer would carry: not worth it as such.
+4. Guesses are mostly right but late. On chat (512 tokens), of the guesses issued, 5,025 of 9,965 router guesses and
+   3,010 of 5,132 stall-time guesses were routed, but only 749 had landed by then. A guess that is not routed is already
+   cancelled if it has not started (4,455) or cut short if it is reading. What they read is about 35 GB of the 240 GB
+   (`STBL_MAC_GUESS_STATS`). Reading less does not by itself help: fewer router guesses (`STBL_PREFETCH` 3 or 4) read
+   8 to 19 GB less and run 0.5 to 3% slower. Dropping the stall-time guess's 7th per position, almost never routed,
+   saves 2 to 10 GB at the same or better speed (now the default). By offline study of route logs, the previous token's
+   routing at the same layer is a worse guess (54% right, against 82% for the router guess), and guessing two or more
+   layers ahead was already dropped (`STBL_MAC_LOOKAHEAD`). What would help is guesses that land earlier.
+5. Faster prefill of short prompts (under about 1,000 tokens), which still wait on SSD reads.
 
 The Metal work builds on [Yide-Milo-Li/STBLarge-MacBook](https://github.com/Yide-Milo-Li/STBLarge-MacBook)'s
 earlier Metal port (its dispatcher and SSD expert cache design). Licence: AGPL-3.0, as upstream.

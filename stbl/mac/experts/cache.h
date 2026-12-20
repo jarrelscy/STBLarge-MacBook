@@ -114,7 +114,8 @@ class ExpertCache {
   void begin_step(int64_t position);
   // Starts reads (low priority) of the experts not cached; never evicts pinned or reading slots; returns how many
   // reads it issued. A second prefetch for the same layer replaces the first's not-yet-routed guesses.
-  int prefetch(int layer, const int* experts, int n);
+  // src: who guessed (guess statistics only, STBL_MAC_GUESS_STATS): 1 the router guess, 2 the stall-time guess, 3 lookahead
+  int prefetch(int layer, const int* experts, int n, int src = 1);
   // Pins the experts (duplicates allowed), starts demand reads of the misses. Throws nothing; returns an invalid
   // lease if no slot can be freed (every slot pinned).
   Lease acquire(int layer, const int* experts, int n);
@@ -179,6 +180,9 @@ class ExpertCache {
     bool guess = false;       // filled by prefetch and not yet routed to
     bool abandoned = false;   // its expert was dropped while reading; free when the reads finish
     bool demand = false;      // its pieces are on the demand queue
+    int src = 0;              // the guess's source (prefetch), 0 demand
+    int rank = 0;             // its index in the prefetch list
+    uint64_t claimed_bytes = 0, total_bytes = 0;  // of this fill: bytes taken by readers, bytes in all
     uint32_t gen = 0;
     uint64_t last_use = 0;
     std::unique_ptr<Piece[]> pieces;
@@ -227,6 +231,17 @@ class ExpertCache {
 
   mutable std::mutex mu_;
   std::condition_variable cv_readers_, cv_done_;
+  // STBL_MAC_GUESS_STATS (printed at exit): per guess source, how many were issued and routed, and what the unrouted ones
+  // had read when dropped; and per index in the prefetch list. Counted always, under mu_.
+  bool gstats_on_ = false;
+  struct GStat {
+    uint64_t issued = 0, issued_b = 0, hit = 0, late = 0, late_b = 0, drop_ready = 0, drop_ready_b = 0, drop_reading = 0,
+             drop_reading_b = 0, drop_saved_b = 0, drop_cancel = 0, replaced = 0;
+  } gs_[4];
+  struct RStat {
+    uint64_t issued = 0, routed = 0, wasted_b = 0;
+  } rs_[4][32];
+  void gstat_drop_locked(int s, bool replaced);
   std::deque<Job> demand_q_, guess_q_;
   bool stop_ = false;
   bool hold_ = false;

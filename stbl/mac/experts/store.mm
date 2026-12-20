@@ -67,6 +67,7 @@ struct Store {
   int64_t position = 0;       // the eviction count's clock: positions served by the main model's first layer
   int depth = 1, ahead_top = 3;
   std::vector<std::vector<id<MTLBuffer>>> ahead;  // [group][d], d >= 2
+  FILE* guess_log = nullptr;  // STBL_MAC_GUESS_LOG=path: every guess (prefetch), for offline study
   FILE* route_log = nullptr;  // STBL_MAC_ROUTE_LOG=path: every resolve's route (sim.h, load_route_log)
   int64_t forwards = 0;
   int borrow_s0 = -1, borrow_m = 0;  // borrow
@@ -167,11 +168,13 @@ Store* open(Ctx* c, st::Model* k, const ModelCfg& cfg, int64_t cache_bytes, std:
     x->route_log = fopen(rl, "w");
     if (x->route_log) fprintf(x->route_log, "routelog 1 %d %d %d %d\n", cfg.layers, cfg.experts, cfg.topk, x->groups);
   }
+  if (const char* gl = getenv("STBL_MAC_GUESS_LOG"); gl && *gl) x->guess_log = fopen(gl, "w");
   return x.release();
 }
 
 void close(Store* x) {
   if (x && x->route_log) fclose(x->route_log);
+  if (x && x->guess_log) fclose(x->guess_log);
   delete x;
 }
 int slots(const Store* x) { return (int)x->cache->config().slots; }
@@ -228,13 +231,20 @@ int resolve(Store* x, int n, const Route& r) {
   int ng = std::min<int>(guess[0], kMaxGuess);
   int next = g + 1;
   bool same_family = (g < x->cfg.layers) == (next < x->cfg.layers) && next < x->groups;
-  if (ng > 0 && same_family) x->cache->prefetch(next, guess + 1, ng);
+  if (ng > 0 && same_family) {
+    x->cache->prefetch(next, guess + 1, ng, 1);
+    if (x->guess_log) {  // "<forward> <group> <source> <ids>": the guesses for a group (1 router guess, 2 stall-time)
+      fprintf(x->guess_log, "%lld %d 1", (long long)x->forwards, next);
+      for (int i = 0; i < ng; ++i) fprintf(x->guess_log, " %d", guess[1 + i]);
+      fputc('\n', x->guess_log);
+    }
+  }
   // Deeper guesses (lookahead): layers g + 2 .. g + depth, from the same input.
   if (g < x->cfg.layers)
     for (int d = 2; d <= x->depth && g + d < x->cfg.layers; ++d) {
       const int32_t* a = buf_as<int32_t>(x->ahead[g][d]);
       int na = std::min<int>(a[0], kMaxGuess);
-      if (na > 0) x->cache->prefetch(g + d, a + 1, na);
+      if (na > 0) x->cache->prefetch(g + d, a + 1, na, 3);
     }
   return pending;
 }
@@ -252,7 +262,12 @@ int pending(Store* x, int group) {
 
 void prefetch(Store* x, int group, const int32_t* ids, int n) {
   if (!x || group < 0 || group >= x->groups || n <= 0) return;
-  x->cache->prefetch(group, ids, std::min(n, kMaxGuess));
+  x->cache->prefetch(group, ids, std::min(n, kMaxGuess), 2);
+  if (x->guess_log) {
+    fprintf(x->guess_log, "%lld %d 2", (long long)x->forwards, group);
+    for (int i = 0; i < std::min(n, kMaxGuess); ++i) fprintf(x->guess_log, " %d", ids[i]);
+    fputc('\n', x->guess_log);
+  }
 }
 
 void release(Store* x, int group) {
