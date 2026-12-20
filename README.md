@@ -99,7 +99,19 @@ commit `91c509c`, under the default 90 GiB memory cap. Spark figures are upstrea
 - [`uv`](https://docs.astral.sh/uv/) and Python 3.12.
 - About 810 GB of free disk: 510 GB for the checkpoint and 296 GB for the packed copy of the experts.
 
-### Install and run
+### Quick start: one command
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jarrelscy/STBLarge-MacBook/mac-dsv41/scripts/mac-setup.sh | bash
+```
+
+It checks the Mac (Apple silicon, 128 GB, Xcode and its licence, free disk), installs `uv` if needed, clones and
+builds the engine, downloads the checkpoint (510 GB, resumes if cut off), writes the packed experts (296 GB) and
+starts a chat. Each step is skipped when it is already done, so after an interruption run it again.
+`STBL_DRY_RUN=1` only checks the Mac and says what it would download; `STBL_NO_RUN=1` sets up without starting
+the chat; `STBL_MODEL_DIR` and `STBL_DIR` choose where the model and the code go. The steps it runs are below.
+
+### Install and run (by hand)
 
 ```bash
 git clone --branch mac-dsv41 https://github.com/jarrelscy/STBLarge-MacBook.git && cd STBLarge-MacBook

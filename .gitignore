@@ -22,5 +22,6 @@ __pycache__/
 !/scripts/prompts_train.json
 !/scripts/f12/
 !/scripts/cluster/
+!/scripts/mac-setup.sh
 /scripts/cluster/expertd
 /stbl/libstbl.dylib
