@@ -99,6 +99,7 @@ void free_all(stbl_model *m) {
     m->routes.clear();
     m->sacts = Acts();
     m->sroute = Route();
+    m->keep_alive.stop_wait();
     m->ev_p = nil, m->spec_q = nil;
     m->ev = nil, m->ev_rows = nil;
     delete ckpt;
@@ -207,6 +208,23 @@ void load(stbl_model *m, const char *path, int ctx, int expert_slots) {
         fprintf(stderr, "stbl: memory: the expert cache holds %d slots (%.1f GiB), one MTLBuffer's most (maxBufferLength %.2f GB)\n",
                 experts::slots(md.experts), experts::slots(md.experts) * (double)experts::expert_bytes(md.experts, 0) / kGiB,
                 md.ctx->dev.maxBufferLength / 1e9);
+    // Trial, off by default (STBL_MAC_POOL_RESIDENT_MS=100): the expert pool in a residency set whose residency a thread
+    // requests every that many ms. After the GPU has idled (about a second or more), a forward's first use of the pool
+    // waits 0.6-0.8 s (the time grows with the pool's size) before the GPU goes on; this keeps the pool wired through
+    // idle time, but the same wait seen about 0.03 s into the first decode forward after a short prompt pass still
+    // comes, now and then. Not added to the queues: a set on the queues moved the wait to the first command buffer's
+    // start and cost each command buffer about 9 ms.
+    if (const long ms = env_int("STBL_MAC_POOL_RESIDENT_MS", 0); ms > 0) {
+        MTLResidencySetDescriptor *d = [MTLResidencySetDescriptor new];
+        d.label = @"stbl expert pool";
+        NSError *err = nil;
+        id<MTLResidencySet> rs = [md.ctx->dev newResidencySetWithDescriptor:d error:&err];
+        if (!rs) throw std::runtime_error("Metal: no residency set for the expert pool");
+        [rs addAllocation:experts::pool(md.experts)];
+        [rs commit];
+        [rs requestResidency];
+        m->keep_alive.start(rs, (int)ms);
+    }
     warm_routed(m);
     md.prefill = prefill::open(md, ctx, e);  // none: forwards of 8
     if (!md.prefill && !e.empty()) throw std::runtime_error("prefill: " + e);

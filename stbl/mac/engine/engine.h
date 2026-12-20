@@ -3,7 +3,10 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <condition_variable>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "attn/attn.h"
@@ -67,6 +70,28 @@ struct stbl_model {
     id<MTLSharedEvent> ev_p = nil;       // layer il's cached experts are done (the guess reads their rows)
     uint64_t p_next = 0;
     id<MTLCommandQueue> spec_q = nil;
+    struct KeepAlive {  // api.mm load: the expert pool's residency set, its residency requested every period_ms
+        std::thread t;
+        std::mutex mu;
+        std::condition_variable cv;
+        bool stop = false;
+        void start(id<MTLResidencySet> rs, int period_ms) {
+            stop = false;
+            t = std::thread([this, rs, period_ms] {
+                std::unique_lock<std::mutex> lk(mu);
+                while (!cv.wait_for(lk, std::chrono::milliseconds(period_ms), [this] { return stop; })) [rs requestResidency];
+            });
+        }
+        void stop_wait() {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stop = true;
+            }
+            cv.notify_all();
+            if (t.joinable()) t.join();
+        }
+        ~KeepAlive() { stop_wait(); }
+    } keep_alive;
     uint64_t spec_runs = 0, spec_guesses = 0, spec_dropped = 0;  // spec_dropped: lazy guesses not committed (step.mm)
     bool spec_lazy = true;                                        // STBL_MAC_SPEC_LAZY
     double spec_s = 0;                   // host seconds from the guess's commit to its prefetches
