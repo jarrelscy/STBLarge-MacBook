@@ -328,8 +328,12 @@ release.
     slot within that slack so that the distance is a whole number of slots.
   - The device slot table and `r.slot` hold GPU numbers (`ExpertCache::gpu_slot`). Nothing else changes: the route
     kernels, the prompt pass and the drafter compute the same offsets from the pool.
-  - The other buffers are reached through the pool's pointer, not bound, so a residency set holds every buffer. The
-    store adds it to the context's queue and aux queue and the engine to its second queue (`experts::attach`).
+  - The other buffers are reached through the pool's pointer, not bound. Each encoder that binds the pool calls
+    `use_reach(e, pool)` (core), which calls `useResource` on the others: the engine's routed experts, `linear::routed_encode`
+    (the drafter's) and the prompt pass's experts. Without it the GPU reads stale or wrong bytes from them and the tokens
+    change. A residency set on the queues also gives the right tokens, but it cost a third of the decode speed
+    (c-hashtable at the 100 GiB cap: 21.1 against 33.1 tok/s, 47 s of system time against 16).
+  - `STBL_MAC_POOL_BUF_SLOTS=N` (testing) puts at most N slots in a buffer, to run the several-buffer path at a smaller cap.
   - A Metal heap cannot do this: on this device a heap is also at most `maxBufferLength`. Plain buffers allocated one after
     another land 32 KiB apart on the GPU, but nothing promises that, hence the numbering.
   - The prompt pass's borrowed slots stay within one buffer, which it binds with its own offset.

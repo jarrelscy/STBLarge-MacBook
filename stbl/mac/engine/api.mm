@@ -201,7 +201,6 @@ void load(stbl_model *m, const char *path, int ctx, int expert_slots) {
     }
     const int64_t cache = cache_bytes(m, ctx, expert_slots);
     if (!(md.experts = experts::open(md.ctx, md.ckpt, m->cfg, cache, e))) throw std::runtime_error("expert cache: " + e);
-    if (m->spec_q) experts::attach(md.experts, m->spec_q);
     warm_routed(m);
     md.prefill = prefill::open(md, ctx, e);  // none: forwards of 8
     if (!md.prefill && !e.empty()) throw std::runtime_error("prefill: " + e);

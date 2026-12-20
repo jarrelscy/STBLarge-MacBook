@@ -39,9 +39,9 @@ struct CacheConfig {
   uint64_t max_buffer_bytes = 16ull << 30;  // slots are spread over MTLBuffers of at most this size
   // With more than one buffer: one GPU numbering of the slots (gpu_slot), slot g at g * kSlotBytes from the GPU address
   // of pool_buffer(), the buffer at the lowest GPU address, so that a kernel given that buffer alone reaches every slot
-  // (the others' slots lie past its end; residency_set() keeps them resident: add it to each queue whose kernels read
-  // slots). Each buffer then holds one slot fewer and places its first slot (within that slot's slack) where its offset
-  // from the pool buffer is a whole number of slots. device_table holds GPU slot numbers. One buffer: as without it.
+  // (the others' slots lie past its end: an encoder whose kernels read slots must useResource the other buffers). Each
+  // buffer then holds one slot fewer and places its first slot (within that slot's slack) where its offset from the pool
+  // buffer is a whole number of slots. device_table holds GPU slot numbers. One buffer: as without it.
   bool contiguous = false;
   int readers = 4;                         // reader threads (4 pieces of 4 MiB in flight already reach the SSD's rate)
   // guessed pieces in flight at most: one reader always free for a stalled layer's demand pieces (4 readers, 3 for
@@ -151,8 +151,7 @@ class ExpertCache {
   // GPU address of pool_buffer().
   int gpu_slot(int slot) const;
   int pool_buffer() const { return pool_buf_; }
-  // contiguous with more than one buffer: an MTLResidencySet holding every buffer (bridged), else null.
-  void* residency_set() const { return rset_; }
+  bool gpu_numbered() const { return contig_; }  // contiguous with more than one buffer
 
   bool cached(int layer, int expert) const;  // landed (ready) in a slot
   int free_slots() const;                    // never used or freed (no eviction needed)
@@ -234,7 +233,6 @@ class ExpertCache {
   uint32_t slots_per_buf_ = 0;
   bool contig_ = false;   // contiguous, with more than one buffer
   int pool_buf_ = 0;      // the buffer at the lowest GPU address
-  void* rset_ = nullptr;  // contig_: id<MTLResidencySet>, retained
   std::unique_ptr<Slot[]> slots_;
   std::vector<int> where_;           // key -> slot or -1
   std::vector<double> heat_;         // key -> decayed routing count

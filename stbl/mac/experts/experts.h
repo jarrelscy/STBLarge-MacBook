@@ -29,11 +29,9 @@ int slots(const Store *x);
 int free_slots(const Store *x);
 size_t expert_bytes(const Store *x, int group);  // the slot stride: slot s starts at s * expert_bytes in pool()
 // The slots' buffer the kernels bind. With several buffers, the slots of the others lie past its end in GPU addresses (the
-// slot numbers the store gives, r.slot and its device table, are GPU numbers); a queue whose kernels read slots must be
-// attach()ed (open attaches the context's queue and aux_queue).
+// slot numbers the store gives, r.slot and its device table, are GPU numbers); an encoder whose kernels read slots calls
+// use_reach(e, pool) (core/mac_ctx.h), which makes the others resident for it.
 id<MTLBuffer> pool(const Store *x);
-// Adds the slots' residency set to q (several buffers only; else nothing to do).
-void attach(Store *x, id<MTLCommandQueue> q);
 
 // GPU: for the n positions, r.ids -> r.slot (the slot, or -1) and r.hit (1/0) through the device slot table, and
 // r.miss = {count, distinct missing ids by position then rank}. One thread; encodes into step_encoder(s).

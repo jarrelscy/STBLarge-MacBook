@@ -125,7 +125,9 @@ Store* open(Ctx* c, st::Model* k, const ModelCfg& cfg, int64_t cache_bytes, std:
   }
   // As many slots as one MTLBuffer holds; past that, more buffers with one GPU slot numbering (CacheConfig::contiguous):
   // the kernels bind pool() alone and reach GPU slot g at g * kSlotBytes from its start, as with a single buffer.
-  cc.max_buffer_bytes = std::min<uint64_t>(cc.slots, buf_slots) * kSlotBytes;
+  uint64_t per_buf = buf_slots;  // STBL_MAC_POOL_BUF_SLOTS (testing): fewer, to split a smaller cache over several buffers
+  if (const char* v = getenv("STBL_MAC_POOL_BUF_SLOTS"); v && *v) per_buf = std::max<uint64_t>(3, std::min<uint64_t>(buf_slots, atoll(v)));
+  cc.max_buffer_bytes = std::min<uint64_t>(cc.slots, per_buf) * kSlotBytes;
   cc.contiguous = true;
   cc.max_layers = x->groups;
   cc.max_experts = kExperts;
@@ -142,12 +144,17 @@ Store* open(Ctx* c, st::Model* k, const ModelCfg& cfg, int64_t cache_bytes, std:
   x->cache = ExpertCache::create(cc, x->src.get(), &err);
   if (!x->cache) return nullptr;
   if (x->cache->buffer_count() > 1) {
-    if (!x->cache->residency_set()) {
+    if (!x->cache->gpu_numbered()) {
       err = "experts: the pool takes several buffers but has no GPU slot numbering";
       return nullptr;
     }
-    attach(x.get(), c->queue);
-    attach(x.get(), c->aux_queue);
+    // The kernels reach the other buffers through pool(): each encoder that binds it calls use_reach (core/mac_ctx.h),
+    // which useResources them. (A residency set on the queues instead cost a third of the decode speed: c-hashtable
+    // 21.1 against 33.1 tok/s at the 100 GiB cap, 47 s of system time against 16.)
+    NSMutableArray<id<MTLBuffer>>* o = [NSMutableArray array];
+    for (int i = 0; i < x->cache->buffer_count(); ++i)
+      if (i != x->cache->pool_buffer()) [o addObject:(__bridge id<MTLBuffer>)x->cache->metal_buffer(i)];
+    buf_reach(pool(x.get()), o);
     fprintf(stderr, "stbl: experts: %u slots (%.1f GiB) in %d buffers (GPU slot numbers up to %d)\n", cc.slots,
             (double)cc.slots * kSlotBytes / (1ull << 30), x->cache->buffer_count(), x->cache->gpu_slot((int)cc.slots - 1));
   }
@@ -275,10 +282,6 @@ int64_t borrow(Store* x, size_t bytes, id<MTLBuffer>* buf) {
   return (int64_t)r.offset;
 }
 
-void attach(Store* x, id<MTLCommandQueue> q) {
-  if (!x || !q || !x->cache->residency_set()) return;
-  [q addResidencySet:(__bridge id<MTLResidencySet>)x->cache->residency_set()];
-}
 
 void give_back(Store* x) {
   if (!x || x->borrow_s0 < 0) return;

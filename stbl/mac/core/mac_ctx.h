@@ -171,6 +171,11 @@ void dispatch_1d(id<MTLComputeCommandEncoder> e, id<MTLComputePipelineState> p, 
 void dispatch_groups(id<MTLComputeCommandEncoder> e, id<MTLComputePipelineState> p, MTLSize groups, MTLSize tg);
 // Binds buffers at indices 0..n-1 (offset 0).
 void set_buffers(id<MTLComputeCommandEncoder> e, std::initializer_list<id<MTLBuffer>> bufs);
+// A buffer whose kernels reach other buffers through its pointer (the expert pool's other slot buffers: experts/cache.h,
+// CacheConfig::contiguous). buf_reach(b, others) notes them; use_reach(e, b) makes them resident for encoder e
+// (useResource, read), as binding b does for b. Without others noted, use_reach does nothing.
+void buf_reach(id<MTLBuffer> b, NSArray<id<MTLBuffer>> *others);
+void use_reach(id<MTLComputeCommandEncoder> e, id<MTLBuffer> b);
 // Binds a small constant struct at `index` (setBytes, <= 4 KiB).
 template <class T> inline void set_value(id<MTLComputeCommandEncoder> e, const T &v, uint32_t index) {
     [e setBytes:&v length:sizeof(T) atIndex:index];

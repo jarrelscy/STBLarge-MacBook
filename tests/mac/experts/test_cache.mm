@@ -347,7 +347,7 @@ static void test_metal_synth(const SynthSource& src) {
 }
 
 // contiguous: 3 buffers with one GPU slot numbering; a kernel bound to the pool buffer alone reads every slot at
-// gpu_slot * kSlotBytes (the others' slots past its end), its queue holding the cache's residency set; the device table
+// gpu_slot * kSlotBytes (the others' slots past its end), the others made resident by useResource; the device table
 // holds GPU numbers; borrow stays within one buffer.
 static void test_metal_contiguous(const SynthSource& src) {
   CacheConfig cfg;
@@ -362,7 +362,7 @@ static void test_metal_contiguous(const SynthSource& src) {
   auto c = ExpertCache::create(cfg, &src, &err);
   CHECK(c);
   if (!c) { fprintf(stderr, "%s\n", err.c_str()); return; }
-  CHECK(c->buffer_count() == 4 && c->residency_set());
+  CHECK(c->buffer_count() == 4 && c->gpu_numbered());
   id<MTLBuffer> b0 = (__bridge id<MTLBuffer>)c->metal_buffer(c->pool_buffer());
   for (int s = 0; s < 7; ++s) {
     const SlotRef r = c->slot_ref(s);
@@ -390,12 +390,13 @@ static void test_metal_contiguous(const SynthSource& src) {
   id<MTLLibrary> lib = [dev newLibraryWithSource:ksrc options:nil error:&e];
   id<MTLComputePipelineState> ps = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"sum"] error:&e];
   id<MTLCommandQueue> q = [dev newCommandQueue];
-  [q addResidencySet:(__bridge id<MTLResidencySet>)c->residency_set()];
   id<MTLBuffer> out = [dev newBufferWithLength:4 * 7 options:MTLResourceStorageModeShared];
   memset(out.contents, 0, out.length);
   id<MTLCommandBuffer> cb = [q commandBuffer];
   id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
   [enc setComputePipelineState:ps];
+  for (int b = 0; b < c->buffer_count(); ++b)
+    if (b != c->pool_buffer()) [enc useResource:(__bridge id<MTLBuffer>)c->metal_buffer(b) usage:MTLResourceUsageRead];
   for (int i = 0; i < 7; ++i) {
     uint64_t a[2] = {kExpertBytes, (uint64_t)c->gpu_slot(l.slots[i]) * kSlotBytes};
     [enc setBuffer:b0 offset:0 atIndex:0];

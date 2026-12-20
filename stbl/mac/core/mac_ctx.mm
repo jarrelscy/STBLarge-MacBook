@@ -2,6 +2,7 @@
 #include "mac_ctx.h"
 
 #include <mach/mach_time.h>
+#include <objc/runtime.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -381,6 +382,16 @@ void dispatch_groups(id<MTLComputeCommandEncoder> e, id<MTLComputePipelineState>
     if (!groups.width || !groups.height || !groups.depth) return;
     [e setComputePipelineState:p];
     [e dispatchThreadgroups:groups threadsPerThreadgroup:tg];
+}
+
+static char kReach;
+void buf_reach(id<MTLBuffer> b, NSArray<id<MTLBuffer>> *others) {
+    objc_setAssociatedObject(b, &kReach, others, OBJC_ASSOCIATION_RETAIN);
+}
+void use_reach(id<MTLComputeCommandEncoder> e, id<MTLBuffer> b) {
+    if (!b) return;
+    NSArray<id<MTLBuffer>> *o = objc_getAssociatedObject(b, &kReach);
+    for (id<MTLBuffer> x : o) [e useResource:x usage:MTLResourceUsageRead];
 }
 
 void set_buffers(id<MTLComputeCommandEncoder> e, std::initializer_list<id<MTLBuffer>> bufs) {

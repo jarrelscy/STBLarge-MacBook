@@ -600,6 +600,7 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                         ex.cnt = PB(ab, o_cnt), ex.yi = PB(ab, o_yi), ex.wt = PB(ab, o_wt), ex.items = PB(ab, o_it);
                         ex.gu = PB(b.gu), ex.midq = PB(b.midq), ex.eo = PB(b.EO);
                         ex.ne = nb, ex.Q = rows, ex.widest = 0, ex.D = (int)D, ex.I = (int)I, ex.limit = c.swiglu_limit, ex.lay = lay;
+                        use_reach(ee, experts::pool(md.experts));  // the pool's other slot buffers, reached through it
                         pf_experts(p->k, ee, ex);
                         barrier(ee);
                         a = z;

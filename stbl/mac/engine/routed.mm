@@ -71,6 +71,7 @@ void routed(Step &s, const ModelCfg &cfg, id<MTLBuffer> pool, size_t expert_byte
     const int dim = cfg.dim, inter = cfg.inter, kt = kMaxTopk;
     if (n > kPos || topk < 1 || topk > kt || kt > kTop) throw std::invalid_argument("routed experts: n / topk / kt");
     id<MTLComputeCommandEncoder> e = step_encoder(s);
+    use_reach(e, pool);  // the pool's other slot buffers, reached through it
     State &st = state(pool.device, dim, inter);
     const ExpertLayout lay = store_layout(dim, inter, expert_bytes);
     // Forwards: jobs of 1 column (decode's kernel), of 2 (the row-dot kernel for 2) and of 3 or more (the exact

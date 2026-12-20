@@ -111,9 +111,6 @@ std::unique_ptr<ExpertCache> ExpertCache::create(const CacheConfig& cfg, const E
     auto gpu = [&](int i) { return (uint64_t)((__bridge id<MTLBuffer>)c->bufs_[i].mtl).gpuAddress; };
     for (int i = 1; i < (int)c->bufs_.size(); ++i)
       if (gpu(i) < gpu(c->pool_buf_)) c->pool_buf_ = i;
-    NSError* e = nil;
-    id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&e];
-    if (!rs) { *err = "MTLResidencySet failed"; return nullptr; }
     for (int i = 0; i < (int)c->bufs_.size(); ++i) {
       Buf& b = c->bufs_[i];
       const uint64_t delta = gpu(i) - gpu(c->pool_buf_);
@@ -121,10 +118,7 @@ std::unique_ptr<ExpertCache> ExpertCache::create(const CacheConfig& cfg, const E
       b.gslot0 = (int64_t)((delta + b.first) / kSlotBytes);
       if (b.first % kPage) { *err = "a slot buffer's GPU address is not page-aligned"; return nullptr; }
       if (b.gslot0 + b.slots > INT32_MAX) { *err = "the slot buffers are too far apart on the GPU"; return nullptr; }
-      [rs addAllocation:(__bridge id<MTLBuffer>)b.mtl];
     }
-    [rs commit];
-    c->rset_ = (void*)CFBridgingRetain(rs);
     c->contig_ = true;
   }
   c->slots_.reset(new Slot[cfg.slots]);
@@ -145,7 +139,6 @@ ExpertCache::~ExpertCache() {
     if (b.host) munmap(b.base, b.bytes);
     else if (b.mtl) CFRelease(b.mtl);
   }
-  if (rset_) CFRelease(rset_);
 }
 
 uint8_t* ExpertCache::slot_data(int slot) const {

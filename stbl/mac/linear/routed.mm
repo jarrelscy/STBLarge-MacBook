@@ -73,6 +73,7 @@ void routed_encode(id<MTLComputeCommandEncoder> e, int dim, int inter, float lim
     if (n < 1) return;
     if (n > kPos || topk < 1 || topk > kt || kt > kTop) throw std::invalid_argument("linear::routed: n / topk / kt");
     State &st = state(pool.device, dim, inter);
+    use_reach(e, pool);  // the pool's other slot buffers, reached through it
     const ExpertLayout lay = expert_layout(dim, inter, expert_bytes);
     // jobs of 1 or 2 positions and of 3 or more: two tables (the row-dot kernel compiled for 2 and for n columns), each
     // column in decode's order either way (linear.h kExactCols)
