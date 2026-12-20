@@ -33,11 +33,13 @@ static double gamma_for(int k, int g) {
 }
 static double gamma_cfg(int k, const Cfg &c) {
     if (c.mma == 2) return gamma_n(k + 16);  // matmul2d: k / 64 steps into FP32, the unit's order inside
+    if (c.mma == 3) return gamma_for(k, c.g);  // exact simdgroup-matrix: the row-dot kernel's order with c.g
     if (c.mma) return gamma_n(k / c.nsg + c.nsg + 8);
     return gamma_for(k, c.g);
 }
 static double gamma_gu(int k, const Cfg &c) {  // gate/up: the simdgroup-matrix kernel splits k over nsg / (8 / rs)
     if (c.mma == 2) return gamma_n(k + 16);
+    if (c.mma == 3) return gamma_for(k, c.g);
     if (c.mma) {
         const int ks = c.nsg / (8 / c.rs);
         return gamma_n(k / ks + ks + 8);
@@ -198,7 +200,7 @@ static void test_gemv(Dev &d, Rng &r, int fmt, int rows, int k, std::vector<int>
         std::string det;
         const bool ok = check_gemv(o.m, xs, d.ptr<float>(y), d.ptr<float>(yr), rows, row_step, gamma_cfg(k, cfg), det);
         char t[120];
-        snprintf(t, sizeof t, "gemv%s %s %s [%d x %d] x %d col%s", cfg.mma == 2 ? "(matmul2d)" : cfg.mma ? "(mma)" : "", fmt == FP8 ? "fp8" : fmt == FP4 ? "fp4" : fmt == BF16 ? "bf16" : "f32",
+        snprintf(t, sizeof t, "gemv%s %s %s [%d x %d] x %d col%s", cfg.mma == 2 ? "(matmul2d)" : cfg.mma == 3 ? "(xmma)" : cfg.mma ? "(mma)" : "", fmt == FP8 ? "fp8" : fmt == FP4 ? "fp4" : fmt == BF16 ? "bf16" : "f32",
                  what, rows, k, ncol, row_step > 1 ? " (rows sampled)" : "");
         report(t, ok, det);
     }
@@ -535,7 +537,7 @@ static void test_shared(Dev &d, Rng &r) {
             d.lin.shared_gate_up(e, m1, m3, x, D, mid2, I, ncol, 10.f, {}, {}, scr);
         });
         int badm2 = 0, close2 = 0;
-        if (ncol >= 3)
+        if (ncol > kExactCols)  // the scratch path: more columns than the exact kernels take
             for (int c = 0; c < ncol; c++)
                 badm2 += check_mid(d.ptr<float>(scr) + (size_t)c * 2 * I, d.ptr<float>(mid2) + (size_t)c * I, I, 1.f, 10.f, close2);
         const double gam = gamma_gu(D, Linear::pick_gate_up(Fmt::FP8, ncol));
@@ -558,7 +560,7 @@ static void test_shared(Dev &d, Rng &r) {
         snprintf(det, sizeof det, "sums %d outside bound; swiglu+quant %d of %d differ (%d within one FP8 step)", bad.load(),
                  badm.load(), ncol * I, close.load());
         report(t, bad == 0 && badm.load() <= ncol * I / 1000 && close.load() == badm.load(), det);
-        if (ncol >= 3) {
+        if (ncol > kExactCols) {
             snprintf(t, sizeof t, "shared expert gate+up fp8 x %d col, scratch path", ncol);
             snprintf(det, sizeof det, "swiglu+quant %d of %d differ from its BF16 sums (%d within one FP8 step)", badm2, ncol * I, close2);
             report(t, badm2 <= ncol * I / 1000 && close2 == badm2, det);

@@ -290,6 +290,7 @@ struct Drafter::Impl {
     // The official linear(): FP8 weights take their input quantized to FP8 per 32 (power-of-two scales), the output BF16.
     // Every weight-heavy projection of the drafter goes through here (the `linear` module's kernels can replace it).
     void linear(id<MTLComputeCommandEncoder> e, const Lin &L, id<MTLBuffer> x, size_t xo, id<MTLBuffer> y, size_t yo, int n, bool round_out = true) {
+        const linear::Linear::FastScope fast;  // drafts change only the speed (linear.h)
         if (L.type == 2) {
             act_quant(e, x, xo, xq, 0, (uint32_t)(n * L.K));
             gemv(e, L, xq, 0, L.K, y, yo, L.R, n, round_out);
@@ -388,6 +389,7 @@ struct Drafter::Impl {
     }
     // DSpark MoE: 128 experts top 3 and the shared expert, x = xn -> sub
     void moe(__strong id<MTLComputeCommandEncoder> &e, Block &b, int n) {
+        const linear::Linear::FastScope fast;  // drafts change only the speed (linear.h)
         const size_t ro = (size_t)(&b - B.data()) * kMaxPos * c.topk * 4;  // each block's routing kept apart (tests read it)
         const size_t so = (size_t)(&b - B.data()) * kMaxPos * c.experts;
         gemv(e, b.gate, xn, 0, c.dim, scores, so, c.experts, n, false);
@@ -674,6 +676,7 @@ struct Drafter::Impl {
     }
     linear::Cfg head_cfg;  // DSPARK_HEAD_CFG=g,rs,nsg,mma: the draft head's kernel configuration (default: linear's pick)
     void head(id<MTLComputeCommandEncoder> e, int n, bool exact = false) {
+        const linear::Linear::FastScope fast;  // drafts change only the speed (linear.h)
         act_quant(e, xn, 0, xq, 0, (uint32_t)(n * c.dim));
         if (screen && !exact) {  // the MXFP4 copy's scores A (half the FP8 copy's bytes) and |xq| of each row
             linear::Matrix m;

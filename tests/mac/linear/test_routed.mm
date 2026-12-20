@@ -106,7 +106,7 @@ int main() {
             const int small = std::min(n, 2);
             const Cfg gs = Linear::pick_gate_up(Fmt::FP4, small), gb = Linear::pick_gate_up(Fmt::FP4, std::max(n, 3));
             const Cfg ds = Linear::resolve(Fmt::FP4, D, I, small, n * topk, Cfg{0, 0, 0, 0});
-            const Cfg db = Linear::resolve(Fmt::FP4, D, I, std::max(n, 3), n * topk, Cfg{0, 0, 0, 1});
+            const Cfg db = Linear::resolve(Fmt::FP4, D, I, std::max(n, 3), n * topk, Cfg{});  // as routed (forwards)
             Buf xb = d.buf((size_t)D * 4), mb = d.buf((size_t)I * 4), yb = d.buf((size_t)D * 4), jb = d.buf(sizeof(Job));
             int bad = 0, bigjobs = 0, maxcols = 0;
             std::set<std::pair<int, int>> jobs_seen;

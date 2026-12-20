@@ -77,7 +77,8 @@ void routed(Step &s, const ModelCfg &cfg, id<MTLBuffer> pool, size_t expert_byte
     const Cfg gs = Linear::pick_gate_up(Fmt::FP4, small);
     const Cfg ds = Linear::resolve(Fmt::FP4, dim, inter, small, njobs, Cfg{0, 0, 0, 0});
     const Cfg gb = Linear::pick_gate_up(Fmt::FP4, std::max(n, 3));
-    const Cfg db = Linear::resolve(Fmt::FP4, dim, inter, std::max(n, 3), njobs, Cfg{0, 0, 0, 1});
+    const Cfg db = Linear::resolve(Fmt::FP4, dim, inter, std::max(n, 3), njobs,
+                                  Linear::fast_mode() ? Cfg{0, 0, 0, 1} : Cfg{});
     const int dn_small = (dim + Linear::rows_per_threadgroup(ds) - 1) / Linear::rows_per_threadgroup(ds);
     const int dn_big = (dim + Linear::rows_per_threadgroup(db) - 1) / Linear::rows_per_threadgroup(db);
     const Buf pb{pool, 0}, midb{st.mid, 0}, xqb{st.xq, 0}, js{st.jsmall, 0}, jb{st.jbig, 0};
