@@ -61,7 +61,7 @@ id<MTLBuffer> ahead_guess(Store *x, int group, int d);  // d in 2 .. lookahead(x
 // The layer-wise prompt pass (prefill): prompt(x, true) before it, prompt(x, false) after; prompt_counts after a
 // group's resolve, each expert's token count in the prompt. The cache then keeps each layer's most used experts.
 void prompt(Store *x, bool on);
-void prompt_counts(Store *x, int group, const int *experts, const int *counts, int n);
+void prompt_counts(Store *x, int group, const int *experts, const int *counts, int n, float scale = 1);  // scale: the weights times this
 // The prompt pass runs each layer over all its passes before the next layer. keep(x, group) after a pass's resolve sets
 // the group's pins aside: the group's next resolve adds to them instead of releasing them, and release(x, group) drops
 // them all. pin_ahead(x, group, ids, n) pins the listed experts of a group (kept likewise until release) and starts the

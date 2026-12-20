@@ -564,7 +564,14 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                     p->rr.group = il;
                     const int pend = experts::resolve(md.experts, rows, p->rr);
                     if (pend < 0) throw std::runtime_error("prefill: the expert cache could not pin the layer's experts");
-                    if (keep_hot) experts::prompt_counts(md.experts, il, eb.expert.data() + g0, eb.cnt.data() + g0, g1 - g0);
+                    if (keep_hot) {  // the prompt's later passes weigh more (decode uses what the recent text used): a pass ending d
+                        // positions before the prompt's end counts exp(-d / 1024) (STBL_PROMPT_RECENT; 0: all alike). Layers outer,
+                        // the cache otherwise kept the whole prompt's experts alike, and decode after 15.8K / 22K-token prompts
+                        // missed more (forced rounds: 17.73 / 17.37 tok/s, with this 18.23 / 18.74, the passes-outer order 18.36 / 18.60)
+                        static const double span = getenv("STBL_PROMPT_RECENT") ? atof(getenv("STBL_PROMPT_RECENT")) : 1024;
+                        const float sc = span > 0 ? (float)std::exp(-(double)(n - (q0p + P)) / span) : 1.f;
+                        experts::prompt_counts(md.experts, il, eb.expert.data() + g0, eb.cnt.data() + g0, g1 - g0, sc);
+                    }
                     const int *rs = buf_as<int>(p->rr.slot);
                     for (int i = 0; i < rows * K; i++) slot_of[ri[(i / K) * kMaxTopk + i % K]] = rs[(i / K) * kMaxTopk + i % K];
                     std::string we;

@@ -290,7 +290,7 @@ void prompt(Store* x, bool on) {
   if (x) x->cache->set_scan_all(on);
 }
 
-void prompt_counts(Store* x, int group, const int* experts, const int* counts, int n) {
+void prompt_counts(Store* x, int group, const int* experts, const int* counts, int n, float scale) {
   if (!x || n <= 0) return;
   // weight ln(count) beyond the one acquire noted: the order of a layer's experts, at most a few decay times (half_life)
   // of decode use, so that a long prompt's counts do not keep its experts through the whole answer
@@ -298,6 +298,7 @@ void prompt_counts(Store* x, int group, const int* experts, const int* counts, i
   static const bool raw = getenv("STBL_PROMPT_WEIGHT") && !strcmp(getenv("STBL_PROMPT_WEIGHT"), "raw");
   std::vector<float> w(n);
   for (int i = 0; i < n; ++i) w[i] = counts[i] <= 1 ? 0.f : raw ? (float)(counts[i] - 1) : (float)std::log((double)counts[i]);
+  for (int i = 0; i < n; ++i) w[i] *= scale;
   x->cache->add_heat(group, experts, w.data(), n);
 }
 
