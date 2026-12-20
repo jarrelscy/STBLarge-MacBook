@@ -47,6 +47,7 @@ Required means the path fails without it. R: `stblarge run` / `serve`; P: `run.p
 | `stbl_top1(m, out)` | R B | top logit per position after a screened forward | implemented (from `acts.top`) |
 | `stbl_logit_at`, `stbl_sample_gpu`, `stbl_sample_logits` | R | screened-head extras; `stbl_sample_gpu(n=0)` returns the cap or -2 | -2 (serve then samples on the host, and takes `draft_accept_ratio`'s values, from the full logits) |
 | `stbl_reset(m)` | R | position 0, drafter calibration to priors | implemented |
+| `stbl_cancel(m, on)` | Mac only, any thread | serve.py's watcher of a client that left during a prefill | `stbl_prefill` stops at its next layer pass (or expert wait) with -1 and "cancelled", every pin and borrowed slot given back and the Engram reads not started dropped; the sequence is half written (seq_bad: `stbl_reset` or a state load next) |
 | `stbl_state_size/save/load` | R | the sequence's state in host memory (serve's sessions and prefix snapshots) | implemented: format `STBLMAC1` (attn, Engram, drafter sections; section "State") |
 | `stbl_cache_keys`, `stbl_cache_warm`, `stbl_cache_free_slots` | R B | the expert cache manifest, read back at the next start | forwarded to `experts::keys / warm / free_slots` |
 | `stbl_stats(m, &hits, &misses)` | R P B | expert cache hits / misses | forwarded to `experts::stats` |

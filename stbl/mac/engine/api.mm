@@ -208,6 +208,7 @@ void load(stbl_model *m, const char *path, int ctx, int expert_slots) {
     warm_routed(m);
     md.prefill = prefill::open(md, ctx, e);  // none: forwards of 8
     if (!md.prefill && !e.empty()) throw std::runtime_error("prefill: " + e);
+    prefill::set_cancel(md.prefill, &m->cancel);
     const long hs = env_int("STBL_HEAD_SCREEN", -1);
     m->head_screen = block::has_screen(md.block) ? (hs < 0 ? 1 : (int)hs) : 0;
 }
@@ -311,6 +312,7 @@ int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits) {
     return guarded(m, -1, [&] {
         seq_ready(m);
         seq_checks(m, tokens, n, 1 << 30);
+        if (m->cancel.load(std::memory_order_relaxed)) throw std::runtime_error("cancelled");  // nothing written yet
         int r = -1;
         seq_forward(m, [&] {
             Modules &md = m->mods;
@@ -333,6 +335,7 @@ int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits) {
             std::vector<float> lg(logits ? (size_t)kMaxPos * m->cfg.vocab : 0);
             int nx[kMaxPos];
             for (int p = 0; p < n; p += kMaxPos) {
+                if (p > 0 && m->cancel.load(std::memory_order_relaxed)) throw std::runtime_error("cancelled");
                 const int k = std::min(kMaxPos, n - p);
                 const bool last = p + k == n;
                 forward(m, tokens + p, k, last && logits ? lg.data() : nullptr, nx);
@@ -345,6 +348,13 @@ int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits) {
         m->batch_n = 0;  // stbl.h: afterwards stbl_rollback has nothing to drop
         return r;
     });
+}
+
+// Any thread (serve.py's watcher of a client that left): on != 0, a stbl_prefill running or called later stops at its next
+// layer pass (or forward of 8) with -1 and stbl_error "cancelled"; the sequence is then half written (stbl_reset or a
+// state load first, as after any failed forward), every expert pin and borrowed slot given back. on = 0 clears it.
+void stbl_cancel(stbl_model *m, int on) {
+    if (m) m->cancel.store(on ? std::max<int64_t>(1, std::chrono::steady_clock::now().time_since_epoch().count()) : 0, std::memory_order_relaxed);
 }
 
 int stbl_head_screen_mode(const stbl_model *m) { return m ? m->head_screen : 0; }

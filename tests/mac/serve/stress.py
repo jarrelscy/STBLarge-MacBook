@@ -503,6 +503,55 @@ def case_side(n):
     say(all(max(v) < 2 for v in lat.values()), "side.latency", "under 2 s each")
 
 
+def case_cancel(n, every=10):
+    """n long prompts (2,500 to 12,000 words: about 3K to 16K tokens), the client gone 1 .. 6 s into the prefill (stream or not,
+    close or reset); then a one-token request, timed from the client's leaving (the engine must be free within about a second
+    plus that request's own time). Resources every `every`. Then a conversation whose long second turn is cut: sent again
+    whole it gives the ids of a fresh sequence."""
+    lat, rows = [], []
+    for i in range(n):
+        words = random.randint(2500, 12000)
+        s = connect(300)
+        body = {"messages": [{"role": "user", "content": long_text(words, random.getrandbits(32)) + "\nSummarize the above."}],
+                "max_tokens": 50, "stream": random.random() < 0.6}
+        s.sendall(request_bytes("POST", "/v1/chat/completions", body))
+        time.sleep(random.uniform(1, 6))
+        t0 = time.time()
+        (rst_close if random.random() < 0.5 else socket.socket.close)(s)
+        st, js = post("/v1/chat/completions", {"messages": [{"role": "user", "content": "Say hi."}], "max_tokens": 1})
+        lat.append(time.time() - t0)
+        if st != 200:
+            say(False, f"cancel.{i}.next", f"{st} {str(js)[:200]}")
+        print(f"  cancel {i}: {words} words, next answered {lat[-1]:.2f}s after the client left", flush=True)
+        if PID and (i + 1) % every == 0:
+            r = resources(PID)
+            rows.append(r)
+            print(f"  cycle {i + 1}: {json.dumps(r)}", flush=True)
+    lat.sort()
+    say(lat[-1] < 4, "cancel.latency", f"next request after the client left: median {lat[len(lat) // 2]:.2f}s, max {lat[-1]:.2f}s")
+    if len(rows) >= 2:
+        a, b = rows[0], rows[-1]
+        print("  growth from cycle", every, "to", n, {k: (round(b[k] - a[k], 1) if a.get(k) is not None and b.get(k) is not None else None) for k in a})
+    # conversations: a short turn, then a long one cut in its prefill (early, or late: most of its caches written), then
+    # the long one again whole. Each goes on from its checkpoint, so both give the same ids, whatever the cut left (the
+    # layer-wise prefill from a checkpoint and from position 0 differ in near-ties already at f6a1f4a: not compared)
+    m1 = [{"role": "user", "content": "Name a colour."}]
+    got = {}
+    for cut in (1.5, 12.0):
+        cid = f"cc-{random.getrandbits(40):x}"
+        st, r1 = post("/v1/chat/completions", {"messages": m1, "max_tokens": 10, "conversation_id": cid})
+        m2 = m1 + [{"role": "assistant", "content": r1["choices"][0]["message"]["content"]},
+                   {"role": "user", "content": long_text(4000, 77) + "\nNow summarize this."}]
+        s = connect(300)
+        s.sendall(request_bytes("POST", "/v1/chat/completions", {"messages": m2, "max_tokens": 20, "conversation_id": cid, "stream": True}))
+        time.sleep(cut)
+        s.close()
+        st2, a = post("/v1/chat/completions", {"messages": m2, "max_tokens": 20, "conversation_id": cid, "stbl_ids": True})
+        got[cut] = (st2, a["stbl"]["how"] if st2 == 200 else a, a["stbl"]["ids"] if st2 == 200 else None)
+    (s1, h1, i1), (s2, h2, i2) = got[1.5], got[12.0]
+    say(i1 is not None and i1 == i2, "cancel.resume_same", f"cut early: {h1}, cut late: {h2}: ids equal {i1 == i2}; {i1}")
+
+
 def case_mix(n, every=25):
     """n cycles, each one misbehaving client picked at random (a stream cut, a killed client, a malformed request, a burst of
     connections, a request left while queued); the server's resources every `every` cycles."""
@@ -580,7 +629,7 @@ def main():
         idle_check("res")
     else:
         {"stream": case_stream, "prefill": case_prefill, "kill9": case_kill9, "churn": case_churn, "bad": case_bad,
-         "side": case_side, "mix": case_mix}[a.case](a.n)
+         "side": case_side, "mix": case_mix, "cancel": case_cancel}[a.case](a.n)
         if a.ref:
             check_fixed(a.ref, a.case)
         idle_check(a.case)

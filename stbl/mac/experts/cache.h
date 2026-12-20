@@ -121,7 +121,7 @@ class ExpertCache {
   // Blocks until the lease's slots hold their experts. False if a read failed.
   bool wait(const Lease& l);
   // The same with a timeout (0: none); false with *err on a failed read or a timeout.
-  bool wait_for(const Lease& l, uint64_t timeout_ns, std::string* err);
+  bool wait_for(const Lease& l, uint64_t timeout_ns, std::string* err, const std::atomic<int64_t>* stop = nullptr);
   int pending(const Lease& l) const;  // distinct slots of the lease still reading
   void slot_refs(const Lease& l, SlotRef* out) const;  // one per expert of the lease
   void release(Lease& l);

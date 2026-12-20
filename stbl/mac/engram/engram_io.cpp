@@ -293,16 +293,12 @@ RowReader::RowReader(const Layout &L, const std::vector<TableSrc> &tables, const
 
 RowReader::~RowReader() {
     Impl &m = *p_;
-    for (auto &s : m.slots)  // the reads in flight write into the staging
-        if (s.busy)
-            for (int li = 0; li < m.nl; li++) {
-                std::unique_lock<std::mutex> g(m.qm);
-                m.dcv.wait(g, [&] { return s.done[li].load(); });
-            }
-    {
+    {  // the reads not started are dropped (a prefill stopped half way: stbl_cancel, an error), those running end: once
+       // the workers are joined, nothing writes into the staging (was: every busy slot's reads waited for, seconds on a
+       // long prompt's)
         std::lock_guard<std::mutex> g(m.qm);
         m.stop = true;
-        m.pq.clear();
+        m.q.clear(), m.q2.clear(), m.pq.clear();
     }
     m.qcv.notify_all();
     for (auto &t : m.pool) t.join();

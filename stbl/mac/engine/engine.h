@@ -1,5 +1,6 @@
 // The Mac engine's model (struct stbl_model of stbl/stbl.h) and its step (docs/mac/engine.md).
 #pragma once
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <string>
@@ -38,6 +39,7 @@ struct stbl_model {
     int ext_next = 0;              // STBL_DRAFT_EXT: the last rule round kept its whole block (the next drafts the long block)
     bool draft_ext = false;
     bool seq_bad = false;          // a forward failed half way: the sequence needs stbl_reset or a state load
+    std::atomic<int64_t> cancel{0};  // stbl_cancel (any thread): its steady-clock ns, 0 off; stbl_prefill stops at its next pass
     std::string err;
 
     // switches read at open (docs/mac/engine.md, "Switches")

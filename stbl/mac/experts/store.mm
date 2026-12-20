@@ -239,10 +239,10 @@ int resolve(Store* x, int n, const Route& r) {
   return pending;
 }
 
-bool wait(Store* x, int group, uint64_t timeout_ns, std::string& err) {
+bool wait(Store* x, int group, uint64_t timeout_ns, std::string& err, const std::atomic<int64_t>* stop) {
   const Lease& l = x->leases[group];
   if (!l.valid()) return true;
-  return x->cache->wait_for(l, timeout_ns, &err);
+  return x->cache->wait_for(l, timeout_ns, &err, stop);
 }
 
 void prefetch(Store* x, int group, const int32_t* ids, int n) {

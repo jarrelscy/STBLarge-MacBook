@@ -730,6 +730,11 @@ class PrefillStopped(Exception):
     """A prefill fed in pieces stopped between two of them (the turn's alive() said no): the engine has what was fed so far."""
 
 
+class PrefillCancelled(Exception):
+    """stbl_prefill stopped inside, at a layer pass (stbl_cancel: the client left): the engine's sequence is half written
+    (Engine.prefill_cancelled puts the session back)."""
+
+
 class Stopper:
     """A request's stop strings and stop_token_ids. cut() tells how many of a round's tokens to keep: through the token that
     completes a stop string (also one that began in earlier tokens) or that is a stop id; `hit` is what stopped it."""
@@ -843,6 +848,10 @@ class Engine:
         self.draft = dsp not in ("", "0")  # the draft head loaded (core/engine_load.cu: STBL_DSPARK set and not 0)
         self.lazy = bool(lib.stbl_draft_lazy(self.m))
         self.screen = lib.stbl_head_screen_mode(self.m) == 1
+        self.cancel_fn = getattr(lib, "stbl_cancel", None)  # the Mac engine: a prefill stopped inside when the client leaves
+        if self.cancel_fn is not None:
+            self.cancel_fn.argtypes, self.cancel_fn.restype = [ctypes.c_void_p, ctypes.c_int], None
+        self.cancelled = False  # set by the request's watcher (Handler.watch) once it called stbl_cancel
         if self.logit_at is not None and self.logit_at(self.m, 0, None, None, None) == -2:  # a library that cannot (the Mac
             self.logit_at = None  # engine): the lenient knob takes the full logits (light() was every such request's 500)
         self.sg_cap = self.sgpu(self.m, 0, None, 0, 0, 1.0, 0, None, None, None, None, None) if self.sgpu else -2
@@ -936,7 +945,42 @@ class Engine:
         if self.vis is not None and hasattr(self.vis, "prefill"):
             return self.check(self.vis.prefill(ids, self.logits.ctypes.data if logits else None, self.pos()))
         arr = (ctypes.c_int * len(ids))(*ids)
-        return self.check(self.lib.stbl_prefill(self.m, arr, len(ids), self.logits.ctypes.data if logits else None))
+        r = self.lib.stbl_prefill(self.m, arr, len(ids), self.logits.ctypes.data if logits else None)
+        if r < 0 and self.cancelled:
+            raise PrefillCancelled()
+        return self.check(r)
+
+    def cancel(self, on):
+        """stbl_cancel (any thread): on, a prefill running or to come stops at its next layer pass; False when the library has
+        no such call."""
+        if self.cancel_fn is None:
+            return False
+        self.cancelled = bool(on)
+        self.cancel_t = time.monotonic() if on else None
+        self.cancel_fn(self.m, int(on))
+        return True
+
+    def prefill_cancelled(self, sid):
+        """After PrefillCancelled: the engine's sequence is half written and is started over (stbl_reset); session sid goes back
+        to its checkpoint (the state saved at its last history end, of this turn's prefill or an earlier one: whole either
+        way) and its message checkpoints, or is dropped when it has none. No state of the cut prompt is kept (a prefix snapshot
+        is saved only after its prefill)."""
+        s = self.store.get(sid)
+        self.cur = None  # whichever session the engine held, its sequence is the half-written one
+        self.lib.stbl_reset(self.m)
+        if s is None:
+            return
+        if s.ckpt is not None:
+            back = (s.ckpt_ids, s.ckpt, s.ckpt_imgs)
+        elif s.marks:
+            back = s.marks[-1]
+        else:
+            self.drop(sid)
+            return
+        if self.store.spill:
+            self.store.spill.forget(s)
+        # its sequence is the checkpoint's (state, tokens, images); nothing pending (Sessions.by_tokens: its checkpoints match)
+        s.hist, s.state, s.imgs, s.pending, s.disk = array("i", back[0]), back[1], list(back[2]), [], None
 
     def round_start(self):
         """A round without a draft head: no drafts (serve_conc.py's engine opens its round here)."""
@@ -2625,6 +2669,7 @@ class Handler(BaseHTTPRequestHandler):
         eng.last_sid = sid
         eng.mets.observe("request_queue_time_seconds", time.time() - t_arr)
         eng.req_t0 = t_arr
+        watch = self.watch(eng)
         try:
             if path == "/v1/stbl/drop":
                 eng.hold(sid)
@@ -2644,14 +2689,49 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.chat(req, sid, stream, bool(given))
             self.end_stream()
+        except PrefillCancelled:
+            t_cut = eng.cancel_t
+            dt = time.monotonic() - t_cut
+            watch()  # (the flag cleared before anything else runs on the engine)
+            eng.prefill_cancelled(eng.last_sid)
+            log(f"{eng.last_sid}: the client left during the prefill: stopped {dt:.2f}s after (put back in "
+                f"{time.monotonic() - t_cut - dt:.2f}s), the conversation back to its last checkpoint")
+            self.error_out(path, 503, "the prompt's prefill was stopped (the client left, or the server is closing)")
         except Exception as e:  # noqa: BLE001
             eng.drop(sid)  # its engine state may be half way: start it over next time
             eng.drop(eng.last_sid)
             log(f"{sid} error: {e!r}")
             self.error_out(path, 400 if isinstance(e, (ValueError, NotImplementedError)) else 500, str(e))  # NotImplementedError: images
         finally:
+            watch()
             eng.req_t0 = None
             eng.mets.observe("e2e_request_latency_seconds", time.time() - t_arr)
+
+    WATCH_S = 0.1  # the watcher's poll of a request's connection while it holds the engine
+
+    def watch(self, eng):
+        """While the request holds the engine, a thread asks alive() every WATCH_S; once the client is gone (or the server is cut
+        short) it calls stbl_cancel, so a long prefill stops at its next layer pass, within about a second, rather than run to
+        its end (the decode stops at its next forward without it). Returns stop(): the thread ends and the flag is cleared
+        (idempotent). A library without stbl_cancel: nothing."""
+        if getattr(eng, "cancel_fn", None) is None:
+            return lambda: None
+        done = threading.Event()
+
+        def run():
+            while not done.wait(self.WATCH_S):
+                if not self.alive():
+                    eng.cancel(True)
+                    return
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+
+        def stop():
+            done.set()
+            t.join()
+            if eng.cancelled:
+                eng.cancel(False)
+        return stop
 
     def error_out(self, path, code, msg):
         """An error: an HTTP error while the stream has not started; after, the error event of the endpoint's stream format, its
@@ -3139,8 +3219,9 @@ def main(prepare=None):
     ap.add_argument("--prefill-chunk-s", type=float, default=0.0, metavar="S",
                     help="a streamed request's long prefill goes in pieces of about S seconds (sized by the prefill rate measured on the "
                          "pieces before), so a client that leaves stops it within about S seconds; the state is bit for bit the same as "
-                         "one call, and each piece adds a fixed part of a prefill pass (0, the default: one call, and a client that "
-                         "leaves stops the turn after its prefill; a request that does not stream: always one call)")
+                         "one call, and each piece adds a fixed part of a prefill pass (0, the default: one call; a request that does not stream: always one call). A library with stbl_cancel (the Mac engine) needs "
+                         "none of it: a client that leaves stops the one call at its next layer pass, within about a second, and the "
+                         "conversation goes back to its last checkpoint")
     ap.add_argument("--io-timeout-s", type=float, default=60.0,
                     help="a client connection on which one read or write waits this long (nothing sent, a body cut short, a stream "
                          "it no longer reads) is closed; a stream cut this way stops its generation (0: no limit)")

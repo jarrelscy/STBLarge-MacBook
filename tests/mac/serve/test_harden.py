@@ -48,6 +48,72 @@ def status(reply):
     return int(reply.split(b" ", 2)[1]) if reply.startswith(b"HTTP/") else None
 
 
+def cancellable(lib):
+    """lib (a FakeLib) with the Mac engine's stbl_cancel: its prefill takes 10 ms per 64 tokens and, cancelled, stops with
+    -1 after feeding part of the prompt (the sequence half written, as the engine leaves it)."""
+    lib.flag, lib.cancels = 0, 0
+    real = lib.stbl_prefill
+
+    def prefill(m, arr, n, logits):
+        if n < 256:
+            return real(m, arr, n, logits)
+        for k in range(0, n, 64):
+            if lib.flag:
+                lib.cancels += 1
+                lib.seq += [arr[j] for j in range(k)]  # what the cut pass wrote
+                return lib._fail("cancelled")
+            time.sleep(0.01)
+        return real(m, arr, n, logits)
+
+    def cancel(m, on):
+        lib.flag = on
+    lib.stbl_prefill, lib.stbl_cancel = prefill, cancel
+
+
+def check_prefill_cancel(ckpt, test_serve, serve):
+    """A client gone during a long prefill (no --prefill-chunk-s): the prefill stops within a pass (here 64 tokens), the
+    conversation goes back to its checkpoint, the engine is started over, and the next request gives the ids a fresh engine
+    gives (was: the prefill ran to its end, the engine held meanwhile)."""
+    eng = test_serve.make_engine(ckpt, ctx=16384)
+    cancellable(eng.fake)
+    eng.lib.__dict__.pop("stbl_prefill", None)  # (LibProxy keeps the function it handed out)
+    eng.cancel_fn = test_serve._Fn(eng.fake.stbl_cancel)  # as Engine finds it on the Mac library
+    h = test_serve.Http(eng)
+    port = int(h.url.rsplit(":", 1)[1])
+    m1 = [{"role": "user", "content": "first question"}]
+    long_q = "x " * 1500 + "summarize"
+    c, r1 = h.post("/v1/chat/completions", {"messages": m1, "max_tokens": 8, "conversation_id": "pc"})
+    m2 = m1 + [r1["choices"][0]["message"], {"role": "user", "content": long_q}]
+    lines = []
+    keep_log = serve.log
+    serve.log = lambda msg: lines.append(msg)
+    s = socket.create_connection(("127.0.0.1", port))
+    s.sendall(post_bytes(json.dumps({"messages": m2, "max_tokens": 8, "conversation_id": "pc", "stream": True}).encode()))
+    time.sleep(0.15)
+    t0 = time.time()
+    s.close()
+    while not any("during the prefill" in x for x in lines) and time.time() - t0 < 5:
+        time.sleep(0.01)
+    dt = time.time() - t0
+    serve.log = keep_log
+    full = 0.01 * 1500 / 64
+    say("prefill_cancel.stopped", eng.fake.cancels == 1 and dt < full, f"stopped {dt:.2f}s after the client left (the whole prefill {full:.2f}s); "
+        f"{[x for x in lines if 'prefill' in x][:1]}")
+    sess = eng.store.get("pc")
+    say("prefill_cancel.session", eng.cur is None and sess is not None and not sess.pending and list(sess.hist) == list(sess.ckpt_ids)
+        and eng.fake.flag == 0, f"cur {eng.cur}, hist = checkpoint {sess is not None and list(sess.hist) == list(sess.ckpt_ids)}, flag {eng.fake.flag}")
+    c, r2 = h.post("/v1/chat/completions", {"messages": m2, "max_tokens": 8, "conversation_id": "pc", "stbl_ids": True})
+    ref = test_serve.make_engine(ckpt, ctx=16384)
+    ref.chat({"messages": m1, "max_tokens": 8}, "r", None)
+    want = ref.chat({"messages": m2, "max_tokens": 8}, "r", None)[0]
+    say("prefill_cancel.next", c == 200 and r2["stbl"]["ids"] == want, f"{c} {r2.get('stbl', {}).get('how')}: ids equal a fresh engine's "
+        f"{c == 200 and r2['stbl']['ids'] == want}")
+    c, r3 = h.post("/v1/chat/completions", {"messages": [{"role": "user", "content": long_q}], "max_tokens": 8, "stbl_ids": True})
+    want3 = test_serve.make_engine(ckpt, ctx=16384).chat({"messages": [{"role": "user", "content": long_q}], "max_tokens": 8}, "r", None)[0]
+    say("prefill_cancel.fresh_after", c == 200 and r3["stbl"]["ids"] == want3, f"{c}")
+    h.close()
+
+
 def main():
     ckpt = os.path.expanduser(sys.argv[1] if len(sys.argv) > 1 else "~/models/DeepSeek-V4.1-Flash-1214")
     os.environ["STBL_OFFICIAL"] = ckpt
@@ -156,6 +222,7 @@ def main():
     e3 = test_serve.make_engine(ckpt)  # a library that can (-1 at count 0: not screened yet): the screened path stays
     say("logit_at_can", e3.logit_at is not None and e3.light(type("C", (), {"r": 0.5, "s": None, "k": None, "cons": None, "proc": None})()),
         f"logit_at {e3.logit_at}")
+    check_prefill_cancel(ckpt, test_serve, serve)
     print(f"test_harden: {len(FAILS)} failed {FAILS}")
     sys.exit(1 if FAILS else 0)
 

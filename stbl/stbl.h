@@ -24,6 +24,9 @@ int stbl_step_n(stbl_model *m, const int *tokens, int n, float *logits, int *nex
 // bit for bit as stbl_step_n in chunks of 8; else through stbl_step_n. Writes the last position's logits when logits != NULL;
 // returns the greedy token after it, or -1. Afterwards stbl_rollback has nothing to drop.
 int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits);
+// The Mac engine only, any thread: on != 0 makes a running (or later) stbl_prefill stop at its next layer pass with -1 and
+// stbl_error "cancelled", the sequence half written (stbl_reset or stbl_state_load next); on = 0 clears it.
+void stbl_cancel(stbl_model *m, int on);
 // STBL_HEAD_SCREEN at open (0 off, 1 screening, 2 log only; default 1 with the draft head's FP8 output head, else 0). With 1, stbl_step / stbl_step_n without logits take the greedy
 // tokens from the certified screening of the output head (the same tokens, bit for bit the same top logit); full logits
 // (and so the top two) come with a logits buffer, from the full head.

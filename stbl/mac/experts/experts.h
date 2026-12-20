@@ -9,6 +9,7 @@
 // stbl/core/expert_store.cu), guesses settled as the CUDA engine does. A slot holds one expert at the fixed offsets of
 // SlotOffsets (layout.h): w1 | w2 | w3 (FP4, [rows][cols/2]), then 16 KiB on, s1 | s2 | s3 (UE8M0, [rows][cols/32]).
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <string>
 
@@ -38,8 +39,9 @@ void lookup(Store *x, Step &s, int n, const Route &r);
 // route's experts are still being read (0: no need to wait).
 int resolve(Store *x, int n, const Route &r);
 // Until the group's reads have landed and the slot table has them. false with err on a failed read or a timeout
-// (timeout_ns 0: none).
-bool wait(Store *x, int group, uint64_t timeout_ns, std::string &err);
+// (timeout_ns 0: none). stop: when given, the wait also ends (false, err "cancelled") once *stop is non-zero (looked at
+// every 20 ms; stbl_cancel's flag).
+bool wait(Store *x, int group, uint64_t timeout_ns, std::string &err, const std::atomic<int64_t> *stop = nullptr);
 // The GPU is past the group's experts: its pins go.
 void release(Store *x, int group);
 // Reads the listed experts of `group` ahead (guesses: demand reads go first; a guess not routed when its group is acquired

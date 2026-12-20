@@ -486,7 +486,7 @@ bool ExpertCache::wait(const Lease& l) {
   return ok;
 }
 
-bool ExpertCache::wait_for(const Lease& l, uint64_t timeout_ns, std::string* err) {
+bool ExpertCache::wait_for(const Lease& l, uint64_t timeout_ns, std::string* err, const std::atomic<int64_t>* stop) {
   if (!l.valid()) { *err = "invalid lease"; return false; }
   std::unique_lock<std::mutex> lk(mu_);
   double t0 = now_s();
@@ -500,6 +500,18 @@ bool ExpertCache::wait_for(const Lease& l, uint64_t timeout_ns, std::string* err
     }
     if (all) break;
     blocked = true;
+    if (stop) {  // stbl_cancel: looked at every 20 ms
+      if (stop->load(std::memory_order_relaxed)) {
+        *err = "cancelled";
+        ok = false;
+        break;
+      }
+      const auto tick = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
+      if (timeout_ns == 0 || tick < deadline) {
+        cv_done_.wait_until(lk, tick);
+        continue;
+      }
+    }
     if (timeout_ns == 0) cv_done_.wait(lk);
     else if (cv_done_.wait_until(lk, deadline) == std::cv_status::timeout) {
       *err = "expert read timed out after " + std::to_string(timeout_ns / 1000000) + " ms";

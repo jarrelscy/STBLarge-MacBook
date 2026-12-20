@@ -99,6 +99,7 @@ struct Prefill {
     std::vector<int> eng_layer;  // model layer -> Engram layer index (-1)
     std::vector<id<MTLBuffer>> eng_qk;
     std::vector<PfBuf> eng_wkv, eng_wkv_s;
+    const std::atomic<int64_t> *cancel = nullptr;  // set_cancel
     int ctx = 0, pass_max = 4096, min_tokens = 64, rows_cap = 16384, ahead_min = 1024;
     bool rank_sum = false;
     int verbose = 0;  // STBL_MAC_PREFILL_VERBOSE: 1 the run's times, 2 also per layer
@@ -242,6 +243,18 @@ Prefill *open(const Modules &m, int ctx, std::string &err) {
 void close(Prefill *p) { delete p; }
 
 int min_tokens(const Prefill *p) { return p ? p->min_tokens : 0x7fffffff; }
+void set_cancel(Prefill *p, const std::atomic<int64_t> *flag) {
+    if (p) p->cancel = flag;
+}
+
+// The run stops here when stbl_cancel was called (a line: where, and how long after the call).
+void check_cancel(const Prefill *p, int il, int q0p, int n) {
+    const int64_t t = p->cancel ? p->cancel->load(std::memory_order_relaxed) : 0;
+    if (!t) return;
+    const double ms = (std::chrono::steady_clock::now().time_since_epoch().count() - t) / 1e6;
+    fprintf(stderr, "stbl: prefill cancelled at layer %d, position %d of %d, %.0f ms after stbl_cancel\n", il, q0p, n, ms);
+    throw std::runtime_error("cancelled");
+}
 
 namespace {
 
@@ -381,6 +394,7 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
         {
             id<MTLBuffer> erow = ctx_alloc(cx, (size_t)Pmax * D * 2);
             for (int q0p = 0; q0p < n; q0p += Pmax) {
+                check_cancel(p, -1, q0p, n);  // (-1: the embedding)
                 const int P = std::min(Pmax, n - q0p);
                 for (int j = 0; j < P; j++) {
                     std::string e;
@@ -410,6 +424,7 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
             // the next layer's experts read behind this layer's demand reads
             if (ahead && il + 1 < c.layers) experts::pin_ahead(md.experts, il + 1, all_ids.data(), E);
             for (int q0p = 0; q0p < n; q0p += Pmax) {  // passes, in position order
+                check_cancel(p, il, q0p, n);
                 const int P = std::min(Pmax, n - q0p), ppos = pos0 + q0p;
                 const size_t oH = b.Hoff + (size_t)q0p * HS * 4, oPRE = (size_t)q0p * c.hc * 4, oPK = (size_t)q0p * ac.index_topk * 4,
                              oKP = (size_t)q0p * ks;
@@ -575,7 +590,10 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                     const int *rs = buf_as<int>(p->rr.slot);
                     for (int i = 0; i < rows * K; i++) slot_of[ri[(i / K) * kMaxTopk + i % K]] = rs[(i / K) * kMaxTopk + i % K];
                     std::string we;
-                    if (pend > 0 && !experts::wait(md.experts, il, 60000000000ull, we)) throw std::runtime_error("prefill: experts: " + we);
+                    if (pend > 0 && !experts::wait(md.experts, il, 60000000000ull, we, p->cancel)) {
+                        if (we == "cancelled") check_cancel(p, il, q0p, n);
+                        throw std::runtime_error("prefill: experts: " + we);
+                    }
                     encode_experts(g0, g1, sb);
                 }
                 p->t_read += since(tr);
