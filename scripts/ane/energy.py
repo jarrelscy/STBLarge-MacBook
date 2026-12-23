@@ -50,13 +50,14 @@ def main():
     res = {"cmd": cmd, "marks": marks, "idle": idle}
     if "load" in marks and marks.get("prefill_end"):
         res["prefill"] = integ(marks["load"], marks["prefill_end"])
-    if marks.get("prefill_end") and marks.get("turn_end") and marks["turn_end"] - marks["prefill_end"] > 1:
-        res["decode"] = integ(marks["prefill_end"], marks["turn_end"])
     # tokens from the log
     for t, ln in log:
         m = re.search(r"suite: turn 0 prefill (\d+) tokens ([\d.]+)s .*?decode (\d+) tokens ([\d.]+)s", ln)
         if m:
             res["prefill_tokens"], res["prefill_s"], res["decode_tokens"], res["decode_s"] = int(m[1]), float(m[2]), int(m[3]), float(m[4])
+    # decode: its last decode_s seconds before the turn line (the suite's own timing; no engine line marks its start)
+    if marks.get("turn_end") and res.get("decode_s", 0) > 1:
+        res["decode"] = integ(marks["turn_end"] - res["decode_s"], marks["turn_end"])
     json.dump(res, open(out, "w"), indent=1)
     def show(name, w, ntok):
         if not w: return
