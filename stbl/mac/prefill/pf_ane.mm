@@ -25,6 +25,13 @@ void PfAne::submit(std::function<void()> f) {
     cv.notify_one();
 }
 
+void PfAne::drain() {
+    std::unique_lock<std::mutex> l(mu);
+    done.wait(l, [&] { return q.empty() && !running; });
+    err.clear();
+    n_in = 0, n_out = 0, n_sh = 0;
+}
+
 void PfAne::wait(const std::atomic<int> &c, int v) {
     std::unique_lock<std::mutex> l(mu);
     done.wait(l, [&] { return c.load() >= v || !err.empty(); });
@@ -67,12 +74,17 @@ PfAne *pf_ane_open(const std::string &dir, int layers, int rows, bool wob_gpu, s
                 if (pa->stop) return;
                 f = std::move(pa->q.front());
                 pa->q.pop_front();
+                pa->running = true;
             }
             try {
                 f();
             } catch (const std::exception &e) {
                 std::lock_guard<std::mutex> l(pa->mu);
                 if (pa->err.empty()) pa->err = e.what();
+            }
+            {
+                std::lock_guard<std::mutex> l(pa->mu);
+                pa->running = false;
             }
             pa->done.notify_all();
         }

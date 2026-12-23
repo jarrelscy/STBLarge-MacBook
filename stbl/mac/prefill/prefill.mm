@@ -173,6 +173,34 @@ bool has(const std::vector<int> &v, int x) { return std::find(v.begin(), v.end()
 
 }  // namespace
 
+namespace {
+std::string ane_dir() {
+    const char *d = getenv("STBL_MAC_ANE_DIR");
+    return d && *d ? std::string(d) : std::string(getenv("HOME") ? getenv("HOME") : "") + "/models-ane/dsv41/S512-fp16";
+}
+bool ane_wob_gpu() {
+    const char *wob = getenv("STBL_MAC_ANE_WOB");
+    return wob && !strcmp(wob, "gpu");
+}
+}  // namespace
+
+double ane_bytes(int layers) {
+    if (env_long("STBL_MAC_ANE", 0) == 0) return 0;
+    if (const char *g = getenv("STBL_MAC_ANE_GIB"); g && *g) return atof(g) * 1073741824.0;
+    double files = 0;
+    const std::string dir = ane_dir();
+    for (int il = 0; il < layers; il++)
+        for (const char *k : {"attn_in", ane_wob_gpu() ? "attn_oa" : "attn_out", "shared"}) {
+            const std::string m = dir + "/L" + std::to_string(il) + "_" + k + ".aimodel";
+            NSArray<NSString *> *names = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:@(m.c_str()) error:nil];
+            for (NSString *f : names) {
+                NSDictionary *at = [[NSFileManager defaultManager] attributesOfItemAtPath:[@(m.c_str()) stringByAppendingPathComponent:f] error:nil];
+                files += (double)[at fileSize];
+            }
+        }
+    return 1.25 * files;
+}
+
 Prefill *open(const Modules &m, int ctx, std::string &err) {
     err.clear();
     const char *want = getenv("STBL_MAC_PREFILL");
@@ -220,12 +248,9 @@ Prefill *open(const Modules &m, int ctx, std::string &err) {
         }
         p->onorm = read_copy(p.get(), "norm.weight");
         if (env_long("STBL_MAC_ANE", 0) != 0) {  // opt in: other arithmetic (FP16 on the ANE), docs/mac/ane.md
-            const char *d = getenv("STBL_MAC_ANE_DIR");
-            const std::string dir = d && *d ? std::string(d) : std::string(getenv("HOME")) + "/models-ane/dsv41/S512-fp16";
             const int rows = (int)env_long("STBL_MAC_ANE_ROWS", 512);
             std::string ae;
-            const char *wob = getenv("STBL_MAC_ANE_WOB");
-            p->ane.reset(pf_ane_open(dir, c.layers, rows, wob && !strcmp(wob, "gpu"), ae));
+            p->ane.reset(pf_ane_open(ane_dir(), c.layers, rows, ane_wob_gpu(), ae));
             if (!p->ane) throw std::runtime_error("prefill: STBL_MAC_ANE=1 but " + ae);
         }
         p->eng_layer.assign(c.layers, -1);
@@ -351,6 +376,7 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
         if (p->ane) {
             PfAne *A = p->ane.get();
             A->t_busy = A->busy[0] = A->busy[1] = A->busy[2] = 0;
+            A->drain();  // a run stopped by an error or a cancel: its queued ANE calls finished, its error cleared
             A->w_front = A->w_att = A->w_ffn = A->w_shwait = 0;
         }
         p->g_a = p->e_a = p->g_b = 0;

@@ -43,7 +43,7 @@ struct PfAne {
     std::mutex mu;
     std::condition_variable cv, done;
     std::deque<std::function<void()>> q;
-    bool stop = false;
+    bool stop = false, running = false;
     std::string err;
     std::atomic<int> n_in{0}, n_out{0}, n_sh{0};
     double t_busy = 0;  // seconds the worker spent in Core AI calls (the last run)
@@ -57,6 +57,9 @@ struct PfAne {
     void submit(std::function<void()> f);
     // waits until c >= v (throws the worker's error)
     void wait(const std::atomic<int> &c, int v);
+    // waits until the worker has nothing queued or running, then clears its error and counters: at the start of a run, so
+    // that a run stopped by an error or a cancel leaves nothing behind for the next
+    void drain();
 };
 
 // Loads the 3 x layers models from dir (L<il>_{attn_in,attn_out,shared}.aimodel). nullptr with err.

@@ -141,8 +141,11 @@ int64_t cache_bytes(stbl_model *m, int ctx, int expert_slots) {
         for (id<MTLBuffer> b : {r.ids, r.w, r.hit, r.slot, r.miss, r.guess}) acts += (double)b.length;
     const double fixed = (double)block::resident_bytes(md.block) + attn::resident_bytes(md.attn) + attn::cache_bytes(md.attn) +
                          (md.engram ? engram::resident_bytes(md.engram) : 0) + (md.dspark ? dspark::resident_bytes(md.dspark) : 0) + acts;
+    // the ANE prefill's models (STBL_MAC_ANE=1 only): under the cap too, though outside the GPU's working set
+    const double ane = prefill::ane_bytes(m->cfg.layers);
+    if (ane > 0) fprintf(stderr, "stbl: memory: the ANE prefill's models %.1f GiB (STBL_MAC_ANE_GIB to override) come off the cap\n", ane / kGiB);
     const double ws = (double)md.ctx->dev.recommendedMaxWorkingSetSize;
-    double cache = std::min(cap - fixed - head, ws - fixed - 0.5 * kGiB);
+    double cache = std::min(cap - fixed - head - ane, ws - fixed - 0.5 * kGiB);
     if (const char *mx = getenv("STBL_CACHE_MAX_GIB"); mx && *mx) cache = std::min(cache, atof(mx) * kGiB);
     cache = std::max(cache, 0.0);
     if (getenv("STBL_MAC_PROFILE"))

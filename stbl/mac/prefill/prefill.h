@@ -13,6 +13,10 @@ struct Prefill;  // batched GEMM scratch, chunking, the experts grouped by exper
 // nullptr with err empty: no layer-wise prefill in this build (the engine feeds the prompt as forwards of 8).
 Prefill *open(const Modules &m, int ctx, std::string &err);
 void close(Prefill *p);
+// The memory the ANE prefill's models will take while loaded (wired by the ANE driver, outside Metal's working set), for
+// the engine's cap (engine/api.mm cache_bytes): 0 unless STBL_MAC_ANE=1; STBL_MAC_ANE_GIB if set; else 1.25 x the size of
+// the model files it would load (measured: 120 FP16 programs, 12.96 GB of files, wired 15.8 GB). Callable before open().
+double ane_bytes(int layers);
 int min_tokens(const Prefill *p);
 // A flag (stbl_cancel) run() checks before each pass of each layer: set, it stops there as on an error ("cancelled"; every
 // pin and borrowed slot given back), the caches part written.
