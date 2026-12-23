@@ -178,6 +178,8 @@ def main():
     s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2048)
     t0 = time.time()
     s.sendall(post_bytes(json.dumps({"messages": U, "max_tokens": 16000, "min_tokens": 15000, "stream": True}).encode()))
+    s.settimeout(30)
+    s.recv(1)  # the stream has started: it holds the engine before the next request comes (else that one may go first)
     lines = []
     keep_log = serve.log
     serve.log = lambda msg: lines.append(msg)
