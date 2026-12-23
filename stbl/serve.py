@@ -121,6 +121,7 @@ import grammar_constraint  # noqa: E402
 import json_constraint  # noqa: E402
 import responses_api  # noqa: E402
 import session_files  # noqa: E402
+import kv_shared  # noqa: E402
 import metrics_hist  # noqa: E402
 import vision_np  # noqa: E402
 import model_registry  # noqa: E402
@@ -901,6 +902,7 @@ class Engine:
         self.hits_misses, self.last_tok_s = self.misses(), 0.0  # as of the last turn, read by /metrics without the lock
         self.vis = None  # the model's images (models/<model_type>/vision_serve.py Images), made by the first image request
         self.load_prefixes()
+        self.kv = self.open_kv(a)  # --kv-shared: prefix snapshots also in a shared Kvrocks (kv_shared.py), or None
         # --message-checkpoints: saved states at message boundaries (mark_cuts); a state's bytes are s0 + s1 * positions, s0
         # measured here (the engine is empty after load_prefixes), s1 from each state saved at a mark
         self.mark_on, self.mark_s, self.mark_n = bool(getattr(a, "message_checkpoints", False)), None, [0, 0]  # mark_n: saved, used
@@ -1230,11 +1232,41 @@ class Engine:
                 log(f"prefix snapshot {key} dropped: {e}")
                 del self.prefixes[key]
                 self.lib.stbl_reset(self.m)
+        h = kv_shared.prefix_hash(np.asarray(prefix, np.int64).tobytes()) if self.kv else None
+        if h and (data := self.kv.get(h)) is not None:  # a local miss: the shared tier (bounded by its deadline), else prefilled
+            buf = np.frombuffer(data, np.uint8)
+            try:
+                self.load_state(buf)
+                self.prefixes[key] = buf  # (on the local disk at exit, as every snapshot)
+                self.counters["prefix_hits"] += 1
+                self.trim()
+                return ids[len(prefix):], "shared"
+            except RuntimeError as e:  # another format (cannot be, within one namespace): prefilled
+                log(f"kv-shared: state {h} not loaded: {e}")
+                self.lib.stbl_reset(self.m)
         self.prefill(prefix)
         self.prefixes[key] = self.save_state()
         self.counters["prefix_new"] += 1
+        if h:
+            self.kv.push(h, self.prefixes[key], len(prefix))  # in the background; the array is never changed after
         self.trim()
         return ids[len(prefix):], "new"
+
+    def open_kv(self, a):
+        addr = getattr(a, "kv_shared", None)
+        if not addr:
+            return None
+        name = getattr(a, "kv_namespace", None)
+        if not name:
+            t0 = time.time()
+            ws = kv_shared.weights_sample(CKPT)
+            name = kv_shared.namespace((NAMES or [MODEL])[0], kv_shared.build_id(a.lib), self.fp_detail.get("switches", {}), ws)
+            log(f"kv-shared: weights sample {ws[:12]} in {time.time() - t0:.1f}s")
+        kv = kv_shared.Shared(addr, name, getattr(a, "kv_shared_pass_file", kv_shared.DEFAULT_PASS),
+                              getattr(a, "kv_shared_deadline_s", 3.0), log=log)
+        log(f"kv-shared: {addr} ({kv.ping()}), namespace {name}: prefix snapshots looked up there after the local ones, "
+            f"new ones pushed in the background (keys {kv_shared.PREFIX}@{name}@prefix@<hash>@..., expiry 7 days)")
+        return kv
 
     def resume_feed(self, sess, ids):
         """The ids a prompt adds to sess's tokens (which it starts with)."""
@@ -1928,7 +1960,8 @@ class Engine:
                 **({"message_checkpoints": sum(len(s.marks) for s in self.sessions.values()), "message_checkpoint_gap": self.mark_gap(),
                     "message_checkpoints_saved": self.mark_n[0], "message_checkpoints_used": self.mark_n[1]} if self.mark_on else {}),
                 **({"spill_mib": round(self.store.spill.used / 2**20, 1), **self.store.spill.counts} if self.store.spill else {}),
-                **{k: round(v, 3) if isinstance(v, float) else v for k, v in self.counters.items()}, **self.engine_idle()}
+                **{k: round(v, 3) if isinstance(v, float) else v for k, v in self.counters.items()},
+                **({k: round(v, 3) if isinstance(v, float) else v for k, v in self.kv.c.items()} if self.kv else {}), **self.engine_idle()}
 
 
 def rss():
@@ -2673,6 +2706,17 @@ class Handler(BaseHTTPRequestHandler):
                 ("sessions", "gauge", "conversations kept in host memory", len(e.sessions)),
                 ("load_seconds", "gauge", "model load time", round(e.load_s, 1)),
                 ("resident_memory_bytes", "gauge", "resident memory of the server", rss())] + e.extra_metrics()
+        if getattr(e, "kv", None):
+            k = e.kv.c
+            rows += [("kv_shared_hits_total", "counter", "prefix snapshots read from the shared Kvrocks", k["kv_shared_hits"]),
+                     ("kv_shared_misses_total", "counter", "shared lookups that found nothing (or the server down)", k["kv_shared_misses"]),
+                     ("kv_shared_timeouts_total", "counter", "shared lookups past their deadline", k["kv_shared_timeouts"]),
+                     ("kv_shared_errors_total", "counter", "shared lookups that failed", k["kv_shared_errors"] + k["kv_shared_bad_sha"]),
+                     ("kv_shared_pushed_total", "counter", "prefix snapshots pushed to the shared Kvrocks", k["kv_shared_pushed"]),
+                     ("kv_shared_push_dropped_total", "counter", "pushes dropped (queue full)", k["kv_shared_push_dropped"]),
+                     ("kv_shared_push_errors_total", "counter", "pushes that failed", k["kv_shared_push_errors"]),
+                     ("kv_shared_fetch_bytes_total", "counter", "bytes read from the shared Kvrocks", k["kv_shared_fetch_bytes"]),
+                     ("kv_shared_fetch_seconds_total", "counter", "seconds spent reading them", round(k["kv_shared_fetch_s"], 3))]
         return "".join(f"# HELP stblarge_{n} {h}\n# TYPE stblarge_{n} {t}\nstblarge_{n}{{model=\"{MODEL}\"}} {v}\n"
                        for n, t, h, v in rows) + e.mets.text(MODEL)
 
@@ -3324,6 +3368,15 @@ def main(prepare=None):
                     help="do not save each conversation's state where its prompt's history ends (a resent history whose last answer "
                          "comes back changed then starts over from the system prefix)")
     ap.add_argument("--state-dir", default=os.path.expanduser("~/.cache/stblarge"))
+    ap.add_argument("--kv-shared", metavar="HOST:PORT", default=os.environ.get("STBL_KV_SHARED") or None,
+                    help="also keep prefix snapshots in this Kvrocks / Redis, shared with other servers of the same model and engine "
+                         "build: looked up there when not on the local disk, new ones pushed in the background (default "
+                         "STBL_KV_SHARED, else off; kv_shared.py)")
+    ap.add_argument("--kv-shared-pass-file", default=kv_shared.DEFAULT_PASS, help="its password (first line; default %(default)s)")
+    ap.add_argument("--kv-namespace", help="the key namespace (default: the first served model name and a hash of the engine "
+                    "build, its switches and a sample of the weights)")
+    ap.add_argument("--kv-shared-deadline-s", type=float, default=3.0,
+                    help="a shared lookup longer than this is given up and the prefix prefilled (default 3)")
     ap.add_argument("--no-warm", action="store_true", help="do not read the expert cache manifest back at start")
     ap.add_argument("--mem-cap", type=run.mem_cap_arg, metavar="GIB",
                     help="macOS: the engine's whole memory footprint at most (default 90 GiB, STBL_MEM_CAP_GIB; the expert cache "
@@ -3457,6 +3510,8 @@ def main(prepare=None):
     with eng.exclusive(request=False):  # the request in progress finishes first
         n = eng.save_manifest()
         eng.save_prefixes()
+        if eng.kv is not None and not eng.kv.flush(10):
+            log(f"exit: {eng.kv.q.unfinished_tasks} prefix snapshot pushes to the shared Kvrocks not finished")
         log(f"exit: cache manifest {n} experts, {len(eng.prefixes)} prefix snapshots in {a.state_dir}")
         close_images(eng)
         eng.lib.stbl_close(eng.m)
