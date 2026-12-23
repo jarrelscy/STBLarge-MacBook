@@ -52,6 +52,7 @@
 #include "experts/experts.h"
 #include "experts/layout.h"
 #include "linear/linear.h"
+#include "pf_ane.h"
 #include "pf_kernels.h"
 
 namespace stbl::mac::prefill {
@@ -109,7 +110,10 @@ struct Prefill {
     // timing of the last run (seconds): host (dense, reads, experts), GPU (g_a dense, g_b experts), e_a the dense command
     // buffers' encoding on the host (with the waits for Engram's rows)
     double t_a = 0, t_read = 0, t_b = 0, t_total = 0, g_a = 0, e_a = 0, g_b = 0;
+    // the ANE path (STBL_MAC_ANE=1, pf_ane.h): the dense projections on the Neural Engine; nullptr: off (the default)
+    std::unique_ptr<PfAne> ane;
     ~Prefill() {
+        ane.reset();
         for (Mapped &m : maps) {
             m.buf = nil;
             if (m.base) munmap(m.base, m.len);
@@ -215,6 +219,14 @@ Prefill *open(const Modules &m, int ctx, std::string &err) {
             l.w2 = map_tensor(p.get(), b + "ffn.shared_experts.w2.weight"), l.s2 = map_tensor(p.get(), b + "ffn.shared_experts.w2.scale");
         }
         p->onorm = read_copy(p.get(), "norm.weight");
+        if (env_long("STBL_MAC_ANE", 0) != 0) {  // opt in: other arithmetic (FP16 on the ANE), docs/mac/ane.md
+            const char *d = getenv("STBL_MAC_ANE_DIR");
+            const std::string dir = d && *d ? std::string(d) : std::string(getenv("HOME")) + "/models-ane/dsv41/S512-fp16";
+            const int rows = (int)env_long("STBL_MAC_ANE_ROWS", 512);
+            std::string ae;
+            p->ane.reset(pf_ane_open(dir, c.layers, rows, ae));
+            if (!p->ane) throw std::runtime_error("prefill: STBL_MAC_ANE=1 but " + ae);
+        }
         p->eng_layer.assign(c.layers, -1);
         if (m.engram) {
             for (size_t li = 0; li < c.engram_layers.size(); li++) {
@@ -335,6 +347,11 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                                 experts::SlotOffsets::w2, experts::SlotOffsets::s2},
                                experts::kSlotBytes};
         p->t_a = p->t_read = p->t_b = 0;
+        if (p->ane) {
+            PfAne *A = p->ane.get();
+            A->t_busy = A->busy[0] = A->busy[1] = A->busy[2] = 0;
+            A->w_front = A->w_att = A->w_ffn = A->w_shwait = 0;
+        }
         p->g_a = p->e_a = p->g_b = 0;
         // Engram: a reader of our own for the whole run (its history the engine's up to pos0), every row read now
         std::unique_ptr<engram::RowReader> er;
@@ -395,13 +412,49 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
         // Trial, off by default (STBL_MAC_PREFILL_MM=1): the attention's FP8 projections on the matrix units (pf_gemm,
         // inputs in BF16: exact for FP8-quantized values). Another sum order than the linear module's: other bits.
         static const bool mm_trial = env_long("STBL_MAC_PREFILL_MM", 0) != 0;
-        if (mm_trial) {
+        PfAne *ane = p->ane.get();
+        if (ane) pf_ane_bufs(ane, cx->dev, std::min(p->pass_max, ((n + kRows - 1) / kRows) * kRows));
+        if (mm_trial || ane) {
             const size_t xb_bytes = (size_t)arows * ac.heads * ac.head_dim * 2;  // the widest input: o, heads x head_dim
-            id<MTLBuffer> xb = ctx_alloc(cx, xb_bytes);
+            id<MTLBuffer> xb = mm_trial ? ctx_alloc(cx, xb_bytes) : nil;
             Prefill *pp = p;
-            attn_set_gemm(am, [pp, xb, xb_bytes](id<MTLComputeCommandEncoder> e, const AttnTensor &w, const AttnTensor &sc, int rows, int k,
+            attn_set_gemm(am, [pp, xb, xb_bytes, ane](id<MTLComputeCommandEncoder> e, const AttnTensor &w, const AttnTensor &sc, int rows, int k,
                                                  int groups, AttnBuf x, size_t xstride, AttnBuf y, size_t ystride, int n, bool round_out) {
-                if (w.dt != ATTN_FP8 || xstride != (size_t)k * groups || (size_t)n * xstride * 2 > xb_bytes) return false;
+                // the ANE path: the projections the ANE computed for the pass's rows are copied in (wq_a, wkv, wq_b); o is
+                // copied out for the ANE's wo_a + wo_b after the attention (wo_a), whose output it writes (wo_b: nothing here)
+                if (ane && w.dt == ATTN_FP8) {
+                    const PfAne::Chunk &C = ane->ch.at(ane->row0 / ane->S);  // a call stays within one chunk
+                    const int r0 = ane->row0 % ane->S;
+                    auto rows_conv = [&](const char *kn, id<MTLBuffer> src, size_t so, id<MTLBuffer> dst, size_t dof, uint32_t cols,
+                                         uint32_t sst, uint32_t dst_st) {
+                        [e setComputePipelineState:pf_pipe(pp->k, kn)];
+                        [e setBuffer:src offset:so atIndex:0];
+                        [e setBuffer:dst offset:dof atIndex:1];
+                        const uint32_t a4[4] = {(uint32_t)n, cols, sst, dst_st};
+                        [e setBytes:a4 length:16 atIndex:2];
+                        [e dispatchThreads:MTLSizeMake((size_t)n * cols, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        barrier(e);
+                    };
+                    if (groups == 1 && k == 5120 && rows == 1280) {
+                        rows_conv("pf_rows_f16_to_f32", C.QA, (size_t)r0 * 1280 * 2, y.buf, y.off, 1280, 1280, (uint32_t)ystride);
+                        return true;
+                    }
+                    if (groups == 1 && k == 5120 && rows == 512) {
+                        rows_conv("pf_rows_f16_to_f32", C.KV, (size_t)r0 * 512 * 2, y.buf, y.off, 512, 512, (uint32_t)ystride);
+                        return true;
+                    }
+                    if (groups == 1 && k == 1280 && rows == 32768) {
+                        rows_conv("pf_rows_f16_to_f32", C.Q, (size_t)r0 * 32768 * 2, y.buf, y.off, 32768, 32768, (uint32_t)ystride);
+                        return true;
+                    }
+                    if (groups == 8 && k == 4096 && rows == 8192) {
+                        rows_conv("pf_rows_f32_to_f16", x.buf, x.off, C.OH, (size_t)r0 * 32768 * 2, 32768, (uint32_t)xstride, 32768);
+                        ane->ocap = std::max(ane->ocap, ane->row0 + n);
+                        return true;
+                    }
+                    if (groups == 1 && k == 8192 && rows == 5120) return true;
+                }
+                if (!xb || w.dt != ATTN_FP8 || xstride != (size_t)k * groups || (size_t)n * xstride * 2 > xb_bytes) return false;
                 convert(pp, e, "pf_f32_to_bf16", x.buf, x.off, xb, 0, (uint32_t)((size_t)n * xstride));
                 barrier(e);
                 PfGemm g;
@@ -524,6 +577,7 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                     if (first < q0p + P) dspark::capture_rows(md.dspark, s, il, b.H, b.Hoff + (size_t)first * HS * 4, pos0 + first, q0p + P - first);
                     e = step_encoder(s);
                 }
+                if (!ane) {
                 // attention half in position order: calls of up to arows rows (whole 16s; a last part under 16 rows on its
                 // own), each row computed as in calls of 16 (attn_set_rows); mHC front 16 rows at a time
                 for (int j0 = 0; j0 < P;) {
@@ -592,6 +646,99 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                 }
                 step_wait(s);
                 if (prof) prof_part[4] += s.cb.GPUEndTime - s.cb.GPUStartTime;
+                } else {
+                    // The ANE path: mHC front of all the pass's rows, then the attention in chunks of S rows: the ANE's
+                    // attn_in of chunk c + 1 and attn_out of chunk c - 1 run while the GPU attends chunk c (the projections
+                    // copied in and o out by the hook above). Then the FFN front and the router on the GPU; the shared
+                    // expert on the ANE while the GPU runs the routed experts.
+                    const int S = ane->S, nch = (P + S - 1) / S;
+                    auto rows_conv = [&](id<MTLComputeCommandEncoder> e2, const char *kn, id<MTLBuffer> src, size_t so, id<MTLBuffer> dst,
+                                         size_t dof, uint32_t rows, uint32_t cols) {
+                        [e2 setComputePipelineState:pf_pipe(p->k, kn)];
+                        [e2 setBuffer:src offset:so atIndex:0];
+                        [e2 setBuffer:dst offset:dof atIndex:1];
+                        const uint32_t a4[4] = {rows, cols, cols, cols};
+                        [e2 setBytes:a4 length:16 atIndex:2];
+                        [e2 dispatchThreads:MTLSizeMake((size_t)rows * cols, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        barrier(e2);
+                    };
+                    for (int k0 = 0; k0 < P; k0 += kRows) {
+                        const int rk = std::min(kRows, P - k0);
+                        blk_hc_front(p->bk, e, BB(b.H, oH + (size_t)k0 * HS * 4), BB(b.PRE, oPRE + (size_t)k0 * c.hc * 4), BB(l.afn),
+                                     BB(l.asc), BB(l.abase), BB(l.anorm), BB(b.APRE, (size_t)k0 * c.hc * 4), BB(b.APOST, (size_t)k0 * c.hc * 4),
+                                     BB(b.ACOMB, (size_t)k0 * c.hc * c.hc * 4), BB(b.XN, (size_t)k0 * D * 4), BlkBuf{}, BlkBuf{},
+                                     BB(b.front_scr), rk);
+                    }
+                    for (int ch = 0; ch < nch; ch++)
+                        rows_conv(e, "pf_rows_f32_to_f16", b.XN, (size_t)ch * S * D * 4, ane->ch[ch].XH, 0, (uint32_t)std::min(S, P - ch * S), (uint32_t)D);
+                    step_wait(s);
+                    const auto tw1 = clk::now();
+                    ane->w_front += std::chrono::duration<double>(tw1 - ta).count();
+                    p->g_a += s.cb.GPUEndTime - s.cb.GPUStartTime;
+                    ane->n_in = 0, ane->n_out = 0, ane->n_sh = 0, ane->ocap = 0;
+                    PfAne *A = ane;
+                    const int lay = il;
+                    A->submit([A, lay] { pf_ane_attn_in(A, lay, 0); A->n_in++; });  // chunk 0
+                    for (int ch = 0; ch < nch; ch++) {
+                        if (ch + 1 < nch) A->submit([A, lay, ch] { pf_ane_attn_in(A, lay, ch + 1); A->n_in++; });
+                        A->wait(A->n_in, ch + 1);
+                        Step sc = step_begin(cx);
+                        id<MTLComputeCommandEncoder> e2 = step_encoder(sc);
+                        const int c0 = ch * S, c1 = std::min(P, c0 + S);
+                        for (int j0 = c0; j0 < c1;) {
+                            int r = std::min(arows, c1 - j0);
+                            if (r > kRows) r = r / kRows * kRows;
+                            if (ratio && !idx_src)
+                                copy_u32(p, e2, b.PICKS, oPK + (size_t)j0 * ac.index_topk * 4, attn_picks(am), 0, (uint32_t)(r * ac.index_topk));
+                            if (masks && idx_src && il > ac.cand_layer)
+                                copy_u32(p, e2, KEEP, oKP + (size_t)j0 * ks, attn_keep(am), 0, (uint32_t)((size_t)r * ks / 4));
+                            A->row0 = j0;  // read by the hook while this call encodes
+                            attn_encode(am, e2, il, ppos + j0, r, b.XN, (size_t)j0 * D * 4, b.SUB, (size_t)j0 * D * 4);
+                            if (masks && idx_src && il == ac.cand_layer)
+                                copy_u32(p, e2, attn_keep(am), 0, KEEP, oKP + (size_t)j0 * ks, (uint32_t)((size_t)r * ks / 4));
+                            if (idx_src)
+                                copy_u32(p, e2, attn_picks(am), 0, b.PICKS, oPK + (size_t)j0 * ac.index_topk * 4, (uint32_t)(r * ac.index_topk));
+                            j0 += r;
+                        }
+                        step_commit(sc);
+                        id<MTLCommandBuffer> cbc = sc.cb;
+                        A->submit([A, lay, ch, cbc] {
+                            [cbc waitUntilCompleted];
+                            A->g_att += cbc.GPUEndTime - cbc.GPUStartTime;
+                            pf_ane_attn_out(A, lay, ch);
+                            A->n_out++;
+                        });
+                    }
+                    A->wait(A->n_out, nch);
+                    const auto tw2 = clk::now();
+                    A->w_att += std::chrono::duration<double>(tw2 - tw1).count();
+                    p->g_a += A->g_att, A->g_att = 0;
+                    s = step_begin(cx);
+                    e = step_encoder(s);
+                    for (int ch = 0; ch * S < std::min(A->ocap, P); ch++)
+                        rows_conv(e, "pf_rows_f16_to_f32", A->ch[ch].YH, 0, b.SUB, (size_t)ch * S * D * 4, (uint32_t)std::min(S, std::min(A->ocap, P) - ch * S), (uint32_t)D);
+                // FFN half's front and the router, 16 rows at a time
+                for (int j0 = 0; j0 < P; j0 += kRows) {
+                    const int r = std::min(kRows, P - j0);
+                    blk_hc_post(p->bk, e, BB(b.SUB, (size_t)j0 * D * 4), BB(b.H, oH + (size_t)j0 * HS * 4), BB(b.APOST, (size_t)j0 * c.hc * 4),
+                                BB(b.ACOMB, (size_t)j0 * c.hc * c.hc * 4), BB(b.RES, (size_t)j0 * HS * 4), r);
+                    blk_hc_front(p->bk, e, BB(b.RES, (size_t)j0 * HS * 4), BB(b.APRE, (size_t)j0 * c.hc * 4), BB(l.ffn), BB(l.fsc), BB(l.fbase),
+                                 BB(l.fnorm), BB(b.PRE, oPRE + (size_t)j0 * c.hc * 4), BB(b.FPOST, (size_t)j0 * c.hc * 4),
+                                 BB(b.FCOMB, (size_t)j0 * c.hc * c.hc * 4), BB(b.XN, (size_t)j0 * D * 4), BlkBuf{}, BB(b.XQ, (size_t)j0 * D * 4),
+                                 BB(b.front_scr), r);
+                    blk_router(p->bk, e, BB(b.XN, (size_t)j0 * D * 4), BB(l.gate), BB(l.bias), BB(b.scores), BB(b.IDS, (size_t)j0 * K * 4),
+                               BB(b.W, (size_t)j0 * K * 4), r, K);
+                    if (guess_ahead && il + 1 < c.layers)
+                        blk_router(p->bk, e, BB(b.XN, (size_t)j0 * D * 4), BB(p->L[il + 1].gate), BB(p->L[il + 1].bias), BB(b.scores),
+                                   BB(gids, (size_t)j0 * K * 4), BB(gw, (size_t)j0 * K * 4), r, K);
+                }
+                    convert(p, e, "pf_f32_to_bf16", b.XQ, 0, b.XQB, 0, (uint32_t)((size_t)P * D));  // the routed experts' input
+                    for (int ch = 0; ch < nch; ch++)
+                        rows_conv(e, "pf_rows_f32_to_f16", b.XN, (size_t)ch * S * D * 4, A->ch[ch].FH, 0, (uint32_t)std::min(S, P - ch * S), (uint32_t)D);
+                    step_wait(s);
+                    A->w_ffn += since(tw2);
+                    for (int ch = 0; ch < nch; ch++) A->submit([A, lay, ch] { pf_ane_shared(A, lay, ch); A->n_sh++; });
+                }
                 p->t_a += since(ta);
                 p->g_a += s.cb.GPUEndTime - s.cb.GPUStartTime, p->e_a += s.cpu_commit - s.cpu_t0;
                 // the layer's experts: grouped, pinned / read once, computed in batches of rows
@@ -694,9 +841,32 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                     encode_experts(g0, g1, sb);
                 }
                 p->t_read += since(tr);
+                // the ANE path: the experts' command buffer goes now; the MoE sum follows in its own once the ANE's shared
+                // expert is done
+                Step sb2;
+                Step *sbs = &sb;
+                if (ane) {
+                    step_commit(sb);
+                    const auto tw3 = clk::now();
+                    ane->wait(ane->n_sh, (P + ane->S - 1) / ane->S);
+                    ane->w_shwait += since(tw3);
+                    sb2 = step_begin(cx);
+                    sbs = &sb2;
+                    id<MTLComputeCommandEncoder> ee = step_encoder(sb2);
+                    for (int ch = 0; ch * ane->S < P; ch++) {
+                        const uint32_t rws = (uint32_t)std::min(ane->S, P - ch * ane->S);
+                        [ee setComputePipelineState:pf_pipe(p->k, "pf_rows_f16_to_f32")];
+                        [ee setBuffer:ane->ch[ch].SH offset:0 atIndex:0];
+                        [ee setBuffer:b.SHARED offset:(size_t)ch * ane->S * D * 4 atIndex:1];
+                        const uint32_t a4[4] = {rws, (uint32_t)D, (uint32_t)D, (uint32_t)D};
+                        [ee setBytes:a4 length:16 atIndex:2];
+                        [ee dispatchThreads:MTLSizeMake((size_t)rws * D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                    barrier(ee);
+                }
                 // the MoE sum and hc_post, 16 rows at a time
                 {
-                    id<MTLComputeCommandEncoder> ee = step_encoder(sb);
+                    id<MTLComputeCommandEncoder> ee = step_encoder(*sbs);
                     for (int j0 = 0; j0 < P; j0 += kRows) {
                         const int r = std::min(kRows, P - j0);
                         convert(p, ee, "pf_bf16_to_f32", b.EO, (size_t)j0 * K * D * 2, b.RT, 0, (uint32_t)((size_t)r * K * D));
@@ -710,6 +880,10 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                 const auto tb = clk::now();
                 step_wait(sb);  // the store's pins of this layer go only once the GPU is past its experts
                 p->g_b += sb.cb.GPUEndTime - sb.cb.GPUStartTime;
+                if (ane) {
+                    step_wait(sb2);
+                    p->g_b += sb2.cb.GPUEndTime - sb2.cb.GPUStartTime;
+                }
                 if (persist)
                     experts::keep(md.experts, il);  // kept for the layer's later passes
                 else
@@ -750,6 +924,11 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                     p->t_total, n / p->t_total, p->t_a, p->t_read, p->t_b);
         if (p->verbose)
             fprintf(stderr, "stbl: prefill GPU: dense %.3f s (host encoding and Engram waits %.3f s), experts %.3f s\n", p->g_a, p->e_a, p->g_b);
+            if (p->ane) {
+                PfAne *A = p->ane.get();
+                fprintf(stderr, "stbl: prefill ANE: busy %.3f s (attn_in %.3f, attn_out %.3f, shared %.3f) | wall: mHC front %.3f, attention %.3f, FFN front %.3f, waits for shared %.3f\n",
+                        A->t_busy, A->busy[0], A->busy[1], A->busy[2], A->w_front, A->w_att, A->w_ffn, A->w_shwait);
+            }
         return greedy;
     } catch (const std::exception &e) {
         err = e.what();

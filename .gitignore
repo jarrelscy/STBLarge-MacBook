@@ -25,3 +25,4 @@ __pycache__/
 !/scripts/mac-setup.sh
 /scripts/cluster/expertd
 /stbl/libstbl.dylib
+/stbl/libstbl_ane.dylib

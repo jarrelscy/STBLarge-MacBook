@@ -315,3 +315,16 @@ kernel void pf_embed_rows(device const bfloat *e [[buffer(0)]], device float *h 
     const uint j = i / (hc * dim), d = i % dim;
     h[i] = float(e[(size_t)j * dim + d]);
 }
+
+// The ANE path (STBL_MAC_ANE, docs/mac/ane.md): FP16 rows for Core AI's models and back. a = {rows, cols, src row stride,
+// dst row stride} in elements; one thread per element.
+kernel void pf_rows_f32_to_f16(device const float *x [[buffer(0)]], device half *y [[buffer(1)]], constant uint4 &a [[buffer(2)]],
+                               uint i [[thread_position_in_grid]]) {
+    const uint r = i / a.y, c = i % a.y;
+    if (r < a.x) y[r * a.w + c] = half(x[r * a.z + c]);
+}
+kernel void pf_rows_f16_to_f32(device const half *x [[buffer(0)]], device float *y [[buffer(1)]], constant uint4 &a [[buffer(2)]],
+                               uint i [[thread_position_in_grid]]) {
+    const uint r = i / a.y, c = i % a.y;
+    if (r < a.x) y[r * a.w + c] = float(x[r * a.z + c]);
+}

@@ -64,10 +64,17 @@ LDFLAGS := -dynamiclib -install_name @rpath/libstbl.dylib -framework Metal -fram
 OBJS := $(patsubst %,$(BUILD)/%.o,$(MAC_SRCS)) $(BUILD)/metal_sources.cpp.o $(SHARED_OBJS)
 DEPS := $(OBJS:.o=.d)
 
-.PHONY: all lib test test-model test-all modules clean
+ANE_OUT := $(if $(wildcard $(shell xcrun --show-sdk-path 2>/dev/null)/System/Library/Frameworks/CoreAI.framework),$(STBL)/libstbl_ane.dylib)
+.PHONY: all lib ane test test-model test-all modules clean
 .DEFAULT_GOAL := all
-all: $(OUT)
+all: $(OUT) $(ANE_OUT)
 lib: $(OUT)
+
+# the ANE path's Core AI bridge (stbl/mac/ane, docs/mac/ane.md): Swift, its own dylib, loaded by libstbl.dylib with dlopen
+# only when STBL_MAC_ANE=1. Built when the SDK has Core AI (macOS 27); otherwise skipped (the ANE path then reports it).
+ane: $(ANE_OUT)
+$(STBL)/libstbl_ane.dylib: $(MAC)/ane/ane_bridge.swift
+	xcrun swiftc -O -emit-library -parse-as-library -module-name stbl_ane -Xlinker -install_name -Xlinker @rpath/libstbl_ane.dylib $< -o $@
 
 $(OUT): $(OBJS)
 	$(CXX) $(LDFLAGS) -o $@ $^
