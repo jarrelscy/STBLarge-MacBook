@@ -22,6 +22,7 @@ ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 STBL = os.path.join(ROOT, "stbl")
 sys.path.insert(0, STBL)
 CKPT = os.path.expanduser("~/models/DeepSeek-V4.1-Flash-1214")
+LIB = os.path.join(STBL, "libstbl.dylib")  # the Metal row's library
 
 
 def tokenizer_dir():
@@ -51,10 +52,13 @@ def fake_ckpt(tmp):
 @unittest.skipUnless(sys.platform == "darwin", "macOS only")
 class Darwin(unittest.TestCase):
     def test_library_name(self):
+        import backends
         import run
         self.assertTrue(run.MAC)
-        self.assertEqual(os.path.basename(run.LIB), "libstbl.dylib")
-        self.assertEqual(os.path.dirname(run.LIB), STBL)
+        row = next(b for b in backends.BACKENDS if b["name"] == "metal")  # stbl/backends.py's Metal row
+        self.assertEqual((row["system"], row["lib"], row["models"]), ("Darwin", "libstbl.dylib", ["deepseek_v41"]))
+        if os.path.isfile(LIB):  # built: the one run and serve pick on a Mac
+            self.assertEqual(backends.pick(where=STBL, system="Darwin", probe=lambda b: (True, "test")).lib, LIB)
 
     def test_check_lib_says_how_to_build(self):
         import run
@@ -86,7 +90,7 @@ class Darwin(unittest.TestCase):
         with redirect_stdout(buf):
             code = doctor.main([])
         self.assertIn(code, (0, 1, 2))
-        self.assertIn("Metal engine", buf.getvalue())
+        self.assertIn("Metal", buf.getvalue())
         self.assertIn("engine library", buf.getvalue())
 
     def test_chat_encoding_unchanged(self):
@@ -115,9 +119,8 @@ class Darwin(unittest.TestCase):
             return r.returncode, r.stdout + r.stderr
 
     def test_stblarge_run_reaches_the_engine(self):
-        import run as _run
         import test_api
-        if not os.path.isfile(_run.LIB):
+        if not os.path.isfile(LIB):
             self.skipTest("the library is not built (make -C stbl/mac)")
         code, out = self._run({})
         self.assertNotEqual(code, 0)

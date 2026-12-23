@@ -151,7 +151,7 @@ def main():
 
     # connections that send nothing, or a body cut short: closed after Handler.timeout (was: a thread each, for good)
     keep = serve.Handler.timeout
-    say("timeout_default", keep is not None and keep > 0, f"Handler.timeout {keep} (--io-timeout-s)")
+    say("timeout_default", keep is not None and keep > 0, f"Handler.timeout {keep} (--socket-timeout-s)")
     serve.Handler.timeout = 1.0
     n0 = threading.active_count()
     socks = [socket.create_connection(("127.0.0.1", port)) for _ in range(10)]

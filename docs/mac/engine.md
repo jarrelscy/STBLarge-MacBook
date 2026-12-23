@@ -372,7 +372,7 @@ void close(Prefill *p);  int min_tokens(const Prefill *p);
 int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::string &err);
 ```
 ref: `scripts/bench_suite.py` defaults `--lib` to `stbl/libstbl.so`; on macOS it must default to `stbl/libstbl.dylib`
-(`run.LIB`), or be given `--lib`.
+(stbl/backends.py's Metal row picks it there), or be given `--lib`.
 
 ## 7. Switches the engine reads
 
@@ -477,7 +477,7 @@ equal to the checkpoint's CRC32C) and `prefill_bits.py` (section 8a). `make -C s
   forward fails naming the first missing module and marks the sequence, input checks (count, token range), rollback past
   the batch refused, `stbl_sample_gpu(n=0)` = -2, `stbl_conc_open` NULL, the state frame round-trips and a foreign one is
   refused; `STBL_MEM_CAP_GIB` reaches the cache sizing.
-- `test_python_darwin.py`: `run.LIB` is the dylib; `check_lib` says `make -C stbl/mac`; `--mem-cap`; `stblarge doctor`
+- `test_python_darwin.py`: stbl/backends.py's Metal row has the dylib; `check_lib` says `make -C stbl/mac`; `--mem-cap`; `stblarge doctor`
   runs the macOS checks; the chat encoding gives the ids above; `stblarge run DIR -p ...` reaches the engine and stops
   with "not implemented yet" (with and without `STBL_MAC_STUBS`), no traceback.
 
