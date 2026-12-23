@@ -224,5 +224,9 @@ suite's own decode seconds), 256 tokens, default path, 90 GiB cap. Every run in 
 - The GPU is now the limit: dense 15-18 s plus routed experts 14.6-15.5 s of a 39 s prefill. Moving more work to the
   GPU's attention phase is what is left; the compressor and indexer projections are too small to matter (section
   Round 2).
-- Memory: decide whether the ANE models count against the cap (section Memory). An INT8 attention set, or FP16 for
-  attn_in and INT8 for the rest, would halve the cost if its quality holds; not measured.
+- Memory: decide whether the ANE models count against the cap (section Memory). Tried to shrink them: FP16 attn_in with
+  INT8 attn_out and shared (`~/models-ane/dsv41/S512-mix`, symlinks) counts 9.9 GiB instead of 15.1 (expert cache 65.6
+  instead of 60.4 GiB at the bench's settings) at the same speed (396 tok/s). But its logits have outliers: max |dlogit|
+  125 at one position (15455) and 48 at another, against 13-27 for FP16 and the MM noise floor; top-1 92.3%, KL median
+  7.8e-3. The top-1 token held at those positions, but the size of the error is not at the noise floor, so INT8 is not
+  adopted. Why per-channel INT8 gives these outliers (an activation outlier hitting a coarse channel scale?) is not known.
