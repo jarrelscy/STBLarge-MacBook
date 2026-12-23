@@ -18,6 +18,7 @@
 #import <Metal/Metal.h>
 
 #include "ane/ane.h"
+#include "attn/attn_core.h"
 
 namespace stbl::mac::prefill {
 
@@ -25,11 +26,15 @@ struct PfAne {
     int S = 512;  // rows of one call
     int layers = 0;
     std::vector<ane::Fn *> in, out, sh;  // per layer
+    bool wob_gpu = false;                // STBL_MAC_ANE_WOB=gpu: attn_oa (wo_a) on the ANE, wo_b on the GPU (pf_gemm)
+    AttnTensor wob_w{}, wob_sc{};        // the layer's wo_b, captured by the hook
+    bool wob_round = true;
+    id<MTLBuffer> LOWB = nil;            // wo_a's output of the pass in BF16, the GPU wo_b's input
     std::vector<int> in_order;           // attn_in's outputs: index of qa, kv, q in the function's output order
     // the pass's FP16 rows, one buffer of S rows per chunk (Core AI's call costs grow with the size of the buffer a view is
     // in, not with the view's): attention input, qa, kv, q, o, attention output, FFN input, shared expert output
     struct Chunk {
-        id<MTLBuffer> XH = nil, QA = nil, KV = nil, Q = nil, OH = nil, YH = nil, FH = nil, SH = nil;
+        id<MTLBuffer> XH = nil, QA = nil, KV = nil, Q = nil, OH = nil, YH = nil, FH = nil, SH = nil, LOW = nil;
     };
     std::vector<Chunk> ch;
     int rows_cap = 0;
@@ -55,7 +60,7 @@ struct PfAne {
 };
 
 // Loads the 3 x layers models from dir (L<il>_{attn_in,attn_out,shared}.aimodel). nullptr with err.
-PfAne *pf_ane_open(const std::string &dir, int layers, int rows, std::string &err);
+PfAne *pf_ane_open(const std::string &dir, int layers, int rows, bool wob_gpu, std::string &err);
 // The pass's buffers for up to P rows.
 void pf_ane_bufs(PfAne *a, id<MTLDevice> dev, int P);
 

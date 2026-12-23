@@ -323,6 +323,12 @@ kernel void pf_rows_f32_to_f16(device const float *x [[buffer(0)]], device half 
     const uint r = i / a.y, c = i % a.y;
     if (r < a.x) y[r * a.w + c] = half(x[r * a.z + c]);
 }
+kernel void pf_rows_f16_to_bf16(device const half *x [[buffer(0)]], device bfloat *y [[buffer(1)]], constant uint4 &a [[buffer(2)]],
+                                uint i [[thread_position_in_grid]]) {
+    const uint r = i / a.y, c = i % a.y;
+    if (r < a.x) y[r * a.w + c] = bfloat(float(x[r * a.z + c]));
+}
+
 kernel void pf_rows_f16_to_f32(device const half *x [[buffer(0)]], device float *y [[buffer(1)]], constant uint4 &a [[buffer(2)]],
                                uint i [[thread_position_in_grid]]) {
     const uint r = i / a.y, c = i % a.y;

@@ -224,7 +224,8 @@ Prefill *open(const Modules &m, int ctx, std::string &err) {
             const std::string dir = d && *d ? std::string(d) : std::string(getenv("HOME")) + "/models-ane/dsv41/S512-fp16";
             const int rows = (int)env_long("STBL_MAC_ANE_ROWS", 512);
             std::string ae;
-            p->ane.reset(pf_ane_open(dir, c.layers, rows, ae));
+            const char *wob = getenv("STBL_MAC_ANE_WOB");
+            p->ane.reset(pf_ane_open(dir, c.layers, rows, wob && !strcmp(wob, "gpu"), ae));
             if (!p->ane) throw std::runtime_error("prefill: STBL_MAC_ANE=1 but " + ae);
         }
         p->eng_layer.assign(c.layers, -1);
@@ -452,7 +453,10 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                         ane->ocap = std::max(ane->ocap, ane->row0 + n);
                         return true;
                     }
-                    if (groups == 1 && k == 8192 && rows == 5120) return true;
+                    if (groups == 1 && k == 8192 && rows == 5120) {  // wo_b: the ANE's (attn_out), or the GPU's after the attention
+                        ane->wob_w = w, ane->wob_sc = sc, ane->wob_round = round_out;
+                        return true;
+                    }
                 }
                 if (!xb || w.dt != ATTN_FP8 || xstride != (size_t)k * groups || (size_t)n * xstride * 2 > xb_bytes) return false;
                 convert(pp, e, "pf_f32_to_bf16", x.buf, x.off, xb, 0, (uint32_t)((size_t)n * xstride));
@@ -678,6 +682,20 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                     ane->n_in = 0, ane->n_out = 0, ane->n_sh = 0, ane->ocap = 0;
                     PfAne *A = ane;
                     const int lay = il;
+                    // STBL_MAC_ANE_WOB=gpu: wo_b of chunk c on the GPU (pf_gemm, BF16 input from the ANE's wo_a output),
+                    // encoded with the attention of chunk c + 2 (by then the ANE has finished chunk c's wo_a)
+                    auto enc_wob = [&](id<MTLComputeCommandEncoder> e3, int c, int rend) {
+                        const int r0 = c * S, rr = std::min(S, rend - r0);
+                        rows_conv(e3, "pf_rows_f16_to_bf16", A->ch[c].LOW, 0, A->LOWB, (size_t)r0 * 8192 * 2, (uint32_t)rr, 8192u);
+                        PfGemm g;
+                        g.x = PB(A->LOWB, (size_t)r0 * 8192 * 2), g.w = PfBuf{A->wob_w.buf, A->wob_w.off};
+                        g.scale = PfBuf{A->wob_sc.buf, A->wob_sc.off}, g.y = PB(b.SUB, (size_t)r0 * D * 4);
+                        g.M = rr, g.K = 8192, g.N = D, g.groups = 1, g.x_gk = 8192, g.y_gn = D;
+                        g.ldx = 8192, g.ldy = D, g.round_out = A->wob_round;
+                        pf_gemm(p->k, e3, g);
+                        barrier(e3);
+                    };
+                    constexpr int kWobLag = 2;
                     A->submit([A, lay] { pf_ane_attn_in(A, lay, 0); A->n_in++; });  // chunk 0
                     for (int ch = 0; ch < nch; ch++) {
                         if (ch + 1 < nch) A->submit([A, lay, ch] { pf_ane_attn_in(A, lay, ch + 1); A->n_in++; });
@@ -700,6 +718,10 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                                 copy_u32(p, e2, attn_picks(am), 0, b.PICKS, oPK + (size_t)j0 * ac.index_topk * 4, (uint32_t)(r * ac.index_topk));
                             j0 += r;
                         }
+                        if (A->wob_gpu && ch >= kWobLag) {
+                            A->wait(A->n_out, ch - kWobLag + 1);
+                            enc_wob(e2, ch - kWobLag, P);  // a chunk before the last: all its calls went through the hook
+                        }
                         step_commit(sc);
                         id<MTLCommandBuffer> cbc = sc.cb;
                         A->submit([A, lay, ch, cbc] {
@@ -715,8 +737,14 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                     p->g_a += A->g_att, A->g_att = 0;
                     s = step_begin(cx);
                     e = step_encoder(s);
-                    for (int ch = 0; ch * S < std::min(A->ocap, P); ch++)
-                        rows_conv(e, "pf_rows_f16_to_f32", A->ch[ch].YH, 0, b.SUB, (size_t)ch * S * D * 4, (uint32_t)std::min(S, std::min(A->ocap, P) - ch * S), (uint32_t)D);
+                    const int orows = std::min(A->ocap, P);
+                    if (!A->wob_gpu) {
+                        for (int ch = 0; ch * S < orows; ch++)
+                            rows_conv(e, "pf_rows_f16_to_f32", A->ch[ch].YH, 0, b.SUB, (size_t)ch * S * D * 4, (uint32_t)std::min(S, orows - ch * S), (uint32_t)D);
+                    } else {  // wo_b on the GPU: the last chunks (the others went with the attention)
+                        // rows past ocap: the attention's last call had at most 16 rows, so it ran its own projections
+                        for (int ch = std::max(0, nch - kWobLag); ch < nch && ch * S < orows; ch++) enc_wob(e, ch, orows);
+                    }
                 // FFN half's front and the router, 16 rows at a time
                 for (int j0 = 0; j0 < P; j0 += kRows) {
                     const int r = std::min(kRows, P - j0);

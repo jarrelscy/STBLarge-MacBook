@@ -3,6 +3,7 @@
 Per layer L, three models in OUT/S<rows>-<wq>/:
   L<L>_attn_in.aimodel   x [S,5120] -> qa [S,1280], kv [S,512], q [S,32768]   (wq_a, wkv; q_norm; wq_b)
   L<L>_attn_out.aimodel  o [S,32768] -> y [S,5120]                            (wo_a in 8 groups; wo_b)
+  L<L>_attn_oa.aimodel   o [S,32768] -> low [S,8192]                         (wo_a only, for STBL_MAC_ANE_WOB=gpu)
   L<L>_shared.aimodel    x [S,5120] -> y [S,5120]                             (shared expert: w1, w3, SwiGLU limit 10, w2)
 All FP16 in and out. Weights: the checkpoint's FP8 x UE8M0 block scales, dequantized to FP16 (every value is an FP16
 value). The ANE flushes FP16 subnormals to zero: weights under 2^-14 (about 0.2% of them, all under 1% of a typical
@@ -110,6 +111,16 @@ class AttnOut(torch.nn.Module):
         low = torch.cat([s.ga[g](og[:, g, :]) for g in range(8)], dim=-1) * 2.0**-WSHIFT
         return s.wo_b(low) * 2.0**-WSHIFT
 
+class AttnOa(torch.nn.Module):  # wo_a only (wo_b on the GPU: STBL_MAC_ANE_WOB=gpu)
+    def __init__(s, L):
+        super().__init__()
+        wa = deq(f"layers.{L}.attn.wo_a")
+        s.ga = torch.nn.ModuleList([lin(wa[g * 1024:(g + 1) * 1024]) for g in range(8)])
+    def forward(s, o):
+        S = o.shape[0]
+        og = o.view(S, 8, 4096)
+        return torch.cat([s.ga[g](og[:, g, :]) for g in range(8)], dim=-1) * 2.0**-WSHIFT
+
 class Shared(torch.nn.Module):
     def __init__(s, L):
         super().__init__()
@@ -125,6 +136,7 @@ class Shared(torch.nn.Module):
 
 KINDS = {"attn_in": (AttnIn, 5120, ["x"], ["qa", "kv", "q"]),
          "attn_out": (AttnOut, 32768, ["o"], ["y"]),
+         "attn_oa": (AttnOa, 32768, ["o"], ["low"]),
          "shared": (Shared, 5120, ["x"], ["y"])}
 
 def layers(spec):

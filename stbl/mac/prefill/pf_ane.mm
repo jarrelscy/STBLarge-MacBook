@@ -31,14 +31,14 @@ void PfAne::wait(const std::atomic<int> &c, int v) {
     if (!err.empty()) throw std::runtime_error(err);
 }
 
-PfAne *pf_ane_open(const std::string &dir, int layers, int rows, std::string &err) {
+PfAne *pf_ane_open(const std::string &dir, int layers, int rows, bool wob_gpu, std::string &err) {
     auto a = std::make_unique<PfAne>();
-    a->S = rows, a->layers = layers;
+    a->S = rows, a->layers = layers, a->wob_gpu = wob_gpu;
     const auto t0 = std::chrono::steady_clock::now();
     for (int il = 0; il < layers; il++) {
         for (int k = 0; k < 3; k++) {
             static const char *kind[3] = {"attn_in", "attn_out", "shared"};
-            const std::string path = dir + "/L" + std::to_string(il) + "_" + kind[k] + ".aimodel";
+            const std::string path = dir + "/L" + std::to_string(il) + "_" + (k == 1 && wob_gpu ? "attn_oa" : kind[k]) + ".aimodel";
             ane::Fn *f = ane::load(path, nullptr, ane::NEURAL_ENGINE, &err);
             if (!f) return nullptr;
             (k == 0 ? a->in : k == 1 ? a->out : a->sh).push_back(f);
@@ -88,9 +88,11 @@ void pf_ane_bufs(PfAne *a, id<MTLDevice> dev, int P) {
         PfAne::Chunk c;
         c.XH = A(S * 5120), c.QA = A(S * 1280), c.KV = A(S * 512), c.Q = A(S * 32768);
         c.OH = A(S * 32768), c.YH = A(S * 5120), c.FH = A(S * 5120), c.SH = A(S * 5120);
+        if (a->wob_gpu) c.LOW = A(S * 8192);
         a->ch.push_back(c);
     }
     a->rows_cap = (int)(a->ch.size() * S);
+    if (a->wob_gpu && (!a->LOWB || a->LOWB.length < (size_t)a->rows_cap * 8192 * 2)) a->LOWB = A((size_t)a->rows_cap * 8192);
 }
 
 namespace {
@@ -118,7 +120,7 @@ void pf_ane_attn_out(PfAne *a, int il, int c) {
     const int S = a->S;
     const PfAne::Chunk &k = a->ch.at(c);
     const ane::Value x = ane::view(k.OH, 0, ane::F16, {S, 32768});
-    const ane::Value y = ane::view(k.YH, 0, ane::F16, {S, 5120});
+    const ane::Value y = a->wob_gpu ? ane::view(k.LOW, 0, ane::F16, {S, 8192}) : ane::view(k.YH, 0, ane::F16, {S, 5120});
     run1(a, 1, a->out[il], &x, 1, &y, 1);
 }
 
