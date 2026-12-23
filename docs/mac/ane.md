@@ -19,7 +19,7 @@ drafter's acceptance (2.1-2.2 vs 2.4-2.9 tokens a pass). The verify passes thems
 against the cap. Counted, as now, they shrink the expert cache by 15 GiB and decode by 12-16%: section Memory.)
 
 Default path: with `STBL_MAC_ANE` unset, 64 generated tokens and their top-1 match a build of the branch base
-(462df10) exactly on lbv2-66fcf2f2.
+(462df10) exactly on lbv2-66fcf2f2 (checked again after the round-2 changes, at 1c2a263).
 Chip = CPU + GPU + ANE + DRAM power from IOReport. The ANE itself draws only 2.6-3.1 W on average.
 
 ## Use
