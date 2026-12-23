@@ -110,7 +110,7 @@ TESTS := $(abspath $(STBL)/../tests/mac)
 test: $(OUT)
 	@set -e; for m in $(PRESENT); do if [ -f $(MAC)/$$m/Makefile ]; then echo "== $$m"; $(MAKE) -C $(MAC)/$$m test; fi; done
 	@echo "== engine"; $(MAKE) -C $(MAC)/engine test
-	@echo "== serve (stand-in library)"; $(PY) $(STBL)/test_serve.py && $(PY) $(TESTS)/serve/test_harden.py
+	@echo "== serve (stand-in library)"; $(PY) $(STBL)/test_serve.py && $(PY) $(TESTS)/serve/test_harden.py && $(PY) $(TESTS)/serve/test_kv_shared.py
 
 test-model: $(OUT)
 	@set -e; export STBL_MEM_CAP_GIB=$${STBL_MEM_CAP_GIB:-90}; \

@@ -93,6 +93,13 @@ the same tokens. Spark figures are upstream's chart.
 - When a client leaves during a prompt pass, the pass stops within about a second, and the engine goes back to
   its state before the request.
 - A second SIGINT or SIGTERM cuts the running request; a third exits at once.
+- `--kv-shared HOST:PORT` (or `STBL_KV_SHARED`) also keeps prefix snapshots in a Kvrocks or Redis server that other Macs
+  running the same model and engine build can reach. On a local miss the server looks there, for at most 3 s
+  (`--kv-shared-deadline-s`), before it prefills; new snapshots are pushed in the background. If the server cannot be
+  reached, the local disk is used as before. The password is read from `~/.config/lmcache-shared/kvrocks.pass`
+  (`--kv-shared-pass-file`). Keys are `stbl-mac@<namespace>@prefix@<hash>@...` with a 7-day expiry. The namespace
+  holds the served model name and a hash of the engine sources, its switches and a sample of the weights, so two
+  different checkpoints never share states. See `stbl/kv_shared.py`.
 
 ### What you need
 
