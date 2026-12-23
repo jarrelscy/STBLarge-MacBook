@@ -71,6 +71,7 @@ async def main():
             x = act_quant(x * 0.5)
         else:
             x = bf(x)
+        x = x * float(os.environ.get("XSCALE", "1"))
         path = os.path.join(a.dir, f"L{L}_{kind}.aimodel")
         t = time.time()
         m = await AIModel.load(path, SO.from_preferred_compute_unit_kind(ComputeUnitKind.neural_engine()))
@@ -90,6 +91,7 @@ async def main():
             e_ane = ((y - r32[i]).abs().mean() / sc).item()
             e_ex = ((rex[i] - r32[i]).abs().mean() / sc).item()
             e_ae = ((y - rex[i]).abs().mean() / sc).item()
+            if not torch.isfinite(y).all(): line += f" {n}: NONFINITE {(~torch.isfinite(y)).sum().item()} |"; continue
             line += f" {n}: ane-fp32 {e_ane:.1e} exact-fp32 {e_ex:.1e} ane-exact {e_ae:.1e} max|y| {r32[i].abs().max().item():.1f} |"
         print(line, flush=True)
 

@@ -4,9 +4,10 @@ Per layer L, three models in OUT/S<rows>-<wq>/:
   L<L>_attn_in.aimodel   x [S,5120] -> qa [S,1280], kv [S,512], q [S,32768]   (wq_a, wkv; q_norm; wq_b)
   L<L>_attn_out.aimodel  o [S,32768] -> y [S,5120]                            (wo_a in 8 groups; wo_b)
   L<L>_shared.aimodel    x [S,5120] -> y [S,5120]                             (shared expert: w1, w3, SwiGLU limit 10, w2)
-All FP16 in and out. Weights: the checkpoint's FP8 x UE8M0 block scales, dequantized to FP16 (exact: every value is an
-FP16 value), times 2^WSHIFT so that none is an FP16 subnormal (the ANE flushes those to zero), the outputs times
-2^-WSHIFT. --wq int8: Core AI's per-output-channel INT8 instead (half the bytes, faster on the ANE, not exact).
+All FP16 in and out. Weights: the checkpoint's FP8 x UE8M0 block scales, dequantized to FP16 (every value is an FP16
+value). The ANE flushes FP16 subnormals to zero: weights under 2^-14 (about 0.2% of them, all under 1% of a typical
+weight) become 0. ANE_WSHIFT=k scales the weights by 2^k and the outputs by 2^-k to keep them, but k = 6 overflowed FP16
+in the products at a few positions of a real prompt (NaN logits), so the default is 0. --wq int8: Core AI's per-output-channel INT8 instead (half the bytes, faster on the ANE, not exact).
 The activations are not FP8-quantized as in the official code (act_quant): the ANE computes them in FP16.
 
   ~/venvs/coreai/bin/python scripts/ane/convert_dsv41.py [--layers 0-39] [--rows 512] [--wq fp16|int8] [--out DIR]
@@ -17,7 +18,7 @@ from pathlib import Path
 import torch
 from safetensors import safe_open
 
-WSHIFT = 6
+WSHIFT = int(os.environ.get("ANE_WSHIFT", "0"))
 RMS = os.environ.get("ANE_RMS", "hand")
 
 ap = argparse.ArgumentParser()
@@ -77,6 +78,7 @@ class AttnIn(torch.nn.Module):
         s.wkv = lin(deq(f"layers.{L}.attn.wkv"))
         s.wq_b = lin(deq(f"layers.{L}.attn.wq_b"))
         s.register_buffer("qn", get(f"layers.{L}.attn.q_norm.weight").float().half())
+        s.register_buffer("rs", torch.full((s.qn.shape[0],), 1.0 / 64).half())
     def forward(s, x):
         qa = s.wq_a(x) * 2.0**-WSHIFT
         kv = s.wkv(x) * 2.0**-WSHIFT
@@ -84,8 +86,15 @@ class AttnIn(torch.nn.Module):
         # scaled product came out 4x off on the ANE (a constant folded wrongly), the composite is right (check_layer.py)
         if RMS == "composite":
             qr = torch.nn.functional.rms_norm(qa, (qa.shape[-1],), eps=0.0) * s.qn
-        else:  # by hand, all on the ANE (the composite casts to FP32 and so runs on the GPU)
+        elif RMS == "hand":  # by hand, all on the ANE (the composite casts to FP32 and so runs on the GPU)
             qr = qa * torch.rsqrt(torch.mean(qa * qa, dim=-1, keepdim=True)) * s.qn
+        elif RMS == "vec":  # the sum of squares of a scaled copy (FP16 range), the scale a constant vector
+            t = qa * s.rs
+            qr = t * torch.rsqrt(torch.mean(t * t, dim=-1, keepdim=True)) * s.qn
+        else:  # "max": scaled by the row's largest magnitude first (never overflows)
+            m = torch.amax(torch.abs(qa), dim=-1, keepdim=True) + 1e-4
+            t = qa / m
+            qr = t * torch.rsqrt(torch.mean(t * t, dim=-1, keepdim=True)) * s.qn
         q = s.wq_b(qr) * 2.0**-WSHIFT
         return qa, kv, q
 

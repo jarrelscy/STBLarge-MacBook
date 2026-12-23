@@ -908,6 +908,29 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
             step_wait(s);
             if (logits) memcpy(logits, buf_ptr(md.acts->logits), sizeof(float) * c.vocab);
             greedy = buf_as<int>(md.acts->top)[0];
+            // measuring (STBL_MAC_PREFILL_DUMP=file, STBL_MAC_PREFILL_DUMP_STRIDE=k, default 32): the logits of every k-th
+            // position of the prompt and of the last, appended as {int32 pos, vocab x FP16}, to compare two paths
+            // position by position (scripts/ane/compare_logits.py). Nothing is changed for the run.
+            if (const char *dp = getenv("STBL_MAC_PREFILL_DUMP"); dp && *dp) {
+                const int stride = (int)std::max(1L, env_long("STBL_MAC_PREFILL_DUMP_STRIDE", 32));
+                FILE *f = fopen(dp, "ab");
+                if (!f) throw std::runtime_error(std::string("prefill: cannot write ") + dp);
+                std::vector<_Float16> h(c.vocab);
+                for (int j = stride - 1; j < n; j = (j == n - 1) ? n : std::min(n - 1, j + stride)) {
+                    Step s2 = step_begin(cx);
+                    id<MTLComputeCommandEncoder> e2 = step_encoder(s2);
+                    blk_hc_pre_norm(p->bk, e2, BB(b.H, b.Hoff + (size_t)j * HS * 4), BB(b.PRE, (size_t)j * c.hc * 4), BB(p->onorm), BB(md.acts->xn),
+                                    BlkBuf{}, 1);
+                    block::head(md.block, s2, *md.acts, 1, true);
+                    step_wait(s2);
+                    const float *lg = buf_as<float>(md.acts->logits);
+                    for (int v = 0; v < c.vocab; v++) h[v] = (_Float16)lg[v];
+                    const int32_t pj = pos0 + j;
+                    fwrite(&pj, 4, 1, f);
+                    fwrite(h.data(), 2, c.vocab, f);
+                }
+                fclose(f);
+            }
         }
         if (prof) {
             fprintf(stderr, "stbl: prefill profile (GPU s): Engram %.3f, attention front %.3f, attention %.3f, ffn front + router %.3f, shared expert %.3f\n",
@@ -924,11 +947,11 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                     p->t_total, n / p->t_total, p->t_a, p->t_read, p->t_b);
         if (p->verbose)
             fprintf(stderr, "stbl: prefill GPU: dense %.3f s (host encoding and Engram waits %.3f s), experts %.3f s\n", p->g_a, p->e_a, p->g_b);
-            if (p->ane) {
-                PfAne *A = p->ane.get();
-                fprintf(stderr, "stbl: prefill ANE: busy %.3f s (attn_in %.3f, attn_out %.3f, shared %.3f) | wall: mHC front %.3f, attention %.3f, FFN front %.3f, waits for shared %.3f\n",
-                        A->t_busy, A->busy[0], A->busy[1], A->busy[2], A->w_front, A->w_att, A->w_ffn, A->w_shwait);
-            }
+        if (p->verbose && p->ane) {
+            PfAne *A = p->ane.get();
+            fprintf(stderr, "stbl: prefill ANE: busy %.3f s (attn_in %.3f, attn_out %.3f, shared %.3f) | wall: mHC front %.3f, attention %.3f, FFN front %.3f, waits for shared %.3f\n",
+                    A->t_busy, A->busy[0], A->busy[1], A->busy[2], A->w_front, A->w_att, A->w_ffn, A->w_shwait);
+        }
         return greedy;
     } catch (const std::exception &e) {
         err = e.what();
