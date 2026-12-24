@@ -3348,6 +3348,9 @@ def main(prepare=None):
     # rest of the machine to other programs; --mode agent's 10.75 GiB on top of that only shrank the expert cache (62.4 against
     # the bench's 75.5 GiB at the same cap, docs/mac/decode-small.md). The sessions' host memory is still kept out below.
     reserve = apply_reserve(a.reserve, a.mode, a.ctx, "turbo" if sys.platform == "darwin" else "agent")
+    if sys.platform == "darwin":  # the expert pool kept resident through idle time: after a second or more of idle GPU, a
+        # request's first forward otherwise waits 0.6-0.8 s for it (TTFT 1.94 -> 1.34 s, docs/mac/decode-small.md); no value changes
+        os.environ.setdefault("STBL_MAC_POOL_RESIDENT_MS", "100")
     if a.prefill:  # core/pf_fast.cu
         os.environ["STBL_PF_FAST"] = "2" if a.prefill == "fast" else "0"
     os.environ.setdefault("STBL_CACHE_RESERVE_GIB", str(a.session_budget_gib))  # the saved sessions live in host memory

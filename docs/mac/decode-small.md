@@ -102,3 +102,10 @@ After the GPU has idled for about a second, a forward's first use of the expert 
 |---|---:|
 | default | 1.94 s |
 | `STBL_MAC_POOL_RESIDENT_MS=100` (the pool in a residency set, kept resident by a thread) | 1.34 s |
+
+Decode with it on, full cache, `--tokens 256`: chat 18.28 -> 17.63, en-story 16.00 -> 16.33 tok/s (within the spread
+between runs; no values change). The other wait 7395e67 saw (now and then, about 0.03 s into the first decode forward
+after a short prompt pass) is not removed by it. Change: serve sets `STBL_MAC_POOL_RESIDENT_MS=100` by default on macOS
+(the environment still overrides it; 0 turns it off), and the variable is not part of a saved state's fingerprint
+(`session_files.NOT_STATE`), so prefix snapshots made without it still load. The terminal (`stblarge run`) and the
+bench do not set it.
