@@ -93,6 +93,11 @@ the same tokens. Spark figures are upstream's chart.
 - When a client leaves during a prompt pass, the pass stops within about a second, and the engine goes back to
   its state before the request.
 - A second SIGINT or SIGTERM cuts the running request; a third exits at once.
+- On macOS `stblarge serve` no longer keeps `--mode agent`'s reserve by default. The 90 GiB cap already leaves the
+  rest of the machine free, so the reserve only shrank the expert cache: 62.4 GiB before, 73.2 GiB now.
+  `--reserve GIB` or `--mode agent` gives the old behaviour. Serve also keeps the expert pool resident through idle
+  time (`STBL_MAC_POOL_RESIDENT_MS=100`), so the first request after a pause starts faster (TTFT 1.94 to 1.34 s).
+  Details: `docs/mac/decode-small.md`.
 - `--kv-shared HOST:PORT` (or `STBL_KV_SHARED`) also keeps prefix snapshots in a Kvrocks or Redis server that other Macs
   running the same model and engine build can reach. On a local miss the server looks there, for at most 3 s
   (`--kv-shared-deadline-s`), before it prefills; new snapshots are pushed in the background. If the server cannot be
@@ -100,6 +105,25 @@ the same tokens. Spark figures are upstream's chart.
   (`--kv-shared-pass-file`). Keys are `stbl-mac@<namespace>@prefix@<hash>@...` with a 7-day expiry. The namespace
   holds the served model name and a hash of the engine sources, its switches and a sample of the weights, so two
   different checkpoints never share states. See `stbl/kv_shared.py`.
+
+### ANE prefill (opt-in)
+
+`STBL_MAC_ANE=1` runs part of each long prompt pass on the Neural Engine: the attention's dense projections and the
+shared expert. Prompts of 4,096 tokens or more start a helper process (`stbl_ane_helper`) that holds the ANE models.
+While it runs, the last 15.1 GiB of the expert cache is given back to make room for it. The helper exits before decode,
+so decode keeps the full cache. Shorter prompts never start it. Without the variable the engine is unchanged and writes
+the same tokens. Details: `docs/mac/ane.md`.
+
+Prefill on lbv2-66f39aa7 (15,834 tokens), 90 GiB cap, single runs with other apps open:
+
+| | ANE off | ANE on |
+|---|---|---|
+| bench (`scripts/bench_suite.py`) | 260 tok/s | 320-344 tok/s |
+| `stblarge serve` | 174-191 tok/s | 338 tok/s |
+
+Decode after the prompt is about the same either way, since the cache is the same size (serve: 14.4 tok/s off,
+15.7 on). On a quiet machine (rounds 1-2 in the doc) prefill went from 285-289 to 389-401 tok/s, and chip energy
+per prompt token from 0.21 to about 0.14 J.
 
 ### What you need
 
