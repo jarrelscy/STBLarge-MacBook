@@ -629,7 +629,8 @@ static void test_layers() {
 
 // ---- real weights ------------------------------------------------------------------------------------------------------
 
-static const char *kModel = "$HOME/models/DeepSeek-V4.1-Flash-1214";
+static const std::string kModelDir = std::string(getenv("HOME") ? getenv("HOME") : "") + "/models/DeepSeek-V4.1-Flash-1214";
+static const char *kModel = kModelDir.c_str();
 
 // DeepSeek-V4.1-Flash-1214's text_config as the engine's read_config gives it (engine/config.cpp is the engine's).
 static stbl::mac::ModelCfg model_cfg() {
