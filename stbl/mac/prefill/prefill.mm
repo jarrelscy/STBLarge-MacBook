@@ -80,6 +80,7 @@ struct Mapped {
 struct LayerW {
     // block's small weights, copied (16-byte aligned for blk_*)
     id<MTLBuffer> afn, asc, abase, ffn, fsc, fbase, anorm, fnorm, gate, bias;
+    id<MTLBuffer> bias_vl;  // the image positions' router bias (ffn.gate.bias_vl), nil when the checkpoint has none
     // the shared expert, mapped (FP8 codes and scales; pf_gemm takes 8-byte aligned weights)
     PfBuf w1, s1, w3, s3, w2, s2;
 };
@@ -251,6 +252,8 @@ Prefill *open(const Modules &m, int ctx, std::string &err) {
             l.ffn = read_copy(p.get(), b + "hc_ffn_fn"), l.fsc = read_copy(p.get(), b + "hc_ffn_scale"), l.fbase = read_copy(p.get(), b + "hc_ffn_base");
             l.anorm = read_copy(p.get(), b + "attn_norm.weight"), l.fnorm = read_copy(p.get(), b + "ffn_norm.weight");
             l.gate = read_copy(p.get(), b + "ffn.gate.weight"), l.bias = read_copy(p.get(), b + "ffn.gate.bias");
+            if (const st::Tensor *t = m.ckpt->find(b + "ffn.gate.bias_vl"); t && t->nbytes == (uint64_t)c.experts * 4)
+                l.bias_vl = read_copy(p.get(), b + "ffn.gate.bias_vl");
             l.w1 = map_tensor(p.get(), b + "ffn.shared_experts.w1.weight"), l.s1 = map_tensor(p.get(), b + "ffn.shared_experts.w1.scale");
             l.w3 = map_tensor(p.get(), b + "ffn.shared_experts.w3.weight"), l.s3 = map_tensor(p.get(), b + "ffn.shared_experts.w3.scale");
             l.w2 = map_tensor(p.get(), b + "ffn.shared_experts.w2.weight"), l.s2 = map_tensor(p.get(), b + "ffn.shared_experts.w2.scale");
@@ -309,6 +312,15 @@ bool ane_release(Prefill *p) {
 }
 
 int min_tokens(const Prefill *p) { return p ? p->min_tokens : 0x7fffffff; }
+
+PfCtx *kernels(Prefill *p) { return p ? &p->k : nullptr; }
+
+bool has_bias_vl(const Prefill *p) {
+    if (!p || p->L.empty()) return false;
+    for (const LayerW &l : p->L)
+        if (!l.bias_vl) return false;
+    return true;
+}
 void set_cancel(Prefill *p, const std::atomic<int64_t> *flag) {
     if (p) p->cancel = flag;
 }
@@ -370,7 +382,7 @@ Bufs make_bufs(Prefill *p, int P, int N, int qcap, bool engram, id<MTLBuffer> hb
 
 }  // namespace
 
-int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::string &err) {
+int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::string &err, const Images *img) {
     const auto t_run = clk::now();
     // the prompt pass keeps its kernels of before row-count independence (linear.h FastScope): its state as it was
     const linear::Linear::FastScope fast_kernels;
@@ -394,6 +406,21 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
         const size_t ks = attn_keep_stride(am);
         id<MTLBuffer> KEEP = nil;
         if (pos0 + n > p->ctx) throw std::runtime_error("prefill: context full");
+        // image positions (stbl_dsv_prefill): vl[j] the image row of position j or -1; dead[j] 1 at image positions
+        const bool vis = img && img->n > 0;
+        std::vector<int> vl;
+        std::vector<uint8_t> dead;
+        if (vis) {
+            if (!img->emb || !img->pos) throw std::runtime_error("prefill: null image buffers");
+            if (!has_bias_vl(p)) throw std::runtime_error("prefill: the checkpoint has no ffn.gate.bias_vl in every layer");
+            vl.assign(n, -1), dead.assign(n, 0);
+            for (int k = 0; k < img->n; k++) {
+                const int j = img->pos[k];
+                if (j < 0 || j >= n) throw std::runtime_error("prefill: image position out of range");
+                if (k > 0 && j <= img->pos[k - 1]) throw std::runtime_error("prefill: image positions must be strictly ascending");
+                vl[j] = k, dead[j] = 1;
+            }
+        }
         const size_t D = c.dim, HS = (size_t)c.hc * D, I = c.inter;
         const int K = c.topk, E = c.experts;
         const PfSlotLayout lay{{experts::SlotOffsets::w1, experts::SlotOffsets::s1, experts::SlotOffsets::w3, experts::SlotOffsets::s3,
@@ -441,7 +468,7 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
             if ((int)hist.size() < pos0) throw std::runtime_error("prefill: Engram history shorter than the position");
             hist.resize(pos0);
             er->set_history(hist);
-            for (int j = 0; j < n; j += EC) eslot.push_back(er->prepare(tokens + j, pos0 + j, std::min(EC, n - j)));
+            for (int j = 0; j < n; j += EC) eslot.push_back(er->prepare(tokens + j, pos0 + j, std::min(EC, n - j), vis ? dead.data() + j : nullptr));
         }
         const int Pmax = std::min(p->pass_max, ((n + kRows - 1) / kRows) * kRows);
         // H, the residual streams of all n positions (80 KB each), lives in slots borrowed from the expert cache while the
@@ -544,6 +571,24 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
         Bufs b = make_bufs(p, Pmax, n, std::min(p->rows_cap, Pmax * K), eng != nullptr, h_off >= 0 ? h_buf : nil,
                            h_off >= 0 ? (size_t)h_off : 0);
         const st::Tensor &emb = md.ckpt->need("embed.weight");
+        // image positions: the Engram gate skips them (the run's mask; text only: b.dead, all zero)
+        id<MTLBuffer> dead_all = nil;
+        if (vis && eng) {
+            dead_all = ctx_alloc(cx, (size_t)n + 16);
+            memcpy(buf_ptr(dead_all), dead.data(), (size_t)n);
+        }
+        // the router of rows j0 .. j0 + r - 1 of the pass at q0p: image rows with bias_vl, each run of one kind a call
+        auto route = [&](id<MTLComputeCommandEncoder> e, const LayerW &l, int q0p, int j0, int r) {
+            for (int a = 0; a < r;) {
+                const bool im = vis && dead[q0p + j0 + a];
+                int z = a + 1;
+                while (vis && z < r && (dead[q0p + j0 + z] != 0) == im) z++;
+                if (!vis) z = r;
+                blk_router(p->bk, e, BB(b.XN, (size_t)(j0 + a) * D * 4), BB(l.gate), BB(im ? l.bias_vl : l.bias), BB(b.scores),
+                           BB(b.IDS, (size_t)(j0 + a) * K * 4), BB(b.W, (size_t)(j0 + a) * K * 4), z - a, K);
+                a = z;
+            }
+        };
         if (masks) KEEP = ctx_alloc(cx, (size_t)n * ks + 64);
         // A layer's pins stay for all its passes (released once at its end), so that each of its experts is read at most
         // once per prompt; the next layer's experts are pinned and read ahead while this one computes. Both need about two
@@ -569,6 +614,10 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                 check_cancel(p, -1, q0p, n);  // (-1: the embedding)
                 const int P = std::min(Pmax, n - q0p);
                 for (int j = 0; j < P; j++) {
+                    if (vis && vl[q0p + j] >= 0) {  // an image position: its embedding from the vision tower
+                        memcpy((uint8_t *)buf_ptr(erow) + (size_t)j * D * 2, img->emb + (size_t)vl[q0p + j] * D, D * 2);
+                        continue;
+                    }
                     std::string e;
                     if (!md.ckpt->read(emb, (uint8_t *)buf_ptr(erow) + (size_t)j * D * 2, (uint64_t)tokens[q0p + j] * D * 2, D * 2, &e))
                         throw std::runtime_error("prefill: embedding: " + e);
@@ -636,7 +685,8 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                         g.M = jn, g.N = (c.hc + 1) * (int)D, g.K = 24 * 256, g.round_out = true;
                         pf_gemm(p->k, e, g);
                         barrier(e);
-                        EK.gate(e, b.H, oH + (size_t)j0 * HS * 4, b.ekv, 0, p->eng_qk[li], b.dead, 0, jn, c.eps);
+                        EK.gate(e, b.H, oH + (size_t)j0 * HS * 4, b.ekv, 0, p->eng_qk[li], dead_all ? dead_all : b.dead,
+                                dead_all ? (size_t)(q0p + j0) : 0, jn, c.eps);
                         barrier(e);
                     }
                 }
@@ -682,8 +732,7 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                                  BB(l.fnorm), BB(b.PRE, oPRE + (size_t)j0 * c.hc * 4), BB(b.FPOST, (size_t)j0 * c.hc * 4),
                                  BB(b.FCOMB, (size_t)j0 * c.hc * c.hc * 4), BB(b.XN, (size_t)j0 * D * 4), BlkBuf{}, BB(b.XQ, (size_t)j0 * D * 4),
                                  BB(b.front_scr), r);
-                    blk_router(p->bk, e, BB(b.XN, (size_t)j0 * D * 4), BB(l.gate), BB(l.bias), BB(b.scores), BB(b.IDS, (size_t)j0 * K * 4),
-                               BB(b.W, (size_t)j0 * K * 4), r, K);
+                    route(e, l, q0p, j0, r);
                     if (guess_ahead && il + 1 < c.layers)
                         blk_router(p->bk, e, BB(b.XN, (size_t)j0 * D * 4), BB(p->L[il + 1].gate), BB(p->L[il + 1].bias), BB(b.scores),
                                    BB(gids, (size_t)j0 * K * 4), BB(gw, (size_t)j0 * K * 4), r, K);
@@ -820,8 +869,7 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                                  BB(l.fnorm), BB(b.PRE, oPRE + (size_t)j0 * c.hc * 4), BB(b.FPOST, (size_t)j0 * c.hc * 4),
                                  BB(b.FCOMB, (size_t)j0 * c.hc * c.hc * 4), BB(b.XN, (size_t)j0 * D * 4), BlkBuf{}, BB(b.XQ, (size_t)j0 * D * 4),
                                  BB(b.front_scr), r);
-                    blk_router(p->bk, e, BB(b.XN, (size_t)j0 * D * 4), BB(l.gate), BB(l.bias), BB(b.scores), BB(b.IDS, (size_t)j0 * K * 4),
-                               BB(b.W, (size_t)j0 * K * 4), r, K);
+                    route(e, l, q0p, j0, r);
                     if (guess_ahead && il + 1 < c.layers)
                         blk_router(p->bk, e, BB(b.XN, (size_t)j0 * D * 4), BB(p->L[il + 1].gate), BB(p->L[il + 1].bias), BB(b.scores),
                                    BB(gids, (size_t)j0 * K * 4), BB(gw, (size_t)j0 * K * 4), r, K);

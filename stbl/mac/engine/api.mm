@@ -86,6 +86,7 @@ void alloc_acts(stbl_model *m) {
 
 void free_all(stbl_model *m) {
     Modules &md = m->mods;
+    if (m->vision) vision::close(m->vision), m->vision = nullptr;
     if (md.prefill) prefill::close(md.prefill);
     if (md.dspark) dspark::close(md.dspark);
     if (md.experts) experts::close(md.experts);
@@ -140,7 +141,10 @@ int64_t cache_bytes(stbl_model *m, int ctx, int expert_slots) {
     for (const Route &r : m->routes)
         for (id<MTLBuffer> b : {r.ids, r.w, r.hit, r.slot, r.miss, r.guess}) acts += (double)b.length;
     const double fixed = (double)block::resident_bytes(md.block) + attn::resident_bytes(md.attn) + attn::cache_bytes(md.attn) +
-                         (md.engram ? engram::resident_bytes(md.engram) : 0) + (md.dspark ? dspark::resident_bytes(md.dspark) : 0) + acts;
+                         (md.engram ? engram::resident_bytes(md.engram) : 0) + (md.dspark ? dspark::resident_bytes(md.dspark) : 0) + acts +
+                         (double)m->vis_bytes;  // the vision tower, loaded on the first image: its room kept from the start
+    if (m->vis_bytes) fprintf(stderr, "stbl: memory: the vision tower's %.2f GiB (loaded on the first image; STBL_VISION=0: off) "
+                              "come off the cap\n", m->vis_bytes / kGiB);
     // the ANE prefill's models (STBL_MAC_ANE=1 only): under the cap too, though outside the GPU's working set
     const double ane = prefill::ane_bytes(m->cfg.layers);
     if (ane > 0) fprintf(stderr, "stbl: memory: the ANE prefill's models %.1f GiB (STBL_MAC_ANE_GIB to override) come off the cap\n", ane / kGiB);
@@ -198,6 +202,21 @@ void load(stbl_model *m, const char *path, int ctx, int expert_slots) {
     if (!(md.attn = attn::load(md.ctx, md.ckpt, m->cfg, ctx, e))) throw std::runtime_error("attention: " + e);
     if (!m->cfg.engram_layers.empty() && !(md.engram = engram::open(md.ctx, md.ckpt, m->cfg, ctx, e)))
         throw std::runtime_error("Engram: " + e);
+    // images: the checkpoint's vision tower and every layer's ffn.gate.bias_vl (as the CUDA engine's load.cu)
+    {
+        const char *ve = getenv("STBL_VISION");
+        if (ve && !strcmp(ve, "0")) m->vis_why = "STBL_VISION=0";
+        else if (!vision::present(*md.ckpt, m->cfg, m->vis_why)) {
+        } else {
+            m->vis_on = true;
+            for (int il = 0; il < m->cfg.layers && m->vis_on; il++)
+                if (!md.ckpt->find("layers." + std::to_string(il) + ".ffn.gate.bias_vl")) {
+                    m->vis_on = false;
+                    m->vis_why = "layer " + std::to_string(il) + " has no ffn.gate.bias_vl";
+                }
+        }
+        if (m->vis_on) m->vis_bytes = vision::weight_bytes(*md.ckpt, m->cfg);
+    }
     if (m->use_dspark && !(md.dspark = dspark::load(md, e))) throw std::runtime_error("draft head: " + e);  // (md: stable, its
     // experts member is set below; the drafter reaches the store through it)
     alloc_acts(m);
@@ -234,6 +253,10 @@ void load(stbl_model *m, const char *path, int ctx, int expert_slots) {
     md.prefill = prefill::open(md, ctx, e);  // none: forwards of 8
     if (!md.prefill && !e.empty()) throw std::runtime_error("prefill: " + e);
     prefill::set_cancel(md.prefill, &m->cancel);
+    if (m->vis_on && !(md.prefill && prefill::has_bias_vl(md.prefill)))
+        m->vis_on = false, m->vis_why = "no layer-wise prefill in this build";
+    if (m->vis_on && env_int("STBL_VISION", 0) == 1 && !(m->vision = vision::open(md.ctx, md.ckpt, m->cfg, prefill::kernels(md.prefill), e)))
+        throw std::runtime_error(e);
     const long hs = env_int("STBL_HEAD_SCREEN", -1);
     m->head_screen = block::has_screen(md.block) ? (hs < 0 ? 1 : (int)hs) : 0;
 }
@@ -741,14 +764,55 @@ int stbl_conc_sample_gpu(stbl_conc *, int, int, const int64_t *, uint64_t, uint6
     return -1;
 }
 
-// ---- DeepSeek-V4.1 vision: not on the Mac engine (text only)
-int stbl_dsv_has_vision(const stbl_model *) { return 0; }
-int stbl_dsv_encode(stbl_model *m, const float *, int, int, const int *, int, uint16_t *) {
-    return unsupported(m, "images (the vision tower)");
+// ---- DeepSeek-V4.1 vision (docs/mac/engine.md "Images"): the tower in stbl/mac/vision, the image positions in prefill::run
+int stbl_dsv_has_vision(const stbl_model *m) { return m && m->vis_on ? 1 : 0; }
+
+int stbl_dsv_encode(stbl_model *m, const float *patches_f32, int n_vit_h, int n_vit_w, const int *types, int n_span, uint16_t *out_bf16) {
+    return guarded(m, -1, [&] {
+        if (!m->vis_on) throw std::runtime_error("deepseek_v41 vision: off (" + m->vis_why + ")");
+        if (!m->vision) {
+            Step s0 = step_begin(m->mods.ctx);  // nothing of a forward in flight
+            step_wait(s0);
+            std::string e;
+            if (!(m->vision = vision::open(m->mods.ctx, m->mods.ckpt, m->cfg, prefill::kernels(m->mods.prefill), e)))
+                throw std::runtime_error(e);
+        }
+        vision::encode(m->vision, patches_f32, n_vit_h, n_vit_w, types, n_span, out_bf16);
+        return 0;
+    });
 }
-int stbl_dsv_prefill(stbl_model *m, const int *tokens, int n, const uint16_t *, const int *, int n_img, float *logits) {
-    if (n_img == 0) return stbl_prefill(m, tokens, n, logits);
-    return unsupported(m, "images (the vision tower)");
+
+int stbl_dsv_prefill(stbl_model *m, const int *tokens, int n, const uint16_t *img_embeds, const int *img_pos, int n_img, float *logits) {
+    if (n_img <= 0) return stbl_prefill(m, tokens, n, logits);
+    return guarded(m, -1, [&] {
+        if (!m->vis_on)
+            throw std::runtime_error("deepseek_v41 vision: off (" + m->vis_why + "); image positions are not taken");
+        if (!img_embeds || !img_pos) throw std::runtime_error("vision prefill: null image buffers");
+        seq_ready(m);
+        seq_checks(m, tokens, n, 1 << 30);
+        for (int k = 0; k < n_img; k++) {
+            if (img_pos[k] < 0 || img_pos[k] >= n) throw std::runtime_error("vision prefill: img_pos out of range");
+            if (k > 0 && img_pos[k] <= img_pos[k - 1]) throw std::runtime_error("vision prefill: img_pos must be strictly ascending");
+        }
+        if (m->cancel.load(std::memory_order_relaxed)) throw std::runtime_error("cancelled");
+        int r = -1;
+        seq_forward(m, [&] {
+            const linear::Linear::FastScope fast_kernels;  // as stbl_prefill's layer-wise pass
+            Modules &md = m->mods;
+            const prefill::Images img{img_embeds, img_pos, n_img};
+            std::string e;
+            // the layer-wise pass whatever n (the forwards of 8 take no image positions)
+            r = prefill::run(md.prefill, m->pos, tokens, n, logits, e, &img);
+            if (r < 0) throw std::runtime_error(e);
+            const float *lg = buf_as<const float>(md.acts->logits);
+            m->top1[0] = lg[r];
+            m->top1_n = 1;
+            m->batch_pos0 = m->pos;
+            m->pos += n;
+        });
+        m->batch_n = 0;
+        return r;
+    });
 }
 
 }  // extern "C"

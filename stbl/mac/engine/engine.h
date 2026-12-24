@@ -18,6 +18,7 @@
 #include "experts/experts.h"
 #include "linear/linear.h"
 #include "prefill/prefill.h"
+#include "vision/vision.h"
 
 // The modules this build has as stubs (stbl/mac/Makefile): "" when every module is in.
 #ifndef STBL_MAC_STUBS
@@ -44,6 +45,13 @@ struct stbl_model {
     bool seq_bad = false;          // a forward failed half way: the sequence needs stbl_reset or a state load
     std::atomic<int64_t> cancel{0};  // stbl_cancel (any thread): its steady-clock ns, 0 off; stbl_prefill stops at its next pass
     std::string err;
+
+    // images (stbl_dsv_*; docs/mac/engine.md "Images"): the checkpoint's vision tower, loaded on the first image (STBL_VISION=1:
+    // at stbl_open; STBL_VISION=0: off). vis_bytes: its weights, counted in the fixed memory whether loaded or not.
+    bool vis_on = false;
+    size_t vis_bytes = 0;
+    std::string vis_why;  // why vision is off
+    stbl::mac::vision::Vision *vision = nullptr;
 
     // switches read at open (docs/mac/engine.md, "Switches")
     bool use_dspark = false;   // STBL_DSPARK
