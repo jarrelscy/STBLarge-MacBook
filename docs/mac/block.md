@@ -53,8 +53,8 @@ BF16-rounded values, and so does this module:
 | Head | final `hc_pre(h, pre_mix)`, `norm`, `F.linear(x.float(), head)` FP32 | `stbl_gemv_bf16` / the FP8 screen (`core/head_screen.cu`, `ops/head_screen.cu`) | `blk_head_logits` / `blk_head_screen` |
 
 `noaux_tc` here has no grouping: the official `Gate.forward` takes the top 6 of 384 directly, and so does the CUDA engine.
-`n_group` and `topk_group` are 1. The VL bias (`gate.bias_vl`, image tokens) is not loaded: text only, like the Mac
-engine.
+`n_group` and `topk_group` are 1. The VL bias (`gate.bias_vl`, image tokens) is not loaded here: the decode step
+sees no image positions, and the prompt pass (prefill module) routes image rows with it (engine.md, section 8b).
 
 ## Accuracy: what is tested, against what, with which tolerance
 
@@ -216,7 +216,8 @@ The embedding is shared: `block::embed_buffer(b)` (below) lets dspark drop its o
 - **Multi-row speed of the router** (BF16 384 x 5120, this module's split-k kernel: 16 us at 1 row, 30 at 16) and of the
   mHC dots: not moved to linear (the router's scores feed the top-k in the next dispatch; linear's `gemv` would do the
   GEMV part). The rest of the block is latency-bound.
-- **The VL routing bias** (`bias_vl`) for image tokens. The router takes one bias for all rows.
+- **The VL routing bias** (`bias_vl`) for image tokens. The router takes one bias for all rows; the prompt pass calls it
+  once per run of image rows with `bias_vl` (prefill.mm, `route`).
 - **DSpark's blocks** (mtp.0..2) have the same hc, norm, gate and shared-expert tensors, with 128 experts and top 3. The
   kernels cover that (`BlkCfg.experts` / `topk`). `block::load` loads only the 40 main layers. dspark can make its own
   `BlkKernels` with that config, or ask for a `load_mtp`.

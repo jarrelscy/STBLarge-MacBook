@@ -256,7 +256,8 @@ tree; the Makefile picks whichever exists).
   the reads without 6.1 GB of RAM, at the cost of a 203 GB copy on the drive. That is worth doing only if the
   resident scales do not fit and the reads turn out to be on the critical path.
 - **Images.** DEAD positions are handled in the hashing (tested against the official implementation), the reader
-  and the gate, but not run with real image spans.
+  and the gate; the prompt pass marks image positions DEAD (stbl_dsv_prefill, engine.md section 8b), checked end to
+  end through serve with real images.
 - **Run-to-run variance.** The measurements share the drive with the other modules' benchmarks. The quiet numbers
   vary between runs, mostly in p99.
 

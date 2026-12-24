@@ -91,7 +91,7 @@ counted, from 47.3 to about 58 GiB).
 Measured (`serve.py` at its defaults, ctx 65,536, under `/usr/bin/time -l`; 8 conversations of about 4,100 tokens each,
 saved to host memory between turns, one 25,977-token prompt, then 4 second turns that restore saved sessions): peak
 footprint **87.6 GiB**, under the 90 GiB cap. Idle after load it is 84.5 GiB (cache 73.2 + fixed 10.6 + 0.7).
-The Mac engine has no vision tower (`stbl_dsv_has_vision` is 0), so no image memory needs room either.
+(Measured before the vision tower: its 0.90 GiB now comes off the expert cache at load, engine.md section 8b.)
 
 ## 5. The first token after idle time
 
