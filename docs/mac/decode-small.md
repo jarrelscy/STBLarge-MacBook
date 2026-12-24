@@ -109,3 +109,26 @@ after a short prompt pass) is not removed by it. Change: serve sets `STBL_MAC_PO
 (the environment still overrides it; 0 turns it off), and the variable is not part of a saved state's fingerprint
 (`session_files.NOT_STATE`), so prefix snapshots made without it still load. The terminal (`stblarge run`) and the
 bench do not set it.
+
+## 6. What serve's larger cache is worth
+
+One block, `--tokens 256`, the cache set to serve's sizes before and after section 4's change (load average about 18
+from other agents' CPU work during it, so the tok/s are noisy; misses per token are not):
+
+| cache | case | chat tok/s | en-story tok/s | mean | misses/token (chat, en-story) |
+|---|---|---:|---:|---:|---|
+| 47.3 GiB | serve with the ANE, before | 15.53 | 12.53 | 14.03 | 28.1, 29.3 |
+| 58 GiB | serve with the ANE, after | 16.72 | 15.37 | 16.05 (+14%) | 22.4, 24.1 |
+| 62.4 GiB | serve without the ANE, before | 17.07 | 13.43 | 15.25 | 21.4, 21.9 |
+| 73.2 GiB | serve without the ANE, after | 16.05 | 15.58 | 15.82 (+4%) | 17.7, 19.6 |
+
+## 7. Not done
+
+- **The engine's 4 GiB headroom.** At a full cache the bench's peak footprint is 86.7 GiB on short prompts (3.3 GiB of
+  the headroom unused), and serve's idle footprint is 84.5 GiB against its 87.6 GiB peak with a 26K-token prompt. The
+  prompt pass's own scratch is under 1 GiB (its residual streams already live in borrowed cache slots), so what else
+  takes the other 2-3 GiB on long prompts is not known yet. If it could be borrowed from the cache too, the headroom
+  could drop to about 1.5 GiB: 2-3 GiB more cache for every run.
+- **Earlier guesses.** At 47 GiB the SSD and the GPU each need about 40 ms a token; the guesses are right but land
+  late, and guessing deeper (lookahead 2) or wider reads too much more. Layer 0, the one layer with no guess, waits most;
+  a guess for it from the drafter's time would save at most about 1% (its share of the read wait).
