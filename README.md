@@ -421,7 +421,8 @@ In the chat, `/?` lists every command.
 - `--ctx N`: context length in tokens (default 65536).
 - `--parallel N`: requests served at once, each in its own slot of `--ctx` tokens (default 1, from 1 to 64). Each request's output is the same as when it runs alone (greedy, or sampled with a `seed`). Prefills are not batched; they take turns with the other requests' generation. N above 1 works only on Qwen3.8-Flash-Next with NVFP4 weights, and only when every expert is held in memory and the N − 1 extra slots fit in the memory left free after the model loads, with 1 GiB to spare. When the model does not support it or a condition is not met, the server exits and says why. An engine library built before this release must be built again (`make -C stbl`).
 - `--max-queue N`: with `--parallel`, a request that finds every slot busy waits its turn; one that finds N requests already waiting gets a 503 (default 0, no limit). A waiting stream still gets its heartbeat lines.
-- `--reserve GIB`: memory left to other programs (by default the server leaves 15 GiB free in all).
+- `--reserve GIB`: memory left to other programs (by default the server leaves 15 GiB free in all; on macOS 0, since
+  `--mem-cap` already bounds the engine's whole footprint).
 - `--headroom GIB`: memory left free when the expert cache is sized, in place of the engine's own headroom (`--reserve` adds to it).
 - `--served-model-name NAME`: model name in `/v1/models` and in responses.
 - `--cache-max-gib GIB`: upper bound of the expert cache.

@@ -151,6 +151,12 @@ ExpertCache::~ExpertCache() {
                   (unsigned long long)rs_[i][r].routed, rs_[i][r].wasted_b / 1e9);
       fputc('\n', stderr);
     }
+    fprintf(stderr, "demand latency (ms, count) by guess pieces in flight x demand pieces ahead (0 / 1-5 / 6+):");
+    for (int i = 0; i < 4; ++i)
+      for (int j = 0; j < 3; ++j)
+        if (lat_n_[i][j]) fprintf(stderr, " g%d,%s %.2f/%llu", i, j == 0 ? "0" : j == 1 ? "1-5" : "6+",
+                                  lat_s_[i][j] * 1e3 / lat_n_[i][j], (unsigned long long)lat_n_[i][j]);
+    fputc('\n', stderr);
   }
   {
     std::lock_guard<std::mutex> g(mu_);
@@ -261,7 +267,8 @@ bool ExpertCache::start_read_locked(int s, int k, bool demand) {
     uint64_t off = e.off - head;
     uint64_t len = align ? (head + e.len + kDirectAlign - 1) / kDirectAlign * kDirectAlign : e.len;
     if (head) fixups.push_back({e.dst + head, e.dst, e.len});
-    const uint64_t piece = align ? cfg_.piece_bytes / kDirectAlign * kDirectAlign : cfg_.piece_bytes;
+    const uint64_t pb = !demand && cfg_.guess_piece_bytes ? cfg_.guess_piece_bytes : cfg_.piece_bytes;
+    const uint64_t piece = align ? pb / kDirectAlign * kDirectAlign : pb;
     for (uint64_t o = 0; o < len; o += piece) {
       uint64_t n = std::min(piece, len - o);
       pieces.push_back({e.file, off + o, n, e.dst + o});
@@ -291,6 +298,8 @@ bool ExpertCache::start_read_locked(int s, int k, bool demand) {
   x.failed = false;
   where_[k] = s;
   auto& q = demand ? demand_q_ : guess_q_;
+  x.lat_bin = -1;
+  if (demand && gstats_on_) lat_start_locked(s);
   for (int i = 0; i < x.n_pieces; ++i) q.push_back({s, x.gen, i});
   cv_readers_.notify_all();
   return true;
@@ -300,9 +309,17 @@ void ExpertCache::promote_locked(int s) {
   Slot& x = slots_[s];
   if (x.demand) return;
   x.demand = true;
+  if (gstats_on_) lat_start_locked(s);
   for (int i = 0; i < x.n_pieces; ++i)
     if (!x.pieces[i].claimed) demand_q_.push_back({s, x.gen, i});
   cv_readers_.notify_all();
+}
+
+void ExpertCache::lat_start_locked(int s) {
+  Slot& x = slots_[s];
+  const size_t ahead = demand_q_.size();
+  x.t_demand = now_s();
+  x.lat_bin = std::min(guess_inflight_, 3) * 3 + (ahead == 0 ? 0 : ahead <= 5 ? 1 : 2);
 }
 
 void ExpertCache::gstat_drop_locked(int s, bool replaced) {
@@ -364,6 +381,10 @@ void ExpertCache::finish_slot_locked(int s) {
     }
   } else {
     x.st = St::Ready;
+    if (x.lat_bin >= 0) {
+      lat_n_[x.lat_bin / 3][x.lat_bin % 3]++, lat_s_[x.lat_bin / 3][x.lat_bin % 3] += now_s() - x.t_demand;
+      x.lat_bin = -1;
+    }
     // The bytes are in place (written by this process's reader threads, ordered before this store by the lock).
     if (cfg_.device_table) __atomic_store_n(&cfg_.device_table[x.key], gpu_slot(s), __ATOMIC_RELEASE);
   }

@@ -136,6 +136,7 @@ Store* open(Ctx* c, st::Model* k, const ModelCfg& cfg, int64_t cache_bytes, std:
   if (const char* v = getenv("STBL_MAC_READERS"); v && *v) cc.readers = std::max(1, std::min(16, atoi(v)));
   if (const char* v = getenv("STBL_MAC_GUESS_READERS"); v && *v) cc.guess_readers = std::max(1, atoi(v));
   if (const char* v = getenv("STBL_MAC_PIECE_KIB"); v && *v) cc.piece_bytes = (uint64_t)std::max(256, std::min(16384, atoi(v))) << 10;
+  if (const char* v = getenv("STBL_MAC_GUESS_PIECE_KIB"); v && *v) cc.guess_piece_bytes = (uint64_t)std::max(256, std::min(16384, atoi(v))) << 10;
   cc.metal_device = (__bridge void*)c->dev;
   x->table = ctx_alloc(c, sizeof(int32_t) * x->groups * kExperts, "experts slot table");
   std::fill_n(buf_as<int32_t>(x->table), x->groups * kExperts, -1);

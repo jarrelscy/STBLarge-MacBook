@@ -50,7 +50,8 @@ with; the snapshots another build of the same model and switches saved, which th
 with a line (--keep-old-prefixes: kept), and so is a snapshot of this build that does not match its checksum.
 
 --reserve GIB (run.py): memory left to other programs beyond the engine's own headroom; by default 15 GiB left free in all
-(--mode agent: 11 GiB less 4 KiB per position of ctx, 10.75 at ctx 65536); --reserve 0 gives the expert cache all it can
+(--mode agent: 11 GiB less 4 KiB per position of ctx, 10.75 at ctx 65536; on macOS 0, as --mem-cap already bounds the engine's
+whole footprint); --reserve 0 gives the expert cache all it can
 (--mode turbo). --headroom replaces the engine's own headroom (--reserve adds to it); --cache-max-gib bounds the cache.
 On exit (SIGTERM / SIGINT) the server writes the expert cache manifest (the cached experts, most used first) to --state-dir;
 on start it reads them back into free cache slots between requests.
@@ -3223,7 +3224,7 @@ def main(prepare=None):
     ap = argparse.ArgumentParser()
     mem = ap.add_mutually_exclusive_group()
     mem.add_argument("--reserve", type=reserve_arg, metavar="GIB", help="GiB of memory left to other programs beyond the engine's "
-                     "own headroom (default: --mode agent's, 15 GiB free in all)")
+                     "own headroom (default: --mode agent's, 15 GiB free in all; on macOS 0, since --mem-cap already bounds the engine)")
     mem.add_argument("--mode", choices=["turbo", "agent"], help="older form of --reserve: turbo = 0, agent = 11 less 4 KiB per position of ctx")
     ap.add_argument("--host", default="127.0.0.1", help="address to listen on (0.0.0.0: all interfaces)")
     ap.add_argument("--port", type=int, default=8008)
@@ -3343,7 +3344,10 @@ def main(prepare=None):
     if a.cache_max_gib is not None:
         os.environ["STBL_CACHE_MAX_GIB"] = str(a.cache_max_gib)
     run.apply_mem_cap(a.mem_cap)
-    reserve = apply_reserve(a.reserve, a.mode, a.ctx, "agent")
+    # macOS: the engine's footprint is already capped (--mem-cap, STBL_MEM_CAP_GIB, default 90 GiB), which is what leaves the
+    # rest of the machine to other programs; --mode agent's 10.75 GiB on top of that only shrank the expert cache (62.4 against
+    # the bench's 75.5 GiB at the same cap, docs/mac/decode-small.md). The sessions' host memory is still kept out below.
+    reserve = apply_reserve(a.reserve, a.mode, a.ctx, "turbo" if sys.platform == "darwin" else "agent")
     if a.prefill:  # core/pf_fast.cu
         os.environ["STBL_PF_FAST"] = "2" if a.prefill == "fast" else "0"
     os.environ.setdefault("STBL_CACHE_RESERVE_GIB", str(a.session_budget_gib))  # the saved sessions live in host memory
