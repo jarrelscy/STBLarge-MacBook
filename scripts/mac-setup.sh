@@ -12,11 +12,11 @@
 #   STBL_MODEL_DIR  where the checkpoint goes      (default: ~/models/DeepSeek-V4.1-Flash-1214)
 #   STBL_NO_RUN=1   set up only, do not start the chat
 #   STBL_DRY_RUN=1  check the Mac and say what would be downloaded and written; change nothing
-#   STBL_REPO, STBL_BRANCH  what is cloned (default: this repository's main)
+#   STBL_REPO, STBL_BRANCH  what is cloned (default: jarrelscy/STBLarge-MacBook, branch mac-dsv41)
 set -euo pipefail
 
-REPO=${STBL_REPO:-https://github.com/joyzhang14-14/STBLarge.git}
-BRANCH=${STBL_BRANCH:-main}
+REPO=${STBL_REPO:-https://github.com/jarrelscy/STBLarge-MacBook.git}
+BRANCH=${STBL_BRANCH:-mac-dsv41}
 MODEL=deepseek-ai/DeepSeek-V4.1-Flash-1214
 REV=1589ebaad349c28fa53ee02584ff0b48c1728522
 MODEL_DIR=${STBL_MODEL_DIR:-$HOME/models/DeepSeek-V4.1-Flash-1214}

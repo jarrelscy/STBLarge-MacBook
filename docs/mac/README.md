@@ -109,7 +109,7 @@ on). On a quiet machine prefill went from 285-289 to 389-401 tok/s, and chip ene
 ## Quick start: one command
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/joyzhang14-14/STBLarge/main/scripts/mac-setup.sh | bash
+curl -fsSL https://raw.githubusercontent.com/jarrelscy/STBLarge-MacBook/mac-dsv41/scripts/mac-setup.sh | bash
 ```
 
 It checks the Mac (Apple silicon, 128 GB, Xcode and its licence, free disk), installs `uv` if needed, clones and builds
