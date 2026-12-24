@@ -93,6 +93,7 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < kX / 2; i++) { __fp16 h = (__fp16)((rand() / (float)RAND_MAX) * 2 - 1); memcpy(&x[i], &h, 2); }
     int sv[2];
     socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+    fcntl(sv[0], F_SETFD, FD_CLOEXEC);  // the child keeps only its end (else it never sees the parent leave)
     const double w0 = wired_gb();
     std::string s_shm = std::to_string(shm), s_sock = std::to_string(sv[1]);
     char *cargv[] = {argv[0], (char *)"child", (char *)dir.c_str(), (char *)s_shm.c_str(), (char *)s_sock.c_str(), nullptr};
