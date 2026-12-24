@@ -16,7 +16,12 @@ void close(Prefill *p);
 // The memory the ANE prefill's models will take while loaded (wired by the ANE driver, outside Metal's working set), for
 // the engine's cap (engine/api.mm cache_bytes): 0 unless STBL_MAC_ANE=1; STBL_MAC_ANE_GIB if set; else 1.25 x the size of
 // the model files it would load (measured: 120 FP16 programs, 12.96 GB of files, wired 15.8 GB). Callable before open().
-double ane_bytes(int layers);
+double ane_bytes(int layers);       // the ANE models' memory under the cap when they stay in this process, else 0
+double ane_tail_bytes(int layers);  // helper mode (STBL_MAC_ANE=1): the expert cache's tail that makes room for them
+double ane_model_bytes(int layers); // the models' memory: 1.25 x their files (STBL_MAC_ANE_GIB to override)
+// Helper mode: ends the helper process if it runs (its exit frees the models' memory) and gives the expert cache its
+// tail back. The engine calls it before a forward that is not a prompt pass. True if a helper was running.
+bool ane_release(Prefill *p);
 int min_tokens(const Prefill *p);
 // A flag (stbl_cancel) run() checks before each pass of each layer: set, it stops there as on an error ("cancelled"; every
 // pin and borrowed slot given back), the caches part written.

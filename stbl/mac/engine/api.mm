@@ -208,7 +208,11 @@ void load(stbl_model *m, const char *path, int ctx, int expert_slots) {
         if (!m->spec_q) throw std::runtime_error("Metal: no second command queue");
     }
     const int64_t cache = cache_bytes(m, ctx, expert_slots);
-    if (!(md.experts = experts::open(md.ctx, md.ckpt, m->cfg, cache, e))) throw std::runtime_error("expert cache: " + e);
+    // STBL_MAC_ANE=1 (helper mode): the ANE models' share of the cache in a buffer of its own, handed back to the system
+    // while the helper holds them (prefill::ane_tail_bytes; 0 otherwise)
+    const double tail = expert_slots > 0 ? 0 : prefill::ane_tail_bytes(m->cfg.layers);
+    if (tail > 0) fprintf(stderr, "stbl: memory: %.1f GiB of the expert cache make room for the ANE prefill's models while they are loaded\n", tail / kGiB);
+    if (!(md.experts = experts::open(md.ctx, md.ckpt, m->cfg, cache, e, (int64_t)tail))) throw std::runtime_error("expert cache: " + e);
     // Trial, off by default (STBL_MAC_POOL_RESIDENT_MS=100): the expert pool in a residency set whose residency a thread
     // requests every that many ms. After the GPU has idled (about a second or more), a forward's first use of the pool
     // waits 0.6-0.8 s (the time grows with the pool's size) before the GPU goes on; this keeps the pool wired through
@@ -258,11 +262,16 @@ void seq_forward(stbl_model *m, F run) {
 template <class F>
 int guarded(stbl_model *m, int on_error, F f) {
     if (!m) return on_error;
-    try {
-        return f();
-    } catch (const std::exception &e) {
-        m->err = e.what();
-        return on_error;
+    // the caller's thread (Python's) has no autorelease pool: without one, every autoreleased object of the call (the
+    // drafter's command buffers, which retain what they use, the expert pool's buffers included) stayed for good, and
+    // the expert cache's tail could not go back to the system for the ANE helper (prefill::ane_release)
+    @autoreleasepool {
+        try {
+            return f();
+        } catch (const std::exception &e) {
+            m->err = e.what();
+            return on_error;
+        }
     }
 }
 
@@ -295,18 +304,20 @@ extern "C" {
 
 stbl_model *stbl_open(const char *path, int ctx, int expert_slots, char *err, int errlen) {
     auto *m = new stbl_model();
-    try {
-        load(m, path, ctx, expert_slots);
-        return m;
-    } catch (const std::exception &e) {
-        if (err && errlen > 0) snprintf(err, errlen, "%s", e.what());
-        fprintf(stderr, "stbl: open failed (%s)\n", e.what());
+    @autoreleasepool {  // as guarded: the load's autoreleased objects go with it
         try {
-            free_all(m);
-        } catch (...) {
+            load(m, path, ctx, expert_slots);
+            return m;
+        } catch (const std::exception &e) {
+            if (err && errlen > 0) snprintf(err, errlen, "%s", e.what());
+            fprintf(stderr, "stbl: open failed (%s)\n", e.what());
+            try {
+                free_all(m);
+            } catch (...) {
+            }
+            delete m;
+            return nullptr;
         }
-        delete m;
-        return nullptr;
     }
 }
 
@@ -315,6 +326,7 @@ int stbl_step(stbl_model *m, int token, float *logits) {
         seq_ready(m);
         seq_checks(m, &token, 1, 1);
         int next = -1;
+        prefill::ane_release(m->mods.prefill);  // the ANE helper's models out, the expert cache whole again
         seq_forward(m, [&] { forward(m, &token, 1, logits, &next); });
         return next;
     });
@@ -324,6 +336,7 @@ int stbl_step_n(stbl_model *m, const int *tokens, int n, float *logits, int *nex
     return guarded(m, -1, [&] {
         seq_ready(m);
         seq_checks(m, tokens, n, kMaxPos);
+        prefill::ane_release(m->mods.prefill);
         seq_forward(m, [&] { forward(m, tokens, n, logits, next); });
         return 0;
     });
@@ -357,6 +370,7 @@ int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits) {
                 return;
             }
             // forwards of 8 positions; the last one's logits (as stbl_step_n in chunks of 8 with fast mode's kernels)
+            prefill::ane_release(md.prefill);
             std::vector<float> lg(logits ? (size_t)kMaxPos * m->cfg.vocab : 0);
             int nx[kMaxPos];
             for (int p = 0; p < n; p += kMaxPos) {

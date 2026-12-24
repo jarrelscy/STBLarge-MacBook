@@ -4,6 +4,10 @@ The prefill can run the attention's dense projections and the shared expert on t
 (macOS 27), while the GPU runs the attention itself, the routed experts and everything else. The two overlap. It is off
 by default. Without `STBL_MAC_ANE=1` the engine is bit-identical to `mac-dsv41` (no code path changes).
 
+Since round 3 the models live in a helper process (`stbl_ane_helper`) that runs only during prompt passes of at least
+4,096 tokens and exits before decoding: its exit gives the models' 15 GiB back, so decode keeps the expert cache it has
+without the ANE (section Round 3). Shorter prompts never start it and are bit-identical to the default path.
+
 Result on the M5 Max (90 GiB cap, prompt lbv2-66f39aa7, 15,834 tokens; lbv2-66fcf2f2, 22,435 tokens):
 
 | | prefill tok/s 15.8K | 22.4K | chip J / prefill token (macmon) | above idle |
@@ -37,11 +41,15 @@ STBL_MAC_ANE=1 <engine...>
 | `STBL_MAC_ANE_ROWS` | Rows per ANE call; must match the converted models (default 512). |
 | `STBL_MAC_ANE_WOB=gpu` | Trial: `wo_b` on the GPU (pf_gemm, BF16 input), encoded with the attention two chunks later; the ANE runs `attn_oa` (wo_a only; convert with `--kinds attn_oa`). 389-409 vs 397-401 tok/s: within noise, and the logits are a little further from the exact path. Not recommended. |
 | `STBL_MAC_ANE_LIB` | Path of `libstbl_ane.dylib` (default: next to `libstbl.dylib`). |
-| `STBL_MAC_ANE_GIB` | Memory the ANE models count for under `STBL_MEM_CAP_GIB` (default: 1.25 x their files; 0: not counted). |
+| `STBL_MAC_ANE_GIB` | Memory the ANE models count for under `STBL_MEM_CAP_GIB` (default: 1.25 x their files). Helper mode: the size of the expert cache's tail that makes room for them while the helper runs. In-process mode: taken off the cache for good (0: not counted). |
+| `STBL_MAC_ANE_HELPER=0` | The models in the engine's process, loaded at start and kept (rounds 1-2). Default 1: in `stbl_ane_helper` (round 3). |
+| `STBL_MAC_ANE_MIN` | Helper mode: a prompt pass (one `stbl_prefill` call) of at least this many tokens starts the helper (default 4096); shorter ones run the default GPU path. A helper already running (a prompt in pieces) serves every later piece until the next decode forward. |
+| `STBL_MAC_ANE_HELPER_BIN` | Path of `stbl_ane_helper` (default: next to `libstbl.dylib`). |
 | `STBL_MAC_PREFILL_DUMP=f` | Measuring: append the logits of every 32nd prompt position (`_STRIDE` to change) to `f`, for `scripts/ane/compare_logits.py`. |
 
 The first load of a new model set compiles it (~130 s for 120 programs). Core AI caches the result; later loads take
-about 2-30 s.
+about 2-30 s. The cache is per executable: the first helper start after building `stbl_ane_helper` compiles again
+(135 s), later starts load in 1.4-2.7 s.
 
 ## What runs where
 
@@ -172,7 +180,8 @@ error seen in the INT8 comparison.
 The ANE driver keeps a freed model's memory: in `tests/mac/ane/test_reload.mm`, after loading and running all 120
 programs then freeing them, wired memory fell only from 20.9 to 15.0 GB, and a reload took 0.42 s (the first-ever load
 compiled for 130 s). Only the process's exit gives it all back. So loading the models for a long prompt and freeing them
-after would not give the expert cache its memory back.
+after would not give the expert cache its memory back, in the same process. Round 3 loads them in a helper process
+instead, which exits after the prompt.
 
 ## Round 2: compressor and indexer projections, decode energy
 
@@ -210,12 +219,97 @@ suite's own decode seconds), 256 tokens, default path, 90 GiB cap. Every run in 
   where they are not (en-story 2.84 vs 3.07). Drafting stays on.
 - CPU is 15-20 W in decode against 12-17 W idle (other apps), so CPU threads are not where the energy goes.
 
+## Round 3: the models in a helper process (memory)
+
+Goal: count the ANE models under the cap and still decode with the expert cache the engine has without the ANE.
+
+**Design.** `stbl_ane_helper` (`stbl/mac/ane/ane_helper.mm`, `ane_proc.h`) loads the 120 models and runs one call per
+request on a socket. The pass's FP16 rows (the chunk buffers of `PfAne`) live in a shared-memory region (`shm_open`,
+unlinked at once; the helper inherits the descriptor) that both processes wrap as no-copy Metal buffers, one per chunk
+piece (768 MB for 4,096 rows). The engine's ANE worker thread sends (kind, layer, chunk) and waits for the reply, as it
+waited for the in-process call before; nothing else in the pipeline changed. A pass of at least `STBL_MAC_ANE_MIN`
+tokens (4,096) starts the helper; the next forward that is not a prompt pass (`stbl_step`, `stbl_step_n`, a prompt
+short enough for forwards of 8) ends it (`prefill::ane_release`): quit, `waitpid` (13-60 ms).
+
+**The expert cache's tail.** The cache is sized as without the ANE (`cache_bytes` no longer subtracts the models). Its
+last 15.1 GiB (`STBL_MAC_ANE_GIB`, 1.25 x the model files; 862 slots) are a buffer of their own (`CacheConfig::tail_slots`,
+contiguous GPU numbering as for caches past one buffer). Before the helper starts, `experts::shed` takes the tail's
+slots out of the cache (their experts dropped, reads into them waited for) and releases the buffer; after the helper
+exits it allocates a new one (its GPU address may differ: the slot numbering is recomputed, which only needs it above
+the pool's first buffer) and gives the slots back empty. So the engine plus the helper stay under the cap at every
+moment, and decode has the whole cache again, its tail refilled from the SSD by later misses.
+
+Two things kept the released buffer alive, found by its reference count (3 before the release, 2 now): the drafter's
+command buffers (retained references, autoreleased on Python's thread, which has no autorelease pool: never freed) and
+`objc_getAssociatedObject` on the pool's reach array (an atomic association: retained and autoreleased on every
+`use_reach`). Each API call now drains a pool (`guarded`, `stbl_open`) and the association is non-atomic. With them the
+engine's footprint falls from 86.6 to 71.7 GiB while the helper runs. Marking the buffer purgeable-empty instead freed
+nothing (`tests/mac/ane/test_purge.mm`: footprint and wired unchanged, contents kept); releasing a buffer frees it.
+
+**Exactness.** Default path (`STBL_MAC_ANE` unset), after all of round 3: bfcl-multiple_0 (`SUITE_NOSPEC=1`) and
+lbv2-66f39aa7 (64 tokens) gen_ids and top equal to the references (`~/mk-runs/gate-pk/B`, `~/mk-runs/long-check2/pass`).
+ANE on with a short prompt (bfcl-multiple_0, 685 tokens: the helper never starts) gives the default path's gen_ids and
+top. ANE helper, in-process counted and in-process uncounted all give the same gen_ids and top on lbv2-66f39aa7 (64 and
+256 tokens): the helper changes where the models run, not what they compute.
+
+**Bench, 90 GiB cap**, lbv2-66f39aa7 (15,834 tokens) then 256 tokens with the drafter, single runs (macmon, as
+`energy.py`; the machine had other apps busy, so prefill rates were lower than in rounds 1-2):
+
+| | expert cache | prefill tok/s | chip J / prefill token | decode tok/s | misses/token | chip J / decode token |
+|---|---|---|---|---|---|---|
+| ANE in-process, counted (round 2) | 60.4 GiB | 325 | 0.126 | 12.8 | 42.7 | 3.14 |
+| ANE helper (round 3) | 75.5 GiB (60.4 during the prompt) | 323 | 0.135 | 13.9 | 33.3 | 3.05 |
+| ANE helper, rerun on the final build | same | 344 | 0.126 | 14.6 | 33.2 | 2.99 |
+| ANE in-process, not counted (over the cap) | 75.5 GiB | 307 | 0.127 | 14.7 | 32.9 | 2.52 |
+
+(The first helper run was before the autorelease fix, so the tail's memory was not yet given back during its prompt;
+decode is not affected by that. The decode rates move with the drafter's tokens per pass, 1.7-1.9 for the helper runs
+and 2.2-2.3 for the in-process ones on the same text: single runs, spread about 5%.)
+
+The helper decodes with the misses of the full cache (33.3 against 32.9 a token, against 42.7 counted). Short prompts
+(under 4,096 tokens, e.g. lbw-en-98's 1,500 tokens of decode) do not start the helper, so they run as without the ANE:
+21.1 tok/s and 2.49 J/token at 75.5 GiB (round 2's table), not 18.5 and 2.82.
+
+**Serve's reserve (idea 3).** Serve's expert cache was 13 GiB smaller than the bench's at the same cap because serve.py
+defaulted to `--mode agent`: 15 GiB left free in all (the engine's own 4.25 GiB headroom at ctx 65,536 plus a 10.75 GiB
+reserve), plus its 2 GiB session budget (`STBL_CACHE_RESERVE_GIB`), against the bench's 4.1 GiB headroom. The agent
+reserve comes from the CUDA engine, which has no total cap; on the Mac the cap (default 90 of 128 GiB) already leaves the
+rest to macOS and the apps, so the reserve was counted twice. serve.py now defaults to `--reserve 0` on macOS
+(`--reserve` / `--mode agent` still give the old behaviour): headroom and reserve 6.2 GiB, expert cache 73.2 GiB
+(+10.8 GiB; 62.4 before). The rest of the gap to the bench (2.3 GiB) is the session budget and ctx 65,536's
+attention caches, which serve uses. The same change was made and measured independently in
+`docs/mac/decode-small.md` (with serve's peak footprint under load, and the idle-residency default); serve.py has one
+implementation of it.
+
+**Serve, 90 GiB cap** (`scripts/ane/serve_mem.py`: lbv2-66f39aa7 streamed, then a short chat, 256 tokens each,
+single runs):
+
+| | expert cache | prefill tok/s | decode tok/s after the long prompt (J/token) | short chat decode tok/s (J/token) |
+|---|---|---|---|---|
+| before: ANE in-process, agent reserve | 47.3 GiB | 253 | 10.8 (3.34), 51.0 misses | 13.7 (3.01), 35.7 misses |
+| ANE helper, reserve 0 | 73.2 GiB | 338 | 15.7 (2.66), 32.5 misses | 17.8 (2.76), 21.2 misses |
+| no ANE, reserve 0 | 73.2 GiB | 174 | 14.4 (2.50), 28.7 misses | 15.4 (2.32), 20.0 misses |
+
+The ANE helper's serve run was repeated: in the first one (prefill 221 tok/s, decode 12.7 and 14.2 tok/s, 2.79 and 2.49
+J/token, the same misses) the ANE calls took 50 s instead of 18 s (other apps were using the machine, Zoom among them,
+which may use the ANE). Decode after the long prompt keeps the misses of the cache without the ANE (32.5 against 28.7
+for the default path, whose text differs; 51.0 before), and the short chat's are the same (21.2 against 20.0; 35.7
+before). So in serve the ANE now costs no decode memory, and the reserve fix gives every mode, the default path
+included, 10.8 GiB more cache.
+
+**Not done.** Ideas 2 and 4 (part of the layers on the ANE, smaller models) would trade prefill speed or exactness for
+memory during the prompt only; with the helper the models cost nothing in decode, so they matter less now. Warming the
+tail after the prompt (reading the hottest uncached experts into it) was not needed: the misses after an ANE prompt
+were already those of the full cache.
+
 ## Tools
 
 - `scripts/ane/convert_dsv41.py` (converter), `check_layer.py` (layer vs FP32/exact references), `compare_logits.py`,
   `energy.py` (macmon around a bench run, J/token per window), `micro_*.py` (microbenchmarks).
 - `tests/mac/ane/test_bridge.mm` (correctness, latency, GPU concurrency), `test_contend.mm` (call times beside GPU
-  load; `BIG=k` for the buffer-size effect), `test_mem.mm`, `test_window.mm`.
+  load; `BIG=k` for the buffer-size effect), `test_mem.mm`, `test_window.mm`, `test_reload.mm`, `test_purge.mm`
+  (purgeable-empty against releasing a Metal buffer), `test_helper.mm` (a helper on shared memory: round trip against the in-process call; written for round 3, the engine runs above are what was measured).
+- `scripts/ane/serve_mem.py` (serve's memory lines, speed and chip energy per turn).
 
 ## Next
 
@@ -224,7 +318,7 @@ suite's own decode seconds), 256 tokens, default path, 90 GiB cap. Every run in 
 - The GPU is now the limit: dense 15-18 s plus routed experts 14.6-15.5 s of a 39 s prefill. Moving more work to the
   GPU's attention phase is what is left; the compressor and indexer projections are too small to matter (section
   Round 2).
-- Memory: decide whether the ANE models count against the cap (section Memory). Tried to shrink them: FP16 attn_in with
+- Memory: done in round 3 (the helper process); below, the earlier attempt to shrink the models. Tried to shrink them: FP16 attn_in with
   INT8 attn_out and shared (`~/models-ane/dsv41/S512-mix`, symlinks) counts 9.9 GiB instead of 15.1 (expert cache 65.6
   instead of 60.4 GiB at the bench's settings) at the same speed (396 tok/s). But its logits have outliers: max |dlogit|
   125 at one position (15455) and 48 at another, against 13-27 for FP16 and the MM noise floor; top-1 92.3%, KL median

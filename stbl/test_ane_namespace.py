@@ -41,7 +41,7 @@ def main():
     for k, v in (("STBL_MAC_ANE_ROWS", "1024"), ("STBL_MAC_ANE_WOB", "gpu"), ("STBL_MAC_ANE_DIR", "/m/S512-int8")):
         fp, ns = ids({"STBL_MAC_ANE": "1", k: v})
         say(f"ane.{k}_differs", fp != a_fp and ns != a_ns)
-    for k, v in (("STBL_MAC_ANE_LIB", "/elsewhere/libstbl_ane.dylib"), ("STBL_MAC_PREFILL_DUMP", "/tmp/x.bin"), ("STBL_MAC_PREFILL_DUMP_STRIDE", "8")):
+    for k, v in (("STBL_MAC_ANE_LIB", "/elsewhere/libstbl_ane.dylib"), ("STBL_MAC_ANE_HELPER", "0"), ("STBL_MAC_ANE_HELPER_BIN", "/x/h"), ("STBL_MAC_PREFILL_DUMP", "/tmp/x.bin"), ("STBL_MAC_PREFILL_DUMP_STRIDE", "8")):
         fp, ns = ids({"STBL_MAC_ANE": "1", k: v})
         say(f"ane.{k}_same", fp == a_fp and ns == a_ns)
     # the experts' directory differs between Macs: the shared namespace is the same, the local fingerprint is not (as before)

@@ -28,4 +28,5 @@ __pycache__/
 /scripts/cluster/expertd
 /stbl/libstbl.dylib
 /stbl/libstbl_ane.dylib
+/stbl/stbl_ane_helper
 __pycache__/

@@ -43,12 +43,16 @@ struct CacheConfig {
   // buffer then holds one slot fewer and places its first slot (within that slot's slack) where its offset from the pool
   // buffer is a whole number of slots. device_table holds GPU slot numbers. One buffer: as without it.
   bool contiguous = false;
+  // > 0: the last tail_slots slots in a buffer of their own (contiguous numbering), which shed_tail can hand back to the
+  // system while the slots are out of the cache (the ANE helper's memory during an ANE prefill, docs/mac/ane.md)
+  uint32_t tail_slots = 0;
   int readers = 4;                         // reader threads (4 pieces of 4 MiB in flight already reach the SSD's rate)
   // guessed pieces in flight at most: one reader always free for a stalled layer's demand pieces (4 readers, 3 for
   // guesses: forced rounds +0.1 to +1.3% on 7 samples, same tokens; 5 or 6 readers with 3 for guesses were flat)
   int guess_readers = 3;
   int hold_inflight = 1;                   // while held (hold_guesses): demand pieces in flight at most, no guesses
   uint64_t piece_bytes = 4ull << 20;       // reads are split into pieces of at most this size
+  uint64_t guess_piece_bytes = 0;          // guessed reads' pieces (0: piece_bytes); smaller frees readers sooner for demand
   bool nocache = true;                     // F_NOCACHE on the shard files (no second copy in the buffer cache)
   bool verify_crc = false;                 // check each filled slot against the source's CRC32C (when it has one)
   bool aligned_reads = true;               // read 4 KiB-aligned ranges and move into place (see layout.h)
@@ -141,6 +145,12 @@ class ExpertCache {
   // such run.
   int borrow(int m);
   void give_back(int s0, int m);
+  // CacheConfig::tail_slots: on, takes the tail's slots out of the cache (their experts dropped; waits for reads into
+  // them to land) and marks its buffer purgeable-empty, so that its memory goes back to the system; off, takes the memory
+  // again and gives the slots back, empty. False with *err (a tail slot pinned, no tail).
+  bool shed_tail(bool on, std::string* err);
+  bool tail_shed() const { return tail_shed_; }
+  uint32_t tail_slots() const { return tail_n_; }
 
   // Metal: the buffers the slots live in (id<MTLBuffer> as void*, bridged), and their CPU addresses.
   int buffer_count() const { return (int)bufs_.size(); }
@@ -206,6 +216,8 @@ class ExpertCache {
     std::vector<Fixup> fixups;
     std::atomic<int> pending{0};
     std::atomic<bool> failed{false};
+    double t_demand = 0;  // STBL_MAC_GUESS_STATS: when it became a demand read (started or promoted)
+    int lat_bin = -1;     // its latency bin (guess pieces in flight, demand pieces queued ahead), -1 none
   };
   struct Job {
     int slot;
@@ -220,6 +232,7 @@ class ExpertCache {
     uint32_t slots = 0;   // slots it holds
     uint64_t first = 0;   // byte offset of its first slot
     int64_t gslot0 = 0;   // GPU number of its first slot
+    uint32_t s0 = 0;      // its first slot
   };
 
   ExpertCache(const CacheConfig& cfg, const ExpertSource* src);
@@ -227,6 +240,9 @@ class ExpertCache {
   int take_slot_locked();
   int next_unused_locked();  // the next never-used slot that is not borrowed, or -1
   std::vector<uint8_t> borrowed_;  // borrow: slots out of the cache
+  int buf_of(int slot) const { return slot >= (int)tail0_ ? (int)bufs_.size() - 1 : slot / (int)slots_per_buf_; }
+  uint32_t tail0_ = 0, tail_n_ = 0;  // the tail's first slot (cfg.slots: none) and its slots
+  bool tail_shed_ = false;
   bool start_read_locked(int slot, int key, bool demand);
   void promote_locked(int slot);
   void drop_guess_locked(int slot);
@@ -263,6 +279,11 @@ class ExpertCache {
     uint64_t issued = 0, routed = 0, wasted_b = 0;
   } rs_[4][32];
   void gstat_drop_locked(int s, bool replaced);
+  // Demand read latency (start or promotion to landed), by guess pieces in flight (0..3) x demand pieces queued ahead (0, 1-5,
+  // 6+) at that moment: count, seconds.
+  uint64_t lat_n_[4][3] = {};
+  double lat_s_[4][3] = {};
+  void lat_start_locked(int s);
   std::deque<Job> demand_q_, guess_q_;
   bool stop_ = false;
   bool hold_ = false;

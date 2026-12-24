@@ -50,7 +50,8 @@ with; the snapshots another build of the same model and switches saved, which th
 with a line (--keep-old-prefixes: kept), and so is a snapshot of this build that does not match its checksum.
 
 --reserve GIB (run.py): memory left to other programs beyond the engine's own headroom; by default 15 GiB left free in all
-(--mode agent: 11 GiB less 4 KiB per position of ctx, 10.75 at ctx 65536); --reserve 0 gives the expert cache all it can
+(--mode agent: 11 GiB less 4 KiB per position of ctx, 10.75 at ctx 65536), on macOS 0 (--mem-cap already bounds the
+engine's whole footprint and leaves the rest free); --reserve 0 gives the expert cache all it can
 (--mode turbo). --headroom replaces the engine's own headroom (--reserve adds to it); --cache-max-gib bounds the cache.
 On exit (SIGTERM / SIGINT) the server writes the expert cache manifest (the cached experts, most used first) to --state-dir;
 on start it reads them back into free cache slots between requests.
@@ -3309,7 +3310,7 @@ def main(prepare=None):
     ap = argparse.ArgumentParser()
     mem = ap.add_mutually_exclusive_group()
     mem.add_argument("--reserve", type=reserve_arg, metavar="GIB", help="GiB of memory left to other programs beyond the engine's "
-                     "own headroom (default: --mode agent's, 15 GiB free in all)")
+                     "own headroom (default: --mode agent's, 15 GiB free in all; on macOS 0, since --mem-cap already bounds the engine)")
     mem.add_argument("--mode", choices=["turbo", "agent"], help="older form of --reserve: turbo = 0, agent = 11 less 4 KiB per position of ctx")
     ap.add_argument("--host", default="127.0.0.1", help="address to listen on (0.0.0.0: all interfaces)")
     ap.add_argument("--port", type=int, default=8008)
@@ -3438,7 +3439,14 @@ def main(prepare=None):
     if a.cache_max_gib is not None:
         os.environ["STBL_CACHE_MAX_GIB"] = str(a.cache_max_gib)
     run.apply_mem_cap(a.mem_cap)
-    reserve = apply_reserve(a.reserve, a.mode, a.ctx, "agent")
+    # the default: agent's 15 GiB left free in all; on macOS none beyond the engine's own headroom, since the engine's whole
+    # footprint is already capped there (--mem-cap, default 90 GiB of 128: the rest is left to macOS and the apps), and the
+    # agent reserve on top took 10.75 GiB (at ctx 65,536) from the expert cache: 62.4 against the bench's 75.5 GiB at the same
+    # cap (docs/mac/decode-small.md, docs/mac/ane.md "Serve's reserve"). The sessions' host memory is still kept out below.
+    reserve = apply_reserve(a.reserve, a.mode, a.ctx, "turbo" if run.MAC else "agent")
+    if run.MAC:  # the expert pool kept resident through idle time: after a second or more of idle GPU, a request's first
+        # forward otherwise waits 0.6-0.8 s for it (TTFT 1.94 -> 1.34 s, docs/mac/decode-small.md); no value changes
+        os.environ.setdefault("STBL_MAC_POOL_RESIDENT_MS", "100")
     if a.prefill:  # core/pf_fast.cu
         os.environ["STBL_PF_FAST"] = "2" if a.prefill == "fast" else "0"
     os.environ.setdefault("STBL_CACHE_RESERVE_GIB", str(a.session_budget_gib))  # the saved sessions live in host memory

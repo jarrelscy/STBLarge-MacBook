@@ -112,6 +112,7 @@ struct Prefill {
     double t_a = 0, t_read = 0, t_b = 0, t_total = 0, g_a = 0, e_a = 0, g_b = 0;
     // the ANE path (STBL_MAC_ANE=1, pf_ane.h): the dense projections on the Neural Engine; nullptr: off (the default)
     std::unique_ptr<PfAne> ane;
+    int ane_min = 0;  // helper mode: prompts (stbl_prefill calls) of at least this many tokens start the helper
     ~Prefill() {
         ane.reset();
         for (Mapped &m : maps) {
@@ -182,10 +183,18 @@ bool ane_wob_gpu() {
     const char *wob = getenv("STBL_MAC_ANE_WOB");
     return wob && !strcmp(wob, "gpu");
 }
+// the models in a helper process (the default with STBL_MAC_ANE=1; STBL_MAC_ANE_HELPER=0: in this process, for good)
+bool ane_helper() { return env_long("STBL_MAC_ANE", 0) != 0 && env_long("STBL_MAC_ANE_HELPER", 1) != 0 && !ane_wob_gpu(); }
 }  // namespace
 
 double ane_bytes(int layers) {
-    if (env_long("STBL_MAC_ANE", 0) == 0) return 0;
+    if (env_long("STBL_MAC_ANE", 0) == 0 || ane_helper()) return 0;
+    return ane_model_bytes(layers);
+}
+
+double ane_tail_bytes(int layers) { return ane_helper() ? ane_model_bytes(layers) : 0; }
+
+double ane_model_bytes(int layers) {
     if (const char *g = getenv("STBL_MAC_ANE_GIB"); g && *g) return atof(g) * 1073741824.0;
     double files = 0;
     const std::string dir = ane_dir();
@@ -250,7 +259,13 @@ Prefill *open(const Modules &m, int ctx, std::string &err) {
         if (env_long("STBL_MAC_ANE", 0) != 0) {  // opt in: other arithmetic (FP16 on the ANE), docs/mac/ane.md
             const int rows = (int)env_long("STBL_MAC_ANE_ROWS", 512);
             std::string ae;
-            p->ane.reset(pf_ane_open(ane_dir(), c.layers, rows, ane_wob_gpu(), ae));
+            if (ane_helper()) {
+                p->ane.reset(pf_ane_open_helper(ane_dir(), c.layers, rows, p->pass_max, m.ctx->dev, ae));
+                // below this, the GPU path: starting the helper (its models' load, 0.4-2.3 s) and the expert cache's tail
+                // (refilled from the SSD in decode) cost more than the ANE saves (about 1 ms a token)
+                p->ane_min = (int)std::max(1L, env_long("STBL_MAC_ANE_MIN", 4096));
+            } else
+                p->ane.reset(pf_ane_open(ane_dir(), c.layers, rows, ane_wob_gpu(), ae));
             if (!p->ane) throw std::runtime_error("prefill: STBL_MAC_ANE=1 but " + ae);
         }
         p->eng_layer.assign(c.layers, -1);
@@ -279,7 +294,19 @@ Prefill *open(const Modules &m, int ctx, std::string &err) {
     return p.release();
 }
 
-void close(Prefill *p) { delete p; }
+void close(Prefill *p) {
+    if (p) ane_release(p);
+    delete p;
+}
+
+bool ane_release(Prefill *p) {
+    if (!p || !p->ane || !pf_ane_running(p->ane.get())) return false;
+    pf_ane_stop(p->ane.get());
+    std::string e;
+    if (experts::shed_on(p->md.experts) && !experts::shed(p->md.experts, false, e))
+        fprintf(stderr, "stbl: ane: the expert cache's tail: %s\n", e.c_str());
+    return true;
+}
 
 int min_tokens(const Prefill *p) { return p ? p->min_tokens : 0x7fffffff; }
 void set_cancel(Prefill *p, const std::atomic<int64_t> *flag) {
@@ -373,8 +400,22 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                                 experts::SlotOffsets::w2, experts::SlotOffsets::s2},
                                experts::kSlotBytes};
         p->t_a = p->t_read = p->t_b = 0;
-        if (p->ane) {
-            PfAne *A = p->ane.get();
+        // the ANE for this run: in-process, always; the helper, when it runs already (a prompt in pieces) or the prompt
+        // is long enough: the cache's tail goes back to the system first, so that the helper's models fit under the cap
+        PfAne *ane = p->ane && (!p->ane->helper || pf_ane_running(p->ane.get()) || n >= p->ane_min) ? p->ane.get() : nullptr;
+        if (ane && ane->helper && !pf_ane_running(ane)) {
+            Step s0 = step_begin(cx);  // nothing in flight reads the tail's slots
+            step_wait(s0);
+            std::string e;
+            if (!experts::shed(md.experts, true, e)) throw std::runtime_error("prefill: ANE: the expert cache's tail: " + e);
+            if (!pf_ane_start(ane, e)) {
+                std::string e2;
+                experts::shed(md.experts, false, e2);
+                throw std::runtime_error("prefill: " + e);
+            }
+        }
+        if (ane) {
+            PfAne *A = ane;
             A->t_busy = A->busy[0] = A->busy[1] = A->busy[2] = 0;
             A->drain();  // a run stopped by an error or a cancel: its queued ANE calls finished, its error cleared
             A->w_front = A->w_att = A->w_ffn = A->w_shwait = 0;
@@ -439,7 +480,6 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
         // Trial, off by default (STBL_MAC_PREFILL_MM=1): the attention's FP8 projections on the matrix units (pf_gemm,
         // inputs in BF16: exact for FP8-quantized values). Another sum order than the linear module's: other bits.
         static const bool mm_trial = env_long("STBL_MAC_PREFILL_MM", 0) != 0;
-        PfAne *ane = p->ane.get();
         if (ane) pf_ane_bufs(ane, cx->dev, std::min(p->pass_max, ((n + kRows - 1) / kRows) * kRows));
         if (mm_trial || ane) {
             const size_t xb_bytes = (size_t)arows * ac.heads * ac.head_dim * 2;  // the widest input: o, heads x head_dim
@@ -1001,8 +1041,8 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                     p->t_total, n / p->t_total, p->t_a, p->t_read, p->t_b);
         if (p->verbose)
             fprintf(stderr, "stbl: prefill GPU: dense %.3f s (host encoding and Engram waits %.3f s), experts %.3f s\n", p->g_a, p->e_a, p->g_b);
-        if (p->verbose && p->ane) {
-            PfAne *A = p->ane.get();
+        if (p->verbose && ane) {
+            PfAne *A = ane;
             fprintf(stderr, "stbl: prefill ANE: busy %.3f s (attn_in %.3f, attn_out %.3f, shared %.3f) | wall: mHC front %.3f, attention %.3f, FFN front %.3f, waits for shared %.3f\n",
                     A->t_busy, A->busy[0], A->busy[1], A->busy[2], A->w_front, A->w_att, A->w_ffn, A->w_shwait);
         }
