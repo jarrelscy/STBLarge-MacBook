@@ -23,7 +23,14 @@ struct Store;
 // cache_bytes >= 0: the slots may take that many bytes; < 0: -cache_bytes slots. Past one MTLBuffer's most (the device's
 // maxBufferLength: 86.59 GB on the M5 Max = 4,599 slots of 18,825,216 bytes, 80.6 GiB) the slots go on in more buffers,
 // numbered on the GPU so that pool() still reaches every slot at slot * expert_bytes (cache.h, CacheConfig::contiguous).
-Store *open(Ctx *c, st::Model *k, const ModelCfg &cfg, int64_t cache_bytes, std::string &err);
+Store *open(Ctx *c, st::Model *k, const ModelCfg &cfg, int64_t cache_bytes, std::string &err, int64_t tail_bytes = 0);
+// tail_bytes > 0 (open): that much of the cache (whole slots, within cache_bytes) in a buffer of its own, which shed can
+// hand back to the system (purgeable) while the ANE helper process holds its models (docs/mac/ane.md, "Helper"). on: its
+// slots out of the cache, their experts dropped, the memory freed; off: the memory taken again, the slots back, empty.
+// Between forwards only. False with err.
+bool shed(Store *x, bool on, std::string &err);
+bool shed_on(const Store *x);
+int64_t tail_bytes(const Store *x);
 void close(Store *x);
 int slots(const Store *x);
 int free_slots(const Store *x);

@@ -64,7 +64,7 @@ LDFLAGS := -dynamiclib -install_name @rpath/libstbl.dylib -framework Metal -fram
 OBJS := $(patsubst %,$(BUILD)/%.o,$(MAC_SRCS)) $(BUILD)/metal_sources.cpp.o $(SHARED_OBJS)
 DEPS := $(OBJS:.o=.d)
 
-ANE_OUT := $(if $(wildcard $(shell xcrun --show-sdk-path 2>/dev/null)/System/Library/Frameworks/CoreAI.framework),$(STBL)/libstbl_ane.dylib)
+ANE_OUT := $(if $(wildcard $(shell xcrun --show-sdk-path 2>/dev/null)/System/Library/Frameworks/CoreAI.framework),$(STBL)/libstbl_ane.dylib $(STBL)/stbl_ane_helper)
 .PHONY: all lib ane test test-model test-all modules clean
 .DEFAULT_GOAL := all
 all: $(OUT) $(ANE_OUT)
@@ -75,6 +75,9 @@ lib: $(OUT)
 ane: $(ANE_OUT)
 $(STBL)/libstbl_ane.dylib: $(MAC)/ane/ane_bridge.swift
 	xcrun swiftc -O -emit-library -parse-as-library -module-name stbl_ane -Xlinker -install_name -Xlinker @rpath/libstbl_ane.dylib $< -o $@
+# the process that holds the ANE models during an ANE prefill (ane_proc.h): its exit frees their memory
+$(STBL)/stbl_ane_helper: $(MAC)/ane/ane_helper.mm $(MAC)/ane/ane.mm $(MAC)/ane/ane.h $(MAC)/ane/ane_proc.h
+	$(CXX) -O2 -std=c++20 -fobjc-arc -Wall -o $@ $(MAC)/ane/ane_helper.mm $(MAC)/ane/ane.mm -framework Metal -framework Foundation
 
 $(OUT): $(OBJS)
 	$(CXX) $(LDFLAGS) -o $@ $^

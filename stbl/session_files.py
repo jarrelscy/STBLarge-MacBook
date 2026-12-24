@@ -20,7 +20,7 @@ SHA_RX = re.compile(r"[0-9a-f]{64}")
 # (the Mac's ANE prefill: STBL_MAC_ANE, _DIR, _ROWS, _WOB change a state's bytes and stay in; _LIB is only where the bridge
 # library is, PREFILL_DUMP / PREFILL_VERBOSE only measure)
 NOT_STATE = ("STBL_STATE_DIR", "STBL_CACHE_RESERVE_GIB", "STBL_CACHE_HEADROOM_GIB", "STBL_CACHE_MAX_GIB", "STBL_MEM_CAP_GIB", "STBL_OFFICIAL",
-             "STBL_KV_SHARED", "STBL_MAC_ANE_LIB", "STBL_MAC_PREFILL_DUMP", "STBL_MAC_PREFILL_DUMP_STRIDE",
+             "STBL_KV_SHARED", "STBL_MAC_ANE_LIB", "STBL_MAC_ANE_HELPER", "STBL_MAC_ANE_HELPER_BIN", "STBL_MAC_PREFILL_DUMP", "STBL_MAC_PREFILL_DUMP_STRIDE",
              "STBL_MAC_POOL_RESIDENT_MS")  # the expert pool kept resident through idle time (serve's default on macOS): no value changes
 
 

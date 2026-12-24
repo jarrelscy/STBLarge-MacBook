@@ -1,6 +1,7 @@
 // The engine-facing expert store (experts.h) on top of ExpertCache (cache.h).
 #import <Metal/Metal.h>
 
+#include <mach/mach.h>
 #include "experts.h"
 
 #include <algorithm>
@@ -75,7 +76,11 @@ struct Store {
   int n_experts(int group) const { return group < cfg.layers ? cfg.experts : cfg.ds_experts; }
 };
 
-Store* open(Ctx* c, st::Model* k, const ModelCfg& cfg, int64_t cache_bytes, std::string& err) {
+namespace {
+void set_reach(Store* x);
+}
+
+Store* open(Ctx* c, st::Model* k, const ModelCfg& cfg, int64_t cache_bytes, std::string& err, int64_t tail_bytes) {
   (void)k;  // the store reads the shards' headers itself (layout.cpp) and keeps its own F_NOCACHE descriptors
   auto x = std::make_unique<Store>();
   x->ctx = c;
@@ -130,6 +135,7 @@ Store* open(Ctx* c, st::Model* k, const ModelCfg& cfg, int64_t cache_bytes, std:
   if (const char* v = getenv("STBL_MAC_POOL_BUF_SLOTS"); v && *v) per_buf = std::max<uint64_t>(3, std::min<uint64_t>(buf_slots, atoll(v)));
   cc.max_buffer_bytes = std::min<uint64_t>(cc.slots, per_buf) * kSlotBytes;
   cc.contiguous = true;
+  if (tail_bytes > 0) cc.tail_slots = (uint32_t)std::min<uint64_t>((tail_bytes + kSlotBytes - 1) / kSlotBytes, cc.slots / 2);
   cc.max_layers = x->groups;
   cc.max_experts = kExperts;
   cc.readers = 4;  // 4 x 4 MiB in flight reach the SSD's 13.7 GB/s; more only queues deeper (and delays Engram's rows)
@@ -153,10 +159,7 @@ Store* open(Ctx* c, st::Model* k, const ModelCfg& cfg, int64_t cache_bytes, std:
     // The kernels reach the other buffers through pool(): each encoder that binds it calls use_reach (core/mac_ctx.h),
     // which useResources them. (A residency set on the queues instead cost a third of the decode speed: c-hashtable
     // 21.1 against 33.1 tok/s at the 100 GiB cap, 47 s of system time against 16.)
-    NSMutableArray<id<MTLBuffer>>* o = [NSMutableArray array];
-    for (int i = 0; i < x->cache->buffer_count(); ++i)
-      if (i != x->cache->pool_buffer()) [o addObject:(__bridge id<MTLBuffer>)x->cache->metal_buffer(i)];
-    buf_reach(pool(x.get()), o);
+    set_reach(x.get());
     fprintf(stderr, "stbl: experts: %u slots (%.1f GiB) in %d buffers (GPU slot numbers up to %d)\n", cc.slots,
             (double)cc.slots * kSlotBytes / (1ull << 30), x->cache->buffer_count(), x->cache->gpu_slot((int)cc.slots - 1));
   }
@@ -309,6 +312,43 @@ int64_t borrow(Store* x, size_t bytes, id<MTLBuffer>* buf) {
   *buf = (__bridge id<MTLBuffer>)x->cache->metal_buffer((int)r.buffer);
   return (int64_t)r.offset;
 }
+
+namespace {
+// the pool's other buffers, reached through it (use_reach): those that exist
+void set_reach(Store* x) {
+  NSMutableArray<id<MTLBuffer>>* o = [NSMutableArray array];
+  for (int i = 0; i < x->cache->buffer_count(); ++i)
+    if (i != x->cache->pool_buffer() && x->cache->metal_buffer(i)) [o addObject:(__bridge id<MTLBuffer>)x->cache->metal_buffer(i)];
+  buf_reach(pool(x), o);
+}
+}  // namespace
+
+namespace {
+double footprint_gib() {
+  task_vm_info_data_t i;
+  mach_msg_type_number_t c = TASK_VM_INFO_COUNT;
+  if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&i, &c) != KERN_SUCCESS) return 0;
+  return i.phys_footprint / (double)(1ull << 30);
+}
+}  // namespace
+
+bool shed(Store* x, bool on, std::string& err) {
+  if (!x) { err = "no expert store"; return false; }
+  const double f0 = footprint_gib();
+  bool ok;
+  @autoreleasepool {
+    ok = x->cache->shed_tail(on, &err);
+    set_reach(x);
+  }
+  if (getenv("STBL_MAC_PREFILL_VERBOSE"))
+    fprintf(stderr, "stbl: experts: the cache's tail (%.1f GiB) %s: footprint %.1f -> %.1f GiB\n",
+            (double)x->cache->tail_slots() * kSlotBytes / (1ull << 30), on ? "out" : "back", f0, footprint_gib());
+  return ok;
+}
+
+bool shed_on(const Store* x) { return x && x->cache->tail_shed(); }
+
+int64_t tail_bytes(const Store* x) { return x ? (int64_t)x->cache->tail_slots() * (int64_t)kSlotBytes : 0; }
 
 std::string debug_state(const Store* x) { return x ? x->cache->debug_state() : std::string(); }
 

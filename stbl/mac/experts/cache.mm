@@ -82,17 +82,26 @@ std::unique_ptr<ExpertCache> ExpertCache::create(const CacheConfig& cfg, const E
     if ((uint64_t)c->slots_per_buf_ * kSlotBytes > dev.maxBufferLength)
       c->slots_per_buf_ = (uint32_t)(dev.maxBufferLength / kSlotBytes);
   }
+  const uint32_t tail = cfg.tail_slots > 0 && cfg.tail_slots + 2 <= cfg.slots ? cfg.tail_slots : 0;
+  const uint32_t head = cfg.slots - tail;
+  c->tail0_ = tail ? head : cfg.slots, c->tail_n_ = tail;
+  if (tail && (uint64_t)(tail + 1) * kSlotBytes > (cfg.allocate_metal ? (uint64_t)dev.maxBufferLength : UINT64_MAX)) {
+    *err = "bad cache config (tail_slots past one buffer)";
+    return nullptr;
+  }
   // contiguous with more than one buffer: one slot fewer per buffer, so each has a slot's slack to place its first slot
-  const bool contig = cfg.allocate_metal && cfg.contiguous && c->slots_per_buf_ < cfg.slots;
+  const bool contig = cfg.allocate_metal && cfg.contiguous && (c->slots_per_buf_ < head || tail > 0);
   if (contig) {
     if (c->slots_per_buf_ < 2) { *err = "bad cache config"; return nullptr; }
     c->slots_per_buf_ -= 1;
   }
-  for (uint32_t done = 0; done < cfg.slots; done += c->slots_per_buf_) {
-    uint32_t n = std::min(c->slots_per_buf_, cfg.slots - done);
+  if (c->slots_per_buf_ > head) c->slots_per_buf_ = head;
+  for (uint32_t done = 0; done < cfg.slots;) {
+    uint32_t n = done < head ? std::min(c->slots_per_buf_, head - done) : tail;
     Buf b;
     b.bytes = (uint64_t)(n + (contig ? 1 : 0)) * kSlotBytes;
     b.slots = n;
+    b.s0 = done;
     if (cfg.allocate_metal) {
       id<MTLBuffer> mb = [dev newBufferWithLength:b.bytes options:MTLResourceStorageModeShared];
       if (!mb) { *err = "MTLBuffer allocation of " + std::to_string(b.bytes) + " bytes failed"; return nullptr; }
@@ -106,6 +115,7 @@ std::unique_ptr<ExpertCache> ExpertCache::create(const CacheConfig& cfg, const E
     }
     b.gslot0 = (int64_t)done;
     c->bufs_.push_back(b);
+    done += n;
   }
   if (contig) {
     // The GPU slot numbers: the buffer at the lowest GPU address is the pool (slot g at g * kSlotBytes from its start);
@@ -171,18 +181,20 @@ ExpertCache::~ExpertCache() {
 }
 
 uint8_t* ExpertCache::slot_data(int slot) const {
-  const Buf& b = bufs_[slot / slots_per_buf_];
-  return b.base + b.first + (uint64_t)(slot % slots_per_buf_) * kSlotBytes;
+  const Buf& b = bufs_[buf_of(slot)];
+  return b.base + b.first + (uint64_t)(slot - b.s0) * kSlotBytes;
 }
 
 SlotRef ExpertCache::slot_ref(int slot) const {
-  const Buf& b = bufs_[slot / slots_per_buf_];
-  return {(uint32_t)(slot / slots_per_buf_), b.first + (uint64_t)(slot % slots_per_buf_) * kSlotBytes};
+  const int i = buf_of(slot);
+  const Buf& b = bufs_[i];
+  return {(uint32_t)i, b.first + (uint64_t)(slot - b.s0) * kSlotBytes};
 }
 
 int ExpertCache::gpu_slot(int slot) const {
   if (!contig_) return slot;
-  return (int)(bufs_[slot / slots_per_buf_].gslot0 + slot % slots_per_buf_);
+  const Buf& b = bufs_[buf_of(slot)];
+  return (int)(b.gslot0 + (slot - b.s0));
 }
 
 void ExpertCache::begin_step(int64_t position) {
@@ -664,7 +676,10 @@ void ExpertCache::hold_guesses(bool on) {
 
 int ExpertCache::free_slots() const {
   std::lock_guard<std::mutex> g(mu_);
-  return (int)(cfg_.slots - next_unused_ + free_.size());
+  int shed = 0;
+  if (tail_shed_)
+    for (uint32_t s = std::max(next_unused_, tail0_); s < cfg_.slots; ++s) shed++;
+  return (int)(cfg_.slots - next_unused_ + free_.size()) - shed;
 }
 
 int ExpertCache::warm(const int* layers, const int* experts, int n) {
@@ -754,8 +769,8 @@ int ExpertCache::borrow(int m) {
   if (borrowed_.empty()) borrowed_.assign(cfg_.slots, 0);
   for (int s0 = (int)cfg_.slots - m; s0 >= 0; --s0) {
     int bad = -1;
-    if ((uint32_t)s0 / slots_per_buf_ != (uint32_t)(s0 + m - 1) / slots_per_buf_) {  // across two buffers
-      s0 = (int)(((uint32_t)(s0 + m - 1) / slots_per_buf_) * slots_per_buf_) - m + 1;
+    if (buf_of(s0) != buf_of(s0 + m - 1)) {  // across two buffers
+      s0 = (int)bufs_[buf_of(s0 + m - 1)].s0 - m + 1;
       continue;
     }
     for (int s = s0 + m - 1; s >= s0 && bad < 0; --s)
@@ -792,6 +807,71 @@ void ExpertCache::give_back(int s0, int m) {
     borrowed_[s] = 0;
     if ((uint32_t)s < next_unused_) free_.push_back(s);
   }
+}
+
+bool ExpertCache::shed_tail(bool on, std::string* err) {
+  std::unique_lock<std::mutex> lk(mu_);
+  if (!tail_n_ || bufs_.back().host) { *err = "the expert cache has no tail buffer"; return false; }
+  if (pool_buf_ == (int)bufs_.size() - 1) { *err = "the tail buffer is the pool's (lowest on the GPU): it cannot go"; return false; }
+  if (on == tail_shed_) return true;
+  const int s0 = (int)tail0_, m = (int)tail_n_;
+  Buf& b = bufs_.back();
+  if (!on) {
+    if (!b.host) {
+      // a new buffer: its GPU address decides where its first slot goes, as at create (contiguous numbering)
+      id<MTLBuffer> pool = (__bridge id<MTLBuffer>)bufs_[pool_buf_].mtl;
+      id<MTLBuffer> mb = [pool.device newBufferWithLength:b.bytes options:MTLResourceStorageModeShared];
+      if (!mb) { *err = "MTLBuffer allocation of " + std::to_string(b.bytes) + " bytes failed"; return false; }
+      if (mb.gpuAddress < pool.gpuAddress) {
+        *err = "the tail's new buffer lies below the pool on the GPU; it stays out";
+        return false;
+      }
+      const uint64_t delta = mb.gpuAddress - pool.gpuAddress;
+      const uint64_t first = (kSlotBytes - delta % kSlotBytes) % kSlotBytes;
+      if (first % kPage || (delta + first) / kSlotBytes + b.slots > INT32_MAX) {
+        *err = "the tail's new buffer cannot be numbered with the pool's slots; it stays out";
+        return false;
+      }
+      b.first = first, b.gslot0 = (int64_t)((delta + first) / kSlotBytes);
+      b.base = (uint8_t*)mb.contents;
+      b.mtl = (void*)CFBridgingRetain(mb);
+    }
+    tail_shed_ = false;
+    lk.unlock();
+    give_back(s0, m);
+    return true;
+  }
+  if (borrowed_.empty()) borrowed_.assign(cfg_.slots, 0);
+  for (int s = s0; s < s0 + m; ++s) {
+    if (borrowed_[s]) { *err = "a tail slot is borrowed"; return false; }
+    if (slots_[s].pins > 0) { *err = "a tail slot is pinned"; return false; }
+    if (slots_[s].guess) drop_guess_locked(s);  // a reading guess: abandoned, freed when its pieces in flight land
+  }
+  // demand reads into the tail (none between forwards) and abandoned guesses' pieces in flight: wait for them to land
+  for (;;) {
+    bool reading = false;
+    for (int s = s0; s < s0 + m && !reading; ++s) reading = slots_[s].st == St::Reading;
+    if (!reading) break;
+    cv_done_.wait(lk);
+  }
+  for (int s = s0; s < s0 + m; ++s) {
+    Slot& x = slots_[s];
+    if (x.pins > 0) { *err = "a tail slot is pinned"; return false; }
+    if (x.key >= 0) {
+      if (where_[x.key] == s) where_[x.key] = -1;
+      if (cfg_.device_table && cfg_.device_table[x.key] == gpu_slot(s)) cfg_.device_table[x.key] = -1;
+    }
+    x.key = -1;
+    x.st = St::Free;
+    borrowed_[s] = 1;
+  }
+  free_.erase(std::remove_if(free_.begin(), free_.end(), [&](int s) { return s >= s0 && s < s0 + m; }), free_.end());
+  // the buffer goes (its memory back to the system once the GPU is done with it and nothing else holds it: the store
+  // takes it out of the pool's reach); purgeable-empty did not free anything (tests/mac/ane/test_purge.mm)
+  if (b.mtl) CFRelease(b.mtl);
+  b.mtl = nullptr, b.base = nullptr;
+  tail_shed_ = true;
+  return true;
 }
 
 bool ExpertCache::cached(int layer, int expert) const {
