@@ -35,7 +35,8 @@ chart.
 - Prefill of the two long prompts is 284 and 293 tokens per second, against the Spark's 277. The prompt pass runs
   layer by layer, so each layer's experts are read from the SSD once per prompt, and the next layer's are read while
   this one computes. Its attention runs 128 rows per call, with each row's sums in the same order as at one row.
-- With the opt-in ANE prefill (`STBL_MAC_ANE=1`, below) the same prompts prefill at 381 to 401 tokens per second.
+- With the opt-in ANE prefill (`STBL_MAC_ANE=1`, below) the same prompts prefill at 381 to 401 tokens per second on
+  a quiet machine.
 - What limits decode is reading routed experts from the SSD. The expert cache is 75.6 GiB under the 90 GiB cap and
   85.6 GiB under the 100 GiB cap, against about 104 GiB on the Spark.
 - Under the 100 GiB cap the cache takes two Metal buffers, since one is at most 80.6 GiB on this GPU
@@ -45,11 +46,25 @@ chart.
 ## ANE prefill (opt-in)
 
 `STBL_MAC_ANE=1` runs the prefill's attention projections and the shared expert on the Neural Engine, through Core AI
-(macOS 27), while the GPU runs the rest. The two overlap. On the two long prompts it prefills about 38% faster and
-uses about 33% less chip energy per prompt token. Decode does not use the ANE. The activations are FP16 on the ANE, so
-the output differs from the default path's. It is off by default, and without it the engine is bit-identical to the
-default path. The ANE models are converted once with `scripts/ane/convert_dsv41.py` (about 12 GB) and count against the
-memory cap. See [ane.md](ane.md).
+(macOS 27), while the GPU runs the rest. The two overlap. Decode does not use the ANE. The activations are FP16 on the
+ANE, so the output differs from the default path's. It is off by default, and without it the engine is bit-identical
+to the default path. The ANE models are converted once with `scripts/ane/convert_dsv41.py` (about 12 GB).
+
+Prompts of 4,096 tokens or more start a helper process (`stbl_ane_helper`, built by `make -C stbl/mac`) that holds the
+ANE models. While it runs, the last 15.1 GiB of the expert cache is given back to make room for it. The helper exits
+before decode, so decode keeps the full cache. Shorter prompts never start it. `STBL_MAC_ANE_MIN` sets the prompt
+length, and `STBL_MAC_ANE_HELPER=0` loads the models in the engine's own process instead.
+
+Prefill on Long document 1 (15,834 tokens), 90 GiB cap, single runs with other apps open:
+
+| | ANE off | ANE on |
+|---|---:|---:|
+| `scripts/bench_suite.py` | 260 tok/s | 320-344 tok/s |
+| `stblarge serve` | 174-191 tok/s | 338 tok/s |
+
+Decode after the prompt is about the same either way, since the cache is the same size (serve: 14.4 tok/s off, 15.7
+on). On a quiet machine prefill went from 285-289 to 389-401 tok/s, and chip energy per prompt token from 0.21 to about
+0.14 J. See [ane.md](ane.md).
 
 ## Quality
 
@@ -75,6 +90,12 @@ memory cap. See [ane.md](ane.md).
   reached, the local disk is used as before. The password is read from `--kv-shared-pass-file`. Keys expire after 7
   days. The namespace holds the served model name and a hash of the engine sources, its switches and a sample of the
   weights, so two different checkpoints never share states. See `stbl/kv_shared.py`.
+- On macOS `stblarge serve` keeps no `--mode agent` reserve by default. The memory cap already leaves the rest of the
+  machine free, so the reserve only shrank the expert cache: 62.4 GiB before, 73.2 GiB now. `--reserve GIB` or
+  `--mode agent` gives the old behaviour. Other systems keep the 15 GiB default.
+- Serve also keeps the expert pool resident through idle time on macOS (`STBL_MAC_POOL_RESIDENT_MS=100`), so the
+  first request after a pause starts faster (time to first token 1.94 to 1.34 s after 3 s idle). It does not change
+  any output. See [decode-small.md](decode-small.md).
 - `/v1/stbl/stats` includes `engine_idle`: what the engine holds between requests (pinned cache slots, reads in
   flight, store leases, Engram tickets, a draft round open, a half-written sequence, and the position).
 
@@ -140,7 +161,9 @@ Engram's small parts. Everything left under the cap is the expert cache.
 - `--mem-cap GIB` (`stblarge run`, `stblarge serve`, `stbl/run.py`; or `STBL_MEM_CAP_GIB`) bounds the engine's whole
   footprint. The default is **90 GiB**, which leaves room for macOS and a few apps. The CUDA engine does not read it.
 - `--mem-cap 100` is about 7% faster on average when little else is open (24.1 against 22.5 tokens per second).
-- `--reserve`, `--headroom` and `--cache-max-gib` still work.
+- `--reserve`, `--headroom` and `--cache-max-gib` still work. On macOS, serve's `--reserve` defaults to 0.
+- `scripts/ane/serve_mem.py` starts serve, sends one long prompt and a short chat, and prints each turn's rates,
+  memory lines, footprint and chip power.
 - Nothing else large can run at the same time.
 
 ## Benchmark
