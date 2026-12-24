@@ -38,7 +38,10 @@ struct ModelCfg {
     // quantization_config
     std::string quant, scale_fmt, expert_dtype;
     int block_rows = 0, block_cols = 0;
-    bool vision = false;  // a vision_config is there (the Mac engine does not run it)
+    bool vision = false;  // a vision_config is there (the vision tower: stbl/mac/vision, docs/mac/engine.md "Images")
+    // vision_config (defaults: DeepSeek-V4.1-Flash's)
+    int vis_layers = 32, vis_dim = 1024, vis_heads = 16, vis_inter = 2816, vis_patch = 14, vis_down = 3, vis_max_tokens = 1024;
+    float vis_theta = 10000.f;
 };
 
 // Parses dir/config.json; false with err on a missing file, another model_type or a missing key the engine needs.

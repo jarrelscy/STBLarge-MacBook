@@ -25,7 +25,7 @@ BUILD := $(STBL)/build/mac
 
 # every module the engine calls; engine is always in. core has no stub: while stbl/mac/core/module.mk is missing, its shared
 # copy (CORE_SHARED: mac_ctx.mm, safetensors.cpp, published by the core module) is built in instead.
-MODULES := linear experts attn block engram dspark prefill
+MODULES := linear experts attn block engram dspark prefill vision
 PRESENT := $(foreach m,$(MODULES),$(if $(wildcard $(MAC)/$(m)/module.mk),$(m)))
 STUBS := $(filter-out $(PRESENT),$(MODULES))
 # (core's sources in the tree without a module.mk of its own: those, as its shared copy would be)

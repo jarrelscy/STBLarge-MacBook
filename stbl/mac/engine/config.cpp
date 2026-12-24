@@ -241,6 +241,13 @@ bool read_config(const std::string &dir, ModelCfg &c, std::string &err) {
     c.bos = top.i("bos_token_id", 0), c.eos = top.i("eos_token_id", 1), c.pad = top.i("pad_token_id", 2);
     c.image_token = top.i("image_token_id", -1);
     c.vision = root.get("vision_config") != nullptr;
+    if (c.vision) {
+        Need v{root.get("vision_config"), "vision_config.", {}};
+        c.vis_layers = v.i("num_hidden_layers", c.vis_layers), c.vis_dim = v.i("hidden_size", c.vis_dim);
+        c.vis_heads = v.i("num_attention_heads", c.vis_heads), c.vis_inter = v.i("intermediate_size", c.vis_inter);
+        c.vis_patch = v.i("patch_size", c.vis_patch), c.vis_down = v.i("downsample_ratio", c.vis_down);
+        c.vis_max_tokens = v.i("max_image_tokens", c.vis_max_tokens), c.vis_theta = (float)v.num("rope_theta", c.vis_theta);
+    }
     Need q{root.get("quantization_config"), "quantization_config.", {}};
     if (q.o) {
         c.quant = q.str("quant_method", ""), c.scale_fmt = q.str("scale_fmt", ""), c.expert_dtype = q.str("expert_dtype", "");

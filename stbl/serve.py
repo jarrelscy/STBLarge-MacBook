@@ -1219,6 +1219,8 @@ class Engine:
         self.switch_to(sess)
         if not prefix or len(prefix) < self.prefix_min or len(ids) <= len(prefix) or ids[:len(prefix)] != prefix:
             return ids, None
+        if getattr(getattr(self.vis, "cfg", None), "image_token_id", None) in prefix:  # a snapshot is keyed by its ids alone (locally and in
+            return ids, None  # --kv-shared): one picture's placeholders are another's of its size, so no prefix with an image
         key = hashlib.sha256(np.asarray(prefix, np.int64).tobytes() + self.lib_md5.encode()  # a state belongs to its build,
                              + os.path.abspath(self.ckpt_path).encode()  # checkpoint (one of a model's several),
                              + self.fp.encode()).hexdigest()[:32]  # its weights and the engine switches
