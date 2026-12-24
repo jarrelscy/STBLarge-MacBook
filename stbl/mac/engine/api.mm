@@ -262,11 +262,16 @@ void seq_forward(stbl_model *m, F run) {
 template <class F>
 int guarded(stbl_model *m, int on_error, F f) {
     if (!m) return on_error;
-    try {
-        return f();
-    } catch (const std::exception &e) {
-        m->err = e.what();
-        return on_error;
+    // the caller's thread (Python's) has no autorelease pool: without one, every autoreleased object of the call (the
+    // drafter's command buffers, which retain what they use, the expert pool's buffers included) stayed for good, and
+    // the expert cache's tail could not go back to the system for the ANE helper (prefill::ane_release)
+    @autoreleasepool {
+        try {
+            return f();
+        } catch (const std::exception &e) {
+            m->err = e.what();
+            return on_error;
+        }
     }
 }
 
@@ -299,18 +304,20 @@ extern "C" {
 
 stbl_model *stbl_open(const char *path, int ctx, int expert_slots, char *err, int errlen) {
     auto *m = new stbl_model();
-    try {
-        load(m, path, ctx, expert_slots);
-        return m;
-    } catch (const std::exception &e) {
-        if (err && errlen > 0) snprintf(err, errlen, "%s", e.what());
-        fprintf(stderr, "stbl: open failed (%s)\n", e.what());
+    @autoreleasepool {  // as guarded: the load's autoreleased objects go with it
         try {
-            free_all(m);
-        } catch (...) {
+            load(m, path, ctx, expert_slots);
+            return m;
+        } catch (const std::exception &e) {
+            if (err && errlen > 0) snprintf(err, errlen, "%s", e.what());
+            fprintf(stderr, "stbl: open failed (%s)\n", e.what());
+            try {
+                free_all(m);
+            } catch (...) {
+            }
+            delete m;
+            return nullptr;
         }
-        delete m;
-        return nullptr;
     }
 }
 

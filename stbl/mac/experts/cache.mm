@@ -868,7 +868,10 @@ bool ExpertCache::shed_tail(bool on, std::string* err) {
   free_.erase(std::remove_if(free_.begin(), free_.end(), [&](int s) { return s >= s0 && s < s0 + m; }), free_.end());
   // the buffer goes (its memory back to the system once the GPU is done with it and nothing else holds it: the store
   // takes it out of the pool's reach); purgeable-empty did not free anything (tests/mac/ane/test_purge.mm)
-  if (b.mtl) CFRelease(b.mtl);
+  if (b.mtl) {
+    if (getenv("STBL_MAC_PREFILL_VERBOSE")) fprintf(stderr, "stbl: experts: the tail's buffer: %ld references before its release\n", (long)CFGetRetainCount(b.mtl));
+    CFRelease(b.mtl);
+  }
   b.mtl = nullptr, b.base = nullptr;
   tail_shed_ = true;
   return true;

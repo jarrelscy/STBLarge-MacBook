@@ -386,7 +386,9 @@ void dispatch_groups(id<MTLComputeCommandEncoder> e, id<MTLComputePipelineState>
 
 static char kReach;
 void buf_reach(id<MTLBuffer> b, NSArray<id<MTLBuffer>> *others) {
-    objc_setAssociatedObject(b, &kReach, others, OBJC_ASSOCIATION_RETAIN);
+    // non-atomic: its getter returns the array without retaining and autoreleasing it (the engine threads have no
+    // autorelease pool, so each use_reach kept the array, and the buffers in it, alive for good)
+    objc_setAssociatedObject(b, &kReach, others, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 void use_reach(id<MTLComputeCommandEncoder> e, id<MTLBuffer> b) {
     if (!b) return;
