@@ -153,10 +153,38 @@ stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1214            # chat in the termi
 stblarge serve deepseek-ai/DeepSeek-V4.1-Flash-1214          # HTTP API on port 8008
 ```
 
+## Images
+
+`stblarge serve` takes images on macOS as it does on CUDA: OpenAI `image_url` parts (base64 `data:` URLs), through the
+same `stbl/models/deepseek_v41/vision_serve.py` and `vision_pre.py`. The vision tower
+(`stbl/mac/vision`) runs on the GPU. It is loaded on the first image request, in about 0.25 s.
+
+- **Speed.** Encoding takes 0.08 s for a 512 x 512 photo (184 image tokens), 0.44 s for a 1000 x 1000 screenshot (602)
+  and 0.95 s for a 1636 x 1578 chart (962, near the 1,024-token limit). The image's tokens are then part of the prompt
+  pass. Right after a start, with a cold expert cache, these short prompts took 4.9 s (194 tokens) to 15.5 s (1,005
+  tokens, the tower's first load and the encode included): the SSD reads of short prompts, as for text. A follow-up
+  turn about the same image resumes the conversation (21 new tokens, 1.0 s) and does not encode it again.
+- **Memory.** The tower's weights take 0.90 GiB. They are counted at load whether an image comes or not, so the expert
+  cache is 0.90 GiB smaller and the 90 GiB cap holds. Encoding one image also takes up to 0.54 GiB for a moment, out of the
+  headroom. `STBL_VISION=0` turns images off and gives the 0.90 GiB back to the cache.
+- **Quality.** The tower's output is within the reference's own rounding spread (engine.md, section 8b). In serve, with
+  temperature 0, the answers on four test images were right:
+  - Chart: "The model with the highest decode speed is Qwen4-35B-A3B (official BF16 weights) at 75.7 tok/s.
+    DeepSeek-V4.1-Flash-1214 shows a prefill speed of 277 tok/s."
+  - Photo of a macaw: "This close-up image features the profile of a vibrant red macaw, highlighting its textured white
+    facial patch and pale yellow eye. ..."
+  - A printed notice: the street, the date, the times and the phone number, and the full text, word for word.
+  - A to-do app screenshot: "a task management / to-do list application"; it listed the three tasks still open.
+- A prefix snapshot never holds an image, locally or in `--kv-shared`. Snapshots are keyed by token ids, and two images
+  of the same size have the same placeholder ids. Conversations with images resume through their sessions, which
+  compare the images too.
+- `tests/mac/vision/check_tower.py` checks the tower alone against a NumPy reference.
+
 ## Memory
 
 The engine keeps about 18 GiB of weights resident: attention, shared experts, the head, the DSpark drafter and
-Engram's small parts. Everything left under the cap is the expert cache.
+Engram's small parts. The vision tower's 0.90 GiB is counted too (see Images). Everything left under the cap is the
+expert cache.
 
 - `--mem-cap GIB` (`stblarge run`, `stblarge serve`, `stbl/run.py`; or `STBL_MEM_CAP_GIB`) bounds the engine's whole
   footprint. The default is **90 GiB**, which leaves room for macOS and a few apps. The CUDA engine does not read it.
@@ -200,7 +228,8 @@ Several module tests also check the kernels on the checkpoint's own tensors, rea
 | `stbl/mac/block/` | mHC, router, shared expert, embedding, screened output head |
 | `stbl/mac/engram/` | Engram on layers 1 and 14, rows read from the SSD |
 | `stbl/mac/dspark/` | The DSpark drafter and the draft-and-verify protocol |
-| `stbl/mac/prefill/` | The layer-wise prompt pass |
+| `stbl/mac/prefill/` | The layer-wise prompt pass, and the image positions of a prompt |
+| `stbl/mac/vision/` | The vision tower (ViT and Aligner) for images |
 | `stbl/mac/ane/`, `scripts/ane/` | The opt-in ANE prefill: the Core AI bridge and the model converter |
 | `stbl/mac/engine/` | The step, the stall-time guess of the next layer's experts, and the C interface |
 | `ref/mac/` | The official implementation on the CPU, golden data, comparisons |

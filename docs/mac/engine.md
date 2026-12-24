@@ -56,7 +56,7 @@ Required means the path fails without it. R: `stblarge run` / `serve`; P: `run.p
 | `stbl_timing`, `stbl_prefetch`, `stbl_lookahead`, `stbl_dsguess`, `stbl_draft_alt` | P | diagnostics behind switches | timing: host seconds (forward, routing waits, read waits); the rest zeros / -1 |
 | `stbl_io_bytes`, `stbl_read_wait`, `stbl_blocking`, `stbl_pf_disposition`, `stbl_guess_stats`, `stbl_head_screen_stats`, `stbl_leaf_stats`, `stbl_bw_state` | B | always-on counters in the bench JSON | zeros with the counts stbl.h gives (8, layers, 3, 10, 209, 9, 0, -1); to be filled from experts' counters later |
 | `stbl_memguard_poll`, `stbl_mem_lendable/borrow/return/poll` | (serve images) | the cache lending memory | -1 / 0 (not on the Mac) |
-| `stbl_dsv_has_vision`, `stbl_dsv_encode`, `stbl_dsv_prefill` | R (images only) | the vision tower | 0 / -1; `stbl_dsv_prefill` with no image is `stbl_prefill` |
+| `stbl_dsv_has_vision`, `stbl_dsv_encode`, `stbl_dsv_prefill` | R (images only) | the vision tower | implemented (section 8b): the tower in `stbl/mac/vision`, loaded on the first image; the image positions in `prefill::run`; `stbl_dsv_prefill` with no image is `stbl_prefill` |
 | `stbl_conc_*` (13) | serve `--parallel`, conc.py | batched sequence slots | `stbl_conc_open` returns NULL with the reason; the rest -1 |
 | `stbl_block_test`, `stbl_last_route`, `stbl_leaf_test`, `stbl_slot_pools`, `stbl_prefill_fast`, `stbl_cluster_*` | tests, tools | | -1 / 0 / mode 0 only; `stbl_last_route` from the last layer's `Route` |
 
@@ -202,6 +202,7 @@ The user's decision: the engine's whole footprint is capped at **90 GiB by defau
 
 ```
 fixed   = block + attn weights + attn caches(ctx) + Engram (weights, row cache) + drafter + activations
+        + the vision tower's weights (0.90 GiB, whether loaded yet or not; STBL_VISION=0: none)
 head    = STBL_CACHE_HEADROOM_GIB (default 4 GiB + 4 KiB x ctx, as on CUDA; run.py --reserve adds to it)
         + STBL_CACHE_RESERVE_GIB  (serve's sessions; stblarge run's chat sets 2)
 cache   = min(STBL_MEM_CAP_GIB (default 90) - fixed - head,
@@ -384,6 +385,8 @@ position, 6; 0 off), `STBL_MAC_SPEC_LAZY` (1: the guess is committed only if the
 GPU reaches it, else dropped; see below), `STBL_MAC_PROF_OVERLAP` (1: a profile of the stalled layers' reads and
 guesses, printed at exit; it polls, so it slows the run), `STBL_MAC_GUESS_STATS` (1: per guess source, at exit: guesses
 routed or not, and what of each was read when its layer resolved; and per index in the guess list),
+`STBL_VISION` (unset: the vision tower loaded on the first image; 1: at `stbl_open`; 0: off, its memory back to the
+expert cache), `STBL_VISION_VERBOSE` (1: one line per encoded image with its time),
 `STBL_MAC_GUESS_LOG` (a path: every guess list, "<forward> <group> <source> <ids>", source 1 the router guess, 2 the
 stall-time guess; read with `STBL_MAC_ROUTE_LOG` for offline study).
 
@@ -456,6 +459,56 @@ What serve.py does with it. It relies on the four "yes" rows and on nothing else
 
 Nothing in serve.py compares states or logits across different cuts; the comments that say "bit for bit" name the CUDA
 engine's contract and now say so.
+
+## 8b. Images (the vision tower)
+
+What the CUDA engine does (`models/deepseek_v41/vision_cuda.cu`, `vision_api.cu`, `core/prefill_pass.cu prefill_vl`) and
+the Mac does the same way:
+
+- `stbl_dsv_encode(patches, n_h, n_w, types, n_span, out)`: `vision_pre.py`'s patches (FP32 [n_h n_w][588]) through the
+  ViT (patch embedding, 32 blocks of RMSNorm, QKV with 2D RoPE, bidirectional attention over the image, output, RMSNorm,
+  SwiGLU), the final RMSNorm, the Aligner (3 x 3 unfold, w1, exact GELU, w2), then the span [n_span][5120] BF16 from the
+  token types: `image_start`, the aligned rows in order with `image_newline` after each grid row, `image_end`. Every
+  BF16 rounding of `vision_cuda.cu` is kept (each biased product rounded once after its FP32 bias add, the residual
+  adds, RMSNorm's output, RoPE's outputs, SwiGLU's silu and product, the attention's `bf16(p) . V` over the FP32 sum).
+- `stbl_dsv_prefill(tokens, n, img_embeds, img_pos, n_img, logits)`: as `stbl_prefill`, except that each image position
+  takes its embedding row instead of its token's, routes with the layer's `ffn.gate.bias_vl` instead of its bias, and
+  takes no part in Engram (no rows read, the gate skipped, `kDead` in the history, so no n-gram reaches across an
+  image). With `n_img == 0` it is `stbl_prefill` itself. With images it always takes the layer-wise pass, whatever n
+  (the forwards of 8 take no image positions). The positions and layout are serve's (`vision_serve.py`): one
+  placeholder id per span position, the spans fed in order, chunked or resumed as on CUDA.
+- `stbl_dsv_has_vision`: 1 when `config.json` has `vision_config`, every tower tensor and every layer's
+  `ffn.gate.bias_vl` are in the checkpoint, the prefill module is in, and `STBL_VISION` is not 0.
+
+The Mac's tower (`stbl/mac/vision`): the products (patch embedding padded from 588 to 640 inputs, QKV, output, w1, w2,
+the Aligner's two) are the prefill module's `pf_gemm` on BF16 x BF16 (the matrix units, FP32 sums); `vision.metal` has
+the element-wise steps and the attention: 64 queries of one head a threadgroup, key tiles of 64, both products on
+`matmul2d`, FlashAttention-2's running max and rescale in threadgroup memory. One command buffer per 8 blocks. The
+weights are copied from the checkpoint into Metal buffers on the first image (0.1 to 0.25 s from the page cache); the
+encode's scratch (at most 0.54 GiB, an image of 1,024 tokens) is allocated per image and freed after it.
+
+Encode time (M5 Max, `tests/mac/vision`, best of 3; in serve the same within 5%):
+
+| image | ViT patches | span tokens | encode |
+|---|---|---|---|
+| photo 512 x 512 | 39 x 39 | 184 | 0.08 s |
+| text 900 x 500 | 36 x 65 | 278 | 0.14 s |
+| screenshot 1000 x 1000 | 72 x 72 | 602 | 0.44 s |
+| chart 1636 x 1578 | 90 x 93 | 962 | 0.95 s |
+
+Memory: the weights are 925.8 MiB (BF16 as stored, the norms in FP32). They count in the fixed memory from `stbl_open`
+on (section 3), so the expert cache is 0.90 GiB smaller whether or not an image comes, and loading the tower never takes
+the engine past the cap; `STBL_VISION=0` gives the slots back. The encode's scratch is transient and comes out of the
+headroom, as the prompt pass's does. Serve measured (cap 90 GiB, ctx default): footprint 83 GB before the first image,
+85 GB (peak 85) after four.
+
+Correctness (`tests/mac/vision/check_tower.py`): the Mac's spans against a NumPy reference of `vision_cuda.cu`'s
+arithmetic on the four images above. Relative error mean |d| / mean |ref| 1.2% (photo), 1.5% (text, chart), 2.7%
+(screenshot); max |d| / max |ref| 0.9% to 12%. That is the reference's own spread: the same reference with its products
+summed in FP64 instead of FP32 differs from itself by 1.1% (photo) and 2.1% (screenshot), with the same worst rows (a
+few spans' rows whose residual stream carries the ViT's large outlier values, where BF16 rounding after a different sum
+order carries through 32 blocks). End to end through serve, the answers read the chart's numbers, the notice's text,
+the screenshot's tasks and describe the photo correctly (docs/mac/README.md, "Images").
 
 ## 9. Tests
 
