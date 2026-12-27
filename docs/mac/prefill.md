@@ -398,7 +398,9 @@ experts 8.3 s; the host's encoding about 1.5 s, the GPU idle meanwhile.
 - `STBL_MAC_PREFILL_STAGED` (default on): the mHC fronts of the attention half for all the pass's rows before its
   attention calls, and the FFN half's hc_post / mHC front / routers, as one stage of every 16-row chunk per concurrent
   encoder step (`blk_hc_front` / `blk_router` take a stage). Fronts and routers 2.6 -> 1.5 s.
-- lbv2-66f39aa7 (15,834): 471 -> 509-527 tok/s; tau-airline-113 (3,823, experts read from the SSD): no change (209).
+- lbv2-66f39aa7 (15,834), six base / new pairs back to back (ABBA): GPU dense 19.2 -> 18.0 s, 485 -> 498 tok/s mean (runs
+  of one library vary by 5% between runs); tau-airline-113 (3,823, experts read from the SSD): GPU dense 4.79 -> 4.40 s,
+  209.5 -> 210.2 tok/s.
 
 Tried, bit for bit, not kept:
 - Committing the experts' command buffer and encoding the next pass's dense one before waiting for it (the host's
