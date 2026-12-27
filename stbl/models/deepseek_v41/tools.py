@@ -2,7 +2,8 @@
 (encoding.parse_message_from_completion_text).
 
 stream_calls reads the calls of a growing completion by the parser's own rules (parse_tool_calls: its tags, its two patterns,
-">\\n" between tags), a call once the tag after its name has begun, a parameter once its closing tag has. The parser gives a
+">\\n" between tags), a call once the tag after its name has begun, a parameter once its closing tag has, and a string
+parameter's value as it is written (its JSON so far, without the closing quote, is the start of its JSON once whole). The parser gives a
 call's arguments as text: each parameter "key": value, a string one as JSON, another as the model wrote it; serve streams them
 as JSON, so a parameter is streamed only while its JSON is that text (else the rest comes with the final message), and a
 completion the parser would refuse (a duplicate parameter, a malformed tag) streams nothing more.
@@ -79,7 +80,8 @@ class Tools:
         return self.E.parse_message_from_completion_text(text, (thinking_mode or "chat").partition(":")[0])
 
     def stream_calls(self, text, tools=None):
-        """[{"name", "params": [(key, value)], "closed"}] of a growing completion (after its thinking, when closed)."""
+        """[{"name", "params": [(key, value)], "closed"}] of a growing completion (after its thinking, when closed); the last
+        call's "open": (key, its value so far) while a string parameter of it is being written."""
         E = self.E
         if not all(hasattr(E, n) for n in ("tool_call_tag_name", "tool_parameter_tag_name", "_split_tool_name")):
             return None
@@ -113,7 +115,12 @@ class Tools:
             at = k + len(tag)
             while tag == par_o:
                 q = text.find(par_c, at)
-                if q < 0:
+                if q < 0:  # a parameter still being written: a string one's value so far (less what may be its closing tag)
+                    head = re.match(r' name="([^"]*)" string="true">', text[at:])
+                    if head and head.group(1) not in dict(call["params"]):
+                        v, end = text[at + head.end():], "<" + par_c
+                        v = next((v[:-n] for n in range(min(len(end) - 1, len(v)), 0, -1) if v.endswith(end[:n])), v)
+                        call["open"] = (head.group(1), v.rstrip("\ufffd"))
                     return calls
                 kv = re.findall(r'^ name="(.*?)" string="(true|false)">(.*?)<$', text[at:q], flags=re.DOTALL)
                 if len(kv) != 1 or kv[0][0] in dict(call["params"]):

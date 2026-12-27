@@ -241,8 +241,10 @@ def targets(calls):
     """serve.Streamer.tool_deltas's text of each call so far."""
     out = []
     for c in calls or []:
-        items = ", ".join(f"{json.dumps(k, ensure_ascii=False)}: {json.dumps(v, ensure_ascii=False)}" for k, v in c["params"])
-        out.append((c["name"], ("{" + items if c["params"] else "") + ("}" if c["closed"] and c["params"] else "{}" if c["closed"] else "")))
+        items = [f"{json.dumps(k, ensure_ascii=False)}: {json.dumps(v, ensure_ascii=False)}" for k, v in c["params"]]
+        if c.get("open"):
+            items.append(f"{json.dumps(c['open'][0], ensure_ascii=False)}: {json.dumps(c['open'][1], ensure_ascii=False)[:-1]}")
+        out.append((c["name"], ("{" + ", ".join(items) if items else "") + ("}" if c["closed"] and items else "{}" if c["closed"] else "")))
     return out
 
 
@@ -351,6 +353,7 @@ def check_serve():
         check_marks(d)
         check_streamer(d)
         check_control_tokens(d)
+        check_anthropic_stream(d)
 
 
 class Earlier:
@@ -508,6 +511,64 @@ def check_control_tokens(d):
     finally:
         e.E.decode = keep
     caught("control.text_search_phantom_call", bool(m5["tool_calls"]), f"{len(m5['tool_calls'])} calls from the spelled-out block")
+
+
+def check_anthropic_stream(d):
+    """/v1/messages streamed: each tool call a tool_use block opened at its name, its arguments input_json_delta events as they are
+    written (a string parameter piece by piece), joined the call's input; the text before it closed first."""
+    import serve
+    e = T.make_engine(d)
+    tok = T.FakeTok()
+    body = 'print("hi")\nif x < 2:\n    y = "</p>"  # a\tb\n'  # (ASCII: what the stand-in model draws from)
+    text = completion("chat", a("Let me write it.", None, [("write", {"path": "a.py", "content": body}), ("get_weather", {"city": "Rome", "days": 2})]))
+    ids = tok.encode(text)
+    atools = [{"name": "write", "description": "write a file", "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}},
+              {"name": "get_weather", "description": "the weather", "input_schema": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}}}]
+    req = {"model": "m", "messages": [u("write a.py, then the weather in Rome")], "max_tokens": 400, "tools": atools}
+
+    def run_stream(extra=None):
+        e.model.script = ids
+        h = T.Http(e)
+        try:
+            c, raw = h.post("/v1/messages", {**req, "stream": True, **(extra or {})}, raw=True)
+            c2, full = h.post("/v1/messages", {**req, **(extra or {})})
+        finally:
+            h.close()
+            e.model.script = None
+        evs = T.sse_events(raw)
+        blocks, open_ = [], None
+        for n, ev in evs:
+            if n == "content_block_start":
+                blocks.append({"type": ev["content_block"]["type"], "start": ev["content_block"], "deltas": [], "stopped": False})
+                open_ = ev["index"]
+            elif n == "content_block_delta":
+                blocks[ev["index"]]["deltas"].append(ev["delta"])
+            elif n == "content_block_stop":
+                blocks[ev["index"]]["stopped"] = True
+        return c, evs, blocks, full
+    c, evs, blocks, full = run_stream()
+    tus = [b for b in blocks if b["type"] == "tool_use"]
+    inputs = [json.loads("".join(x["partial_json"] for x in b["deltas"])) for b in tus]
+    want = [x["input"] for x in full["content"] if x["type"] == "tool_use"]
+    order = [b["type"] for b in blocks]
+    stop = next((ev["delta"]["stop_reason"] for n, ev in evs if n == "message_delta"), None)
+    say("anthropic.stream_tool_use", c == 200 and order == ["text", "tool_use", "tool_use"] and all(b["stopped"] for b in blocks)
+        and inputs == want == [{"path": "a.py", "content": body}, {"city": "Rome", "days": 2}] and stop == "tool_use"
+        and [b["start"]["name"] for b in tus] == ["write", "get_weather"] and all(b["start"]["input"] == {} for b in tus)
+        and len({b["start"]["id"] for b in tus}) == 2,
+        f"blocks {order}, inputs joined = the message's {inputs == want}, stop_reason {stop}")
+    n_write = len(tus[0]["deltas"]) if tus else 0
+    say("anthropic.stream_arguments_as_written", n_write >= 5, f"{n_write} input_json_delta events for the write call's arguments")
+    c, evs, blocks, _ = run_stream({"tool_choice": {"type": "auto", "disable_parallel_tool_use": True}})
+    say("anthropic.stream_one_call", [b["type"] for b in blocks] == ["text", "tool_use"], f"{[b['type'] for b in blocks]}")
+    keep = serve.Streamer.tool_deltas
+    serve.Streamer.tool_deltas = lambda self, out: []  # counter-example: the calls only at the end, each in one piece
+    try:
+        c, evs, blocks, _ = run_stream()
+    finally:
+        serve.Streamer.tool_deltas = keep
+    n_old = len([b for b in blocks if b["type"] == "tool_use"][0]["deltas"]) if blocks else 0
+    caught("anthropic.calls_at_the_end", n_old < 5, f"{n_old} delta for the write call")
 
 
 def main():

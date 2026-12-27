@@ -2581,12 +2581,15 @@ class Streamer:
 
     def tool_deltas(self, out):
         """Tool call deltas of a growing completion: a call's header once its name is complete, each parameter once its
-        value is ("{" or ", " then "key": value as JSON), the "}" once the call is closed."""
+        value is ("{" or ", " then "key": value as JSON; a string one piece by piece as it is written), the "}" once the call
+        is closed."""
         sc = self.eng.E.stream_calls(completion_text(self.eng, out), self.tools) if self.calls else None
         res = []
         for i, c in enumerate(sc or []):
-            items = ", ".join(f"{json.dumps(k, ensure_ascii=False)}: {json.dumps(v, ensure_ascii=False)}" for k, v in c["params"])
-            target = ("{" + items if c["params"] else "") + ("}" if c["closed"] and c["params"] else "{}" if c["closed"] else "")
+            items = [f"{json.dumps(k, ensure_ascii=False)}: {json.dumps(v, ensure_ascii=False)}" for k, v in c["params"]]
+            if c.get("open"):  # a string parameter being written: its value so far, the closing quote not yet
+                items.append(f"{json.dumps(c['open'][0], ensure_ascii=False)}: {json.dumps(c['open'][1], ensure_ascii=False)[:-1]}")
+            target = ("{" + ", ".join(items) if items else "") + ("}" if c["closed"] and items else "{}" if c["closed"] else "")
             res += self._call_delta(i, shown_text(self.eng, c["name"]), shown_text(self.eng, target))
         return res
 
@@ -3287,13 +3290,31 @@ class Handler(BaseHTTPRequestHandler):
         forced = gen_opts.forced_tools(tools, creq.get("tool_choice"), creq.get("parallel_tool_calls", True))
         mid = f"msg_{uuid.uuid4().hex[:24]}"
         head = {"id": mid, "type": "message", "role": "assistant", "model": MODEL}
-        emit, cur = None, [None, -1]  # the open content block: type, index
+        emit, cur = None, [None, -1, None]  # the open content block: type, index, (a tool_use block) its call's index
         kinds = {"reasoning_content": ("thinking", "thinking_delta", "thinking"), "content": ("text", "text_delta", "text")}
+        one = opts.get("parallel_tool_calls") is False  # disable_parallel_tool_use: the first call only
 
         def close():
             if cur[0] is not None:
                 self.event("content_block_stop", {"type": "content_block_stop", "index": cur[1]})
                 cur[0] = None
+
+        def tool_events(deltas):
+            """Streamer tool deltas as tool_use blocks: a call's header opens its block (input {}), its argument pieces are
+            input_json_delta events in it (they join to the arguments' JSON), the next call or the end closes it."""
+            for tc in deltas:
+                i = tc["index"]
+                if one and i > 0:
+                    continue
+                if "id" in tc:
+                    close()
+                    cur[0], cur[1], cur[2] = "tool_use", cur[1] + 1, i
+                    self.event("content_block_start", {"type": "content_block_start", "index": cur[1], "content_block": {
+                        "type": "tool_use", "id": tc["id"], "name": tc["function"]["name"], "input": {}}})
+                piece = tc["function"].get("arguments")
+                if piece and cur[0] == "tool_use" and cur[2] == i:
+                    self.event("content_block_delta", {"type": "content_block_delta", "index": cur[1],
+                                                       "delta": {"type": "input_json_delta", "partial_json": piece}})
         if stream:
             stopper = Stopper.of(creq, eng.tok)
             sm = Streamer(eng, think, tools, calls_on, stopper.strings if stopper else (), edges=True)
@@ -3315,10 +3336,13 @@ class Handler(BaseHTTPRequestHandler):
                         self.event("content_block_start", {"type": "content_block_start", "index": cur[1],
                                                            "content_block": {"type": block, field: "", **({"signature": ""} if block == "thinking" else {})}})
                     self.event("content_block_delta", {"type": "content_block_delta", "index": cur[1], "delta": {"type": delta, field: v}})
+                if not forced:
+                    tool_events(sm.tool_deltas(out))
         out, st = eng.chat(creq, sid, emit, given, self.alive)
         msg = eng.parse(out, think, tools, calls_on, st["stop_reason"])
         if forced:
             read_forced(msg, forced)
+        rest = sm.final_tool_deltas(msg) if stream and not forced else []  # (the streamed calls' ids are the message's)
         log(f"{sid} messages {st['how']}: {json.dumps(st)}")
         calls = []
         for c in msg.get("tool_calls") or []:
@@ -3346,8 +3370,10 @@ class Handler(BaseHTTPRequestHandler):
             cur[0], cur[1] = "text", cur[1] + 1
             self.event("content_block_start", {"type": "content_block_start", "index": cur[1], "content_block": {"type": "text", "text": ""}})
             self.event("content_block_delta", {"type": "content_block_delta", "index": cur[1], "delta": {"type": "text_delta", "text": msg["content"]}})
+        if not forced:  # the calls streamed as they were written; the rest of them now
+            tool_events(rest)
         close()
-        for c in calls:
+        for c in calls if forced else []:  # a forced call's JSON reply, read as the call at the end
             cur[1] += 1
             self.event("content_block_start", {"type": "content_block_start", "index": cur[1],
                                                "content_block": {"type": "tool_use", "id": c["id"], "name": c["name"], "input": {}}})
