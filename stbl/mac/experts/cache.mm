@@ -68,24 +68,25 @@ std::vector<Extent> ShardSource::extents(int layer, int expert) const {
 ExpertCache::ExpertCache(const CacheConfig& cfg, const ExpertSource* src) : cfg_(cfg), src_(src) {}
 
 std::unique_ptr<ExpertCache> ExpertCache::create(const CacheConfig& cfg, const ExpertSource* src, std::string* err) {
-  if (cfg.slots < 2 || cfg.readers < 1 || cfg.piece_bytes < kPage || cfg.max_buffer_bytes < kSlotBytes || !src) {
+  if (cfg.slots < 2 || cfg.readers < 1 || cfg.piece_bytes < kPage || cfg.max_buffer_bytes < cfg.slot_bytes || !src ||
+      cfg.slot_bytes != src->slot_bytes() || cfg.slot_bytes % kPage) {
     *err = "bad cache config";
     return nullptr;
   }
   std::unique_ptr<ExpertCache> c(new ExpertCache(cfg, src));
   c->gstats_on_ = getenv("STBL_MAC_GUESS_STATS") && atoi(getenv("STBL_MAC_GUESS_STATS"));
-  c->slots_per_buf_ = (uint32_t)std::min<uint64_t>(cfg.slots, cfg.max_buffer_bytes / kSlotBytes);
+  c->slots_per_buf_ = (uint32_t)std::min<uint64_t>(cfg.slots, cfg.max_buffer_bytes / cfg.slot_bytes);
   id<MTLDevice> dev = nil;
   if (cfg.allocate_metal) {
     dev = cfg.metal_device ? (__bridge id<MTLDevice>)cfg.metal_device : MTLCreateSystemDefaultDevice();
     if (!dev) { *err = "no Metal device"; return nullptr; }
-    if ((uint64_t)c->slots_per_buf_ * kSlotBytes > dev.maxBufferLength)
-      c->slots_per_buf_ = (uint32_t)(dev.maxBufferLength / kSlotBytes);
+    if ((uint64_t)c->slots_per_buf_ * cfg.slot_bytes > dev.maxBufferLength)
+      c->slots_per_buf_ = (uint32_t)(dev.maxBufferLength / cfg.slot_bytes);
   }
   const uint32_t tail = cfg.tail_slots > 0 && cfg.tail_slots + 2 <= cfg.slots ? cfg.tail_slots : 0;
   const uint32_t head = cfg.slots - tail;
   c->tail0_ = tail ? head : cfg.slots, c->tail_n_ = tail;
-  if (tail && (uint64_t)(tail + 1) * kSlotBytes > (cfg.allocate_metal ? (uint64_t)dev.maxBufferLength : UINT64_MAX)) {
+  if (tail && (uint64_t)(tail + 1) * cfg.slot_bytes > (cfg.allocate_metal ? (uint64_t)dev.maxBufferLength : UINT64_MAX)) {
     *err = "bad cache config (tail_slots past one buffer)";
     return nullptr;
   }
@@ -99,7 +100,7 @@ std::unique_ptr<ExpertCache> ExpertCache::create(const CacheConfig& cfg, const E
   for (uint32_t done = 0; done < cfg.slots;) {
     uint32_t n = done < head ? std::min(c->slots_per_buf_, head - done) : tail;
     Buf b;
-    b.bytes = (uint64_t)(n + (contig ? 1 : 0)) * kSlotBytes;
+    b.bytes = (uint64_t)(n + (contig ? 1 : 0)) * cfg.slot_bytes;
     b.slots = n;
     b.s0 = done;
     if (cfg.allocate_metal) {
@@ -118,7 +119,7 @@ std::unique_ptr<ExpertCache> ExpertCache::create(const CacheConfig& cfg, const E
     done += n;
   }
   if (contig) {
-    // The GPU slot numbers: the buffer at the lowest GPU address is the pool (slot g at g * kSlotBytes from its start);
+    // The GPU slot numbers: the buffer at the lowest GPU address is the pool (slot g at g * slot_bytes from its start);
     // each other buffer's first slot goes where that offset is a whole number of slots (within its slack).
     auto gpu = [&](int i) { return (uint64_t)((__bridge id<MTLBuffer>)c->bufs_[i].mtl).gpuAddress; };
     for (int i = 1; i < (int)c->bufs_.size(); ++i)
@@ -126,8 +127,8 @@ std::unique_ptr<ExpertCache> ExpertCache::create(const CacheConfig& cfg, const E
     for (int i = 0; i < (int)c->bufs_.size(); ++i) {
       Buf& b = c->bufs_[i];
       const uint64_t delta = gpu(i) - gpu(c->pool_buf_);
-      b.first = (kSlotBytes - delta % kSlotBytes) % kSlotBytes;
-      b.gslot0 = (int64_t)((delta + b.first) / kSlotBytes);
+      b.first = (cfg.slot_bytes - delta % cfg.slot_bytes) % cfg.slot_bytes;
+      b.gslot0 = (int64_t)((delta + b.first) / cfg.slot_bytes);
       if (b.first % kPage) { *err = "a slot buffer's GPU address is not page-aligned"; return nullptr; }
       if (b.gslot0 + b.slots > INT32_MAX) { *err = "the slot buffers are too far apart on the GPU"; return nullptr; }
     }
@@ -182,13 +183,13 @@ ExpertCache::~ExpertCache() {
 
 uint8_t* ExpertCache::slot_data(int slot) const {
   const Buf& b = bufs_[buf_of(slot)];
-  return b.base + b.first + (uint64_t)(slot - b.s0) * kSlotBytes;
+  return b.base + b.first + (uint64_t)(slot - b.s0) * cfg_.slot_bytes;
 }
 
 SlotRef ExpertCache::slot_ref(int slot) const {
   const int i = buf_of(slot);
   const Buf& b = bufs_[i];
-  return {(uint32_t)i, b.first + (uint64_t)(slot - b.s0) * kSlotBytes};
+  return {(uint32_t)i, b.first + (uint64_t)(slot - b.s0) * cfg_.slot_bytes};
 }
 
 int ExpertCache::gpu_slot(int slot) const {
@@ -453,7 +454,7 @@ void ExpertCache::reader_main() {
       lk.unlock();
       double t0 = now_s();
       for (auto& f : fx) memmove(base + f.to, base + f.from, f.len);
-      bool crc_ok = !want_crc || stblcrc::crc32c(0, base, kSlotBytes) == want_crc;
+      bool crc_ok = !want_crc || stblcrc::crc32c(0, base, cfg_.slot_bytes) == want_crc;
       double dt = now_s() - t0;
       lk.lock();
       st_.move_seconds += dt;
@@ -827,12 +828,12 @@ bool ExpertCache::shed_tail(bool on, std::string* err) {
         return false;
       }
       const uint64_t delta = mb.gpuAddress - pool.gpuAddress;
-      const uint64_t first = (kSlotBytes - delta % kSlotBytes) % kSlotBytes;
-      if (first % kPage || (delta + first) / kSlotBytes + b.slots > INT32_MAX) {
+      const uint64_t first = (cfg_.slot_bytes - delta % cfg_.slot_bytes) % cfg_.slot_bytes;
+      if (first % kPage || (delta + first) / cfg_.slot_bytes + b.slots > INT32_MAX) {
         *err = "the tail's new buffer cannot be numbered with the pool's slots; it stays out";
         return false;
       }
-      b.first = first, b.gslot0 = (int64_t)((delta + first) / kSlotBytes);
+      b.first = first, b.gslot0 = (int64_t)((delta + first) / cfg_.slot_bytes);
       b.base = (uint8_t*)mb.contents;
       b.mtl = (void*)CFBridgingRetain(mb);
     }
@@ -904,7 +905,7 @@ int ExpertCache::verify(uint64_t* bad, int cap) const {
     const uint32_t want = src_->crc(x.key / cfg_.max_experts, x.key % cfg_.max_experts);
     if (!want) continue;
     ++checked;
-    if (stblcrc::crc32c(0, slot_data(s), kSlotBytes) != want) {
+    if (stblcrc::crc32c(0, slot_data(s), cfg_.slot_bytes) != want) {
       if (n < cap) bad[n] = (uint64_t)(x.key / cfg_.max_experts) << 32 | (uint64_t)(x.key % cfg_.max_experts);
       ++n;
     }

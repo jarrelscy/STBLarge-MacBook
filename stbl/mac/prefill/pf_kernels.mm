@@ -55,6 +55,7 @@ struct ExpP {
     float limit;
     int pad;
     uint64_t seg[6];
+    uint32_t ss13, ss2;
 };
 
 void set(id<MTLComputeCommandEncoder> enc, PfBuf b, int i) { [enc setBuffer:b.buf offset:b.off atIndex:i]; }
@@ -222,7 +223,8 @@ void pf_experts(PfCtx &c, id<MTLComputeCommandEncoder> enc, const PfExperts &e) 
     if (e.ne <= 0) return;
     static const char *tiles[4] = {"32x64", "64x64", "128x64", "256x64"};
     static const int nsgs[4] = {4, 4, 4, 8};
-    ExpP p{e.D, e.I, e.limit, 0, {e.lay.seg[0], e.lay.seg[1], e.lay.seg[2], e.lay.seg[3], e.lay.seg[4], e.lay.seg[5]}};
+    ExpP p{e.D, e.I, e.limit, 0, {e.lay.seg[0], e.lay.seg[1], e.lay.seg[2], e.lay.seg[3], e.lay.seg[4], e.lay.seg[5]},
+           e.lay.ss13, e.lay.ss2};
     auto product = [&](const char *kind, PfBuf in, PfBuf out, int nout) {
         for (int t = 0; t < 4; t++) {
             const int n = e.cls[t + 1] - e.cls[t];

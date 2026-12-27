@@ -12,6 +12,7 @@
 //  - experts: (a) the SwiGLU output mid against the reference from FP64 gate/up: one BF16 step of the clamped g and u can
 //    move by their own rounding, so |mid - ref| <= 2^-7 |ref| + 2^-7 * (scale of the row's terms); (b) midq is act_quant of
 //    mid, bit for bit; (c) the down output from the GPU's midq: as the dense GEMM with BF16 output.
+#include "../experts/cscale.h"
 #include "pf_kernels.h"
 #include "pf_plan.h"
 #include "pf_ref.h"
@@ -150,6 +151,91 @@ static void test_dense(PfCtx &c, const DenseCase &t) {
     CHECK(bad == 0, "%s: %ld of %ld outputs out of tolerance", t.name, bad, checked);
     printf("%-34s M %5d N %5d K %5d x%d %s: %ld outputs checked, max err/sum|xw| %.3g%s\n", t.name, t.M, t.N, t.K, G, t.tile ? t.tile : "auto",
            checked, worst, bad ? "  FAIL" : "");
+}
+
+// compact expert slots (experts/cscale.h) against the same experts in raw store slots: gu, mid, eo bit for bit
+static void test_experts_compact(PfCtx &c, int n, int E, uint64_t seed) {
+    namespace X = stbl::mac::experts;
+    const int D = 5120, I = 2304, topk = 6;
+    Rng r(seed);
+    const X::SlotFormat rf = X::SlotFormat::raw(), cf = X::SlotFormat::packed();
+    id<MTLBuffer> raw = pf_buf(c, X::kSlotBytes * E), cs = pf_buf(c, X::kCsSlotBytes * E);
+    uint64_t parts = 0;
+    bool packed = true;
+    for (int e = 0; e < E; e++) {
+        uint8_t *b = (uint8_t *)raw.contents + (size_t)e * X::kSlotBytes;
+        memset(b, 0, X::kSlotBytes);
+        for (size_t i = 0; i < X::kCsTables; i++) b[i] = (uint8_t)r.next();
+        auto fill = [&](uint64_t off, size_t rows, int nblk, int P) {
+            for (size_t row = 0; row < rows; row++)
+                for (int q = 0; q < nblk / P; q++) {
+                    const uint32_t u = r.next() % 1000, base = 112 + r.next() % 6, span = u < 5 ? 30 : u < 30 ? 12 : 4;
+                    for (int i = 0; i < P; i++) b[off + row * nblk + q * P + i] = (uint8_t)(base + r.next() % span);
+                }
+        };
+        fill(rf.s1, I, D / 32, 160), fill(rf.s2, D, I / 32, 36), fill(rf.s3, I, D / 32, 160);
+        uint8_t *cb = (uint8_t *)cs.contents + (size_t)e * X::kCsSlotBytes;
+        memset(cb, 0, X::kCsSlotBytes);
+        packed &= X::cs_pack_slot(b, cb, &parts);
+    }
+    CHECK(packed, "compact experts: pool overflow");
+    std::vector<int> ids(n * topk);
+    std::vector<float> wts(n * topk);
+    for (int j = 0; j < n; j++) {
+        for (int k = 0; k < topk; k++) {
+            int e;
+            bool dup;
+            do {
+                e = (int)(r.next() % E);
+                dup = false;
+                for (int q = 0; q < k; q++) dup |= ids[j * topk + q] == e;
+            } while (dup);
+            ids[j * topk + k] = e, wts[j * topk + k] = (float)(0.1 + 0.3 * r.uni());
+        }
+    }
+    PfExpertBatch b = pf_group_routes(ids.data(), wts.data(), n, topk, E);
+    const int Q = (int)b.xi.size(), ne = (int)b.expert.size();
+    std::vector<float> xf((size_t)n * D), xq((size_t)n * D);
+    for (auto &v : xf) v = (float)(r.normal() * 1.5);
+    act_quant_fp8(xf.data(), xq.data(), xf.size());
+    id<MTLBuffer> xb = pf_buf(c, xq.size() * 2);
+    for (size_t i = 0; i < xq.size(); i++) ((uint16_t *)xb.contents)[i] = bf16_of(xq[i]);
+    auto ibuf = [&](const std::vector<int> &v) { id<MTLBuffer> bb = pf_buf(c, v.size() * 4); memcpy(bb.contents, v.data(), v.size() * 4); return bb; };
+    id<MTLBuffer> xi = ibuf(b.xi), yi = ibuf(b.yi), q0 = ibuf(b.q0), cnt = ibuf(b.cnt);
+    id<MTLBuffer> wt = pf_buf(c, Q * 4);
+    memcpy(wt.contents, b.wt.data(), Q * 4);
+    std::vector<int> items;
+    int cls[5];
+    pf_expert_tiles(b.cnt, items, cls, 0);
+    id<MTLBuffer> itb = ibuf(items);
+    std::vector<uint8_t> out[2][3];
+    for (int v = 0; v < 2; v++) {
+        const X::SlotFormat &f = v ? cf : rf;
+        id<MTLBuffer> off = pf_buf(c, ne * 8);
+        for (int e = 0; e < ne; e++) ((uint64_t *)off.contents)[e] = (uint64_t)b.expert[e] * f.bytes;
+        id<MTLBuffer> xg = pf_buf(c, (size_t)(Q + 256) * D * 2), mid = pf_buf(c, (size_t)Q * I * 4), gub = pf_buf(c, (size_t)Q * I * 4),
+                      midq = pf_buf(c, (size_t)(Q + 256) * I * 2), eo = pf_buf(c, (size_t)n * topk * D * 2);
+        PfExperts ex;
+        ex.xg = {xg, 0}, ex.slots = {v ? cs : raw, 0}, ex.off = {off, 0}, ex.q0 = {q0, 0}, ex.cnt = {cnt, 0}, ex.yi = {yi, 0}, ex.wt = {wt, 0};
+        ex.gu = {gub, 0}, ex.mid = {mid, 0}, ex.midq = {midq, 0}, ex.eo = {eo, 0};
+        ex.ne = ne, ex.Q = Q, ex.widest = b.widest;
+        ex.lay = PfSlotLayout{{f.w1, f.s1, f.w3, f.s3, f.w2, f.s2}, f.bytes, f.compact ? f.s13_stride : 0u, f.compact ? f.s2_stride : 0u};
+        memcpy(ex.cls, cls, sizeof cls);
+        ex.items = {itb, 0};
+        run(c, [&](id<MTLComputeCommandEncoder> e) {
+            pf_gather_rows(c, e, {xb, 0}, {xi, 0}, {xg, 0}, Q, D);
+            [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            pf_experts(c, e, ex);
+        });
+        out[v][0].assign((uint8_t *)mid.contents, (uint8_t *)mid.contents + (size_t)Q * I * 4);
+        out[v][1].assign((uint8_t *)midq.contents, (uint8_t *)midq.contents + (size_t)Q * I * 2);
+        out[v][2].assign((uint8_t *)eo.contents, (uint8_t *)eo.contents + (size_t)n * topk * D * 2);
+    }
+    const bool same = out[0][0] == out[1][0] && out[0][1] == out[1][1] && out[0][2] == out[1][2];
+    CHECK(same, "compact experts: outputs differ from the raw slots' (mid %d midq %d eo %d)", out[0][0] != out[1][0],
+          out[0][1] != out[1][1], out[0][2] != out[1][2]);
+    printf("%-34s n %5d E %3d: mid, midq, eo bit for bit (%llu pool parts)%s\n", "experts (compact slots)", n, E,
+           (unsigned long long)parts, same ? "" : "  FAIL");
 }
 
 // routed experts at the real shapes, few experts, skewed counts (incl. one wider than the widest tile)
@@ -361,6 +447,8 @@ int main(int argc, char **argv) {
         test_experts(c, 256, 520, 8, 14);
         test_experts(c, 0, 700, 40, 15);  // the default plan: 256-row tiles and the smallest that holds the rest
         test_experts(c, 0, 1100, 6, 16);
+        test_experts_compact(c, 300, 12, 21);
+        test_experts_compact(c, 40, 24, 22);
         printf(g_fail ? "test_prefill: %d FAILED\n" : "test_prefill: all passed\n", g_fail);
         return g_fail ? 1 : 0;
     }

@@ -21,6 +21,9 @@ namespace stbl::mac::experts {
 
 constexpr char kPackMagic[8] = {'S', 'T', 'B', 'L', 'M', 'X', 'P', '1'};
 constexpr uint32_t kPackVersion = 1;
+// Version 2: compact slots (cscale.h, kCsSlotBytes): tensor_off w1 w2 w3 c1 c2 c3, tensor_bytes the packed tables'.
+// Written by `pack --compact-from` from a version 1 copy; every expert's scales decoded and compared to the raw ones.
+constexpr uint32_t kPackVersionCompact = 2;
 constexpr uint64_t kPackHeaderBytes = 16384;
 constexpr int kPackMaxExperts = 384;
 
@@ -63,6 +66,12 @@ struct PackStats {
 bool pack_checkpoint(const CheckpointMap& map, const std::string& pack_dir, const std::string& source_rev, int g0,
                      int g1, int threads, PackStats* st, std::string* err);
 
+// Writes groups [g0, g1) of the version 1 copy in src_dir as compact (version 2) group files in dst_dir: each expert
+// read (and its CRC checked), packed (cscale.h), every scale decoded and compared with the raw slot's, the codes
+// compared, written with F_NOCACHE and read back. raw_parts: the parts kept in the slots' pools.
+bool pack_compact(const std::string& src_dir, const std::string& dst_dir, int g0, int g1, int threads, PackStats* st,
+                  uint64_t* raw_parts, std::string* err);
+
 // Reads one expert from the shards into a slot-shaped buffer (kSlotBytes, page-aligned), with 4 KiB-aligned F_NOCACHE
 // reads and moves; gaps zeroed. fds: per file of the map, opened with F_NOCACHE.
 bool read_expert_from_shards(const std::vector<Extent>& ext, const std::vector<int>& fds, uint8_t* slot,
@@ -77,8 +86,10 @@ class PackedSource : public ExpertSource {
   std::vector<Extent> extents(int layer, int expert) const override;
   int fd(int file) const override { return fds_[file]; }
   uint32_t crc(int layer, int expert) const override;
+  uint64_t slot_bytes() const override { return slot_bytes_; }  // kSlotBytes, or kCsSlotBytes for a compact copy
 
  private:
+  uint64_t slot_bytes_ = kSlotBytes;
   std::vector<int> fds_;
   std::vector<PackHeader> hdr_;
 };

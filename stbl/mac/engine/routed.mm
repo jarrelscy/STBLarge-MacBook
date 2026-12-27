@@ -6,6 +6,7 @@
 #include <mutex>
 #include <stdexcept>
 
+#include "experts/cscale.h"
 #include "experts/layout.h"
 #include "linear/linear.h"
 
@@ -59,6 +60,12 @@ ExpertLayout store_layout(int dim, int inter, size_t expert_bytes) {
     l.w1 = X::SlotOffsets::w1, l.w2 = X::SlotOffsets::w2, l.w3 = X::SlotOffsets::w3;
     l.s1 = X::SlotOffsets::s1, l.s2 = X::SlotOffsets::s2, l.s3 = X::SlotOffsets::s3;
     l.slot = expert_bytes;
+    if (expert_bytes == X::kCsSlotBytes) {  // a compact slot (experts/cscale.h)
+        const X::SlotFormat f = X::SlotFormat::packed();
+        l.s1 = f.s1, l.s2 = f.s2, l.s3 = f.s3, l.s13_stride = f.s13_stride, l.s2_stride = f.s2_stride;
+        static_assert(X::kCsSlotBytes == ExpertLayout::kCompactSlot, "linear.h kCompactSlot");
+        return l;
+    }
     if (expert_bytes < X::SlotOffsets::s3 + X::kS13Bytes) throw std::runtime_error("routed experts: slot smaller than the layout");
     return l;
 }

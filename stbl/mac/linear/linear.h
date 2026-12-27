@@ -56,14 +56,25 @@ struct ExpertLayout {
     uint64_t w1 = 0, w2 = 5898240, w3 = 11796480, s1 = 17694720, s2 = 18063360, s3 = 18432000;
     uint64_t slot = 18800640;
     int dim = 5120, inter = 2304;
+    // Scale row strides as the kernels take them: raw blocks per row (0: dim / 32 and inter / 32), or a compact table's
+    // code (experts/cscale.h cs_stride).
+    uint32_t s13_stride = 0, s2_stride = 0;
+    static constexpr uint64_t kCompactSlot = 18186240;  // experts/cscale.h kCsSlotBytes
     // The expert store's slot (experts/layout.h SlotOffsets, docs/mac/experts.md): w1 | w2 | w3 codes, a 16 KiB gap
-    // (room for the page-aligned pread's overhang), then s1 | s2 | s3. What routed() reads.
+    // (room for the page-aligned pread's overhang), then s1 | s2 | s3. What routed() reads. A compact slot
+    // (experts/cscale.h, kCompactSlot bytes): the same codes, then the packed scale tables and their pool.
     static ExpertLayout store(uint64_t slot_bytes = 18825216) {
         ExpertLayout l;
         l.w1 = 0, l.w2 = 5898240, l.w3 = 11796480, l.s1 = 17711104, l.s2 = 18079744, l.s3 = 18448384;
         l.slot = slot_bytes;
+        if (slot_bytes == kCompactSlot) {
+            l.s1 = 17694720, l.s2 = 17694720 + 94464, l.s3 = 17694720 + 94464 + 102400;
+            l.s13_stride = 0x80000000u | 160u << 16 | 160u, l.s2_stride = 0x80000000u | 36u << 16 | 72u;
+        }
         return l;
     }
+    uint32_t s13() const { return s13_stride ? s13_stride : (uint32_t)dim / 32; }
+    uint32_t s2s() const { return s2_stride ? s2_stride : (uint32_t)inter / 32; }
     static ExpertLayout cuda() {
         ExpertLayout l;
         l.w1 = 0, l.s1 = 5898240, l.w3 = 6266880, l.s3 = 12165120, l.w2 = 12533760, l.s2 = 18432000;
@@ -199,7 +210,8 @@ public:
 private:
     void encode_gemv(id<MTLComputeCommandEncoder> enc, Fmt fmt, int rows, int k, Buf wbuf, uint64_t w_base, Buf sbuf,
                      uint64_t s_base, Buf jobs, const void *inline_jobs, int njobs, int max_ncol, Buf x, int x_stride,
-                     Buf y, int y_stride, bool round_bf16, bool x_by_yrow, Cfg cfg, Buf indirect = {});
+                     Buf y, int y_stride, bool round_bf16, bool x_by_yrow, Cfg cfg, Buf indirect = {},
+                     uint32_t sstride = 0);  // scale row stride (0: k / 32; FP4 experts: ExpertLayout::s2s())
     void encode_gemv_wide(id<MTLComputeCommandEncoder> enc, Fmt fmt, int rows, int k, Buf wbuf, uint64_t w_base, Buf sbuf,
                           uint64_t s_base, const void *inline_jobs, int njobs, int ncol, Buf x, int x_stride, Buf y,
                           int y_stride, bool round_bf16, bool x_by_yrow, Cfg cfg, Buf indirect);

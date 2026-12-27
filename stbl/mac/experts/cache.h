@@ -35,7 +35,8 @@
 namespace stbl::mac::experts {
 
 struct CacheConfig {
-  uint32_t slots = 256;                    // number of expert slots (kSlotBytes each)
+  uint32_t slots = 256;                    // number of expert slots (slot_bytes each)
+  uint64_t slot_bytes = kSlotBytes;        // kSlotBytes, or kCsSlotBytes (cscale.h): the source's slot_bytes()
   uint64_t max_buffer_bytes = 16ull << 30;  // slots are spread over MTLBuffers of at most this size
   // With more than one buffer: one GPU numbering of the slots (gpu_slot), slot g at g * kSlotBytes from the GPU address
   // of pool_buffer(), the buffer at the lowest GPU address, so that a kernel given that buffer alone reaches every slot
@@ -99,8 +100,10 @@ class ExpertSource {
   // The reads that fill the slot for (layer, expert); empty if the expert is unknown.
   virtual std::vector<Extent> extents(int layer, int expert) const = 0;
   virtual int fd(int file) const = 0;
-  // CRC32C of the slot's kSlotBytes once filled (0: not known; the packed copy knows it).
+  // CRC32C of the slot's bytes once filled (0: not known; the packed copy knows it).
   virtual uint32_t crc(int layer, int expert) const { return 0; }
+  // A slot's bytes: kSlotBytes (layout.h), or kCsSlotBytes for a compact packed copy (cscale.h).
+  virtual uint64_t slot_bytes() const { return kSlotBytes; }
 };
 
 class ShardSource : public ExpertSource {

@@ -2,6 +2,7 @@
 //
 //   pack [--dir CHECKPOINT] [--out DIR] [--groups A-B] [--threads N] [--rev R]   write groups A..B-1 (default all 43)
 //   pack --check [--out DIR] [--deep]                                   check every group file's header (deep: CRCs)
+//   pack --compact-from SRC --out DIR [--groups A-B] [--threads N]      compact copy (version 2, cscale.h) of SRC
 //
 // The checkpoint is only read. Output: DIR/group-GG.bin (default CHECKPOINT.mac-experts), 7.23 GB per main layer.
 #include <cstdio>
@@ -30,7 +31,7 @@ static std::string source_rev(const std::string& dir) {
 }
 
 int main(int argc, char** argv) {
-  std::string dir = std::string(getenv("HOME")) + "/models/DeepSeek-V4.1-Flash-1214", out, rev;
+  std::string dir = std::string(getenv("HOME")) + "/models/DeepSeek-V4.1-Flash-1214", out, rev, compact_from;
   int g0 = 0, g1 = -1, threads = 6;
   bool check = false, deep = false;
   for (int i = 1; i < argc; ++i) {
@@ -40,12 +41,30 @@ int main(int argc, char** argv) {
     else if (a == "--threads" && i + 1 < argc) threads = atoi(argv[++i]);
     else if (a == "--groups" && i + 1 < argc) { sscanf(argv[++i], "%d-%d", &g0, &g1); }
     else if (a == "--rev" && i + 1 < argc) rev = argv[++i];
+    else if (a == "--compact-from" && i + 1 < argc) compact_from = argv[++i];
     else if (a == "--check") check = true;
     else if (a == "--deep") deep = true;
     else { fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
   }
-  if (out.empty()) out = default_pack_dir(dir);
   std::string err;
+  if (!compact_from.empty()) {
+    if (out.empty()) { fprintf(stderr, "pack --compact-from needs --out\n"); return 2; }
+    if (g1 < 0) {
+      g1 = 0;
+      while (access(pack_file(compact_from, g1).c_str(), F_OK) == 0) ++g1;
+    }
+    printf("pack: compact %s -> %s, groups %d..%d, %d threads\n", compact_from.c_str(), out.c_str(), g0, g1 - 1, threads);
+    PackStats st;
+    uint64_t parts = 0;
+    if (!pack_compact(compact_from, out, g0, g1, threads, &st, &parts, &err)) {
+      fprintf(stderr, "pack failed: %s\n", err.c_str());
+      return 1;
+    }
+    printf("pack: %llu experts compact, %.1f GB written and read back in %.1f s, %llu pool parts\n",
+           (unsigned long long)st.experts, st.bytes_written / 1e9, st.seconds, (unsigned long long)parts);
+    return 0;
+  }
+  if (out.empty()) out = default_pack_dir(dir);
   if (check) {
     int bad = 0, n = 0;
     for (int g = 0; g < 64; ++g) {

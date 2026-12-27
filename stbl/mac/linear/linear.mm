@@ -346,7 +346,8 @@ int Linear::rows_per_threadgroup(const Cfg &c) {
 
 void Linear::encode_gemv(id<MTLComputeCommandEncoder> enc, Fmt fmt, int rows, int k, Buf wbuf, uint64_t w_base,
                          Buf sbuf, uint64_t s_base, Buf jobs, const void *inline_jobs, int njobs, int max_ncol, Buf x,
-                         int x_stride, Buf y, int y_stride, bool round_bf16, bool x_by_yrow, Cfg cfg, Buf indirect) {
+                         int x_stride, Buf y, int y_stride, bool round_bf16, bool x_by_yrow, Cfg cfg, Buf indirect,
+                         uint32_t sstride) {
     if (k % 32 || rows <= 0 || njobs <= 0 || max_ncol < 1)
         throw std::invalid_argument("linear::gemv: bad shape");
     if (max_ncol > kMaxCols) {  // many columns: each output as the 16-column call gives it
@@ -380,7 +381,7 @@ void Linear::encode_gemv(id<MTLComputeCommandEncoder> enc, Fmt fmt, int rows, in
     GemvArgs a = {};
     a.w_base = w_base, a.s_base = s_base;
     a.rows = rows, a.k = k, a.nblk = k / 32, a.x_stride = x_stride, a.y_stride = y_stride;
-    a.round_out = round_bf16, a.srow_stride = k / 32, a.x_by_yrow = x_by_yrow;
+    a.round_out = round_bf16, a.srow_stride = sstride ? sstride : k / 32, a.x_by_yrow = x_by_yrow;
     [enc setComputePipelineState:p];
     [enc setBuffer:wbuf.buf offset:wbuf.off atIndex:0];
     [enc setBuffer:(sbuf.buf ? sbuf.buf : wbuf.buf) offset:(sbuf.buf ? sbuf.off : wbuf.off) atIndex:1];
@@ -560,7 +561,7 @@ void Linear::expert_gate_up(id<MTLComputeCommandEncoder> enc, const ExpertLayout
     GateUpArgs a = {};
     a.w1 = lay.w1, a.s1 = lay.s1, a.w3 = lay.w3, a.s3 = lay.s3;
     a.inter = lay.inter, a.k = lay.dim, a.nblk = lay.dim / 32, a.x_stride = lay.dim, a.mid_stride = lay.inter;
-    a.srow_stride = lay.dim / 32, a.limit = limit, a.debug = debug_gu.buf != nil;
+    a.srow_stride = lay.s13(), a.limit = limit, a.debug = debug_gu.buf != nil;
     encode_gate_up(*this, enc, Fmt::FP4, slots, slots, slots, slots, a, jobs, nullptr, njobs, max_ncol, x, mid,
                    debug_gu, cfg, indirect);
 }
@@ -568,7 +569,7 @@ void Linear::expert_gate_up(id<MTLComputeCommandEncoder> enc, const ExpertLayout
 void Linear::expert_down(id<MTLComputeCommandEncoder> enc, const ExpertLayout &lay, Buf slots, Buf jobs, int njobs,
                          int max_ncol, Buf mid, Buf y, Cfg cfg, Buf indirect) {
     encode_gemv(enc, Fmt::FP4, lay.dim, lay.inter, slots, lay.w2, slots, lay.s2, jobs, nullptr, njobs, max_ncol, mid,
-                lay.inter, y, lay.dim, true, true, cfg, indirect);
+                lay.inter, y, lay.dim, true, true, cfg, indirect, lay.s2s());
 }
 
 void Linear::swiglu_quant(id<MTLComputeCommandEncoder> enc, Buf gu, int inter, Buf mid, int mid_stride, int ncol,

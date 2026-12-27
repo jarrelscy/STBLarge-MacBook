@@ -59,6 +59,7 @@ PfExpertBatch pf_group_routes(const int *ids, const float *weights, int n, int t
 struct PfSlotLayout {
     uint64_t seg[6];
     uint64_t bytes;
+    uint32_t ss13 = 0, ss2 = 0;  // scale row strides: 0 raw, else a compact slot's (experts/cscale.h cs_stride)
 };
 PfSlotLayout pf_slot_layout_packed(int D, int I);
 // The checkpoint's own order, one expert as two preads (core/FORMATS.md): codes w1, w2, w3, then scales w1, w2, w3.

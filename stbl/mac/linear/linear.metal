@@ -102,6 +102,21 @@ struct GemvArgs {
     uint wide_cols;        // lin_gemv_wide: the columns (x row c, y row c; the jobs' xrow / yrow unused)
 };
 
+// ---- FP4 expert scales, raw or compact (experts/cscale.h) -------------------------------------------------------------
+// stride: a raw table's blocks per row, or 0x80000000 | P << 16 | blocks per row for a compact one: parts of P blocks,
+// each a base byte and 2-bit deltas (1 + P / 4 bytes), or [0xFE / 0xFF, 24-bit byte offset] to a copy in the slot's pool
+// (0xFE: base and 4-bit deltas; 0xFF: the P raw bytes). The same value as the raw table's in every case.
+inline uint fp4_sbyte(device const uchar *s, uint row, uint kb, uint stride) {
+    if (!(stride & 0x80000000u)) return s[row * stride + kb];
+    const uint nblk = stride & 0xffffu, P = (stride >> 16) & 0xffu, part = kb / P, kp = kb - part * P, pb = 1u + P / 4u;
+    device const uchar *rp = s + (row * (nblk / P) + part) * pb;
+    const uint base = rp[0];
+    if (base < 0xfeu) return base + ((uint(rp[1u + kp / 4u]) >> (2u * (kp & 3u))) & 3u);
+    device const uchar *q = rp + (uint(rp[1]) | (uint(rp[2]) << 8) | (uint(rp[3]) << 16));
+    if (base == 0xffu) return q[kp];
+    return uint(q[0]) + ((uint(q[1u + kp / 2u]) >> (4u * (kp & 1u))) & 15u);
+}
+
 // ---- formats --------------------------------------------------------------------------------------------------------
 // Each format loads one row's block kb into W words and returns its q-th float4 (values 4q .. 4q+3), times sc.
 
@@ -127,7 +142,7 @@ template <> struct Fmt<F_FP4> {
         w[0] = a.x, w[1] = a.y, w[2] = a.z, w[3] = a.w;
     }
     static inline float scale(device const uchar *s, uint row, uint kb, uint stride) {
-        return e8m0f(s[row * stride + kb]) * 16384.0f;
+        return e8m0f(fp4_sbyte(s, row, kb, stride)) * 16384.0f;
     }
 };
 template <> struct Fmt<F_BF16> {
@@ -272,10 +287,10 @@ template <int F> struct Mma;
 template <> struct Mma<F_FP8> {
     static constant constexpr int S = 8, CH = 64;
     struct Raw { uint4 w; float sc; };
-    static inline Raw load(device const uchar *row, uint ch, uint fn, device const uchar *s, uint r, uint nblk) {
+    static inline Raw load(device const uchar *row, uint ch, uint fn, device const uchar *s, uint r, uint sstride) {
         Raw o;
         o.w = *(device const uint4 *)(row + ch * 64u + fn * 8u);
-        o.sc = e8m0f(s[(r >> 5) * nblk + ch * 2u + fn / 4u]) * 256.0f;
+        o.sc = e8m0f(s[(r >> 5) * sstride + ch * 2u + fn / 4u]) * 256.0f;
         return o;
     }
     static inline void decode(thread const Raw &o, thread float4 (&v)[4]) {  // the 16 values, times the scale
@@ -290,10 +305,10 @@ template <> struct Mma<F_FP8> {
 template <> struct Mma<F_FP4> {
     static constant constexpr int S = 16, CH = 128;
     struct Raw { uint4 w; float sc; };
-    static inline Raw load(device const uchar *row, uint ch, uint fn, device const uchar *s, uint r, uint nblk) {
+    static inline Raw load(device const uchar *row, uint ch, uint fn, device const uchar *s, uint r, uint sstride) {
         Raw o;
         o.w = *(device const uint4 *)(row + ch * 64u + fn * 8u);
-        o.sc = e8m0f(s[r * nblk + ch * 4u + fn / 2u]) * 16384.0f;
+        o.sc = e8m0f(fp4_sbyte(s, r, ch * 4u + fn / 2u, sstride)) * 16384.0f;
         return o;
     }
     static inline void decode(thread const Raw &o, thread float4 (&v)[8]) {  // the 32 values, times the scale
@@ -333,7 +348,7 @@ template <> struct Mma<F_BF16> {
 // One simdgroup: R row tiles (rows row0 .. row0 + 8R - 1) x CT column tiles, chunks ch0, ch0 + cstep, ... of k.
 // acc[r][t]: the thread's elements of C tile (r, t): rows fm, columns fn, fn + 1 (+ 8 t).
 template <int F, int R, int CT>
-inline void rows_mma(device const uchar *wbase, device const uchar *sbase, uint row0, uint rows, uint nblk,
+inline void rows_mma(device const uchar *wbase, device const uchar *sbase, uint row0, uint rows, uint nblk, uint sstride,
                      thread device const float *(&xp)[2 * CT], uint ch0, uint cstep, uint lane,
                      thread simdgroup_float8x8 (&acc)[R][CT]) {
     using M = Mma<F>;
@@ -352,7 +367,7 @@ inline void rows_mma(device const uchar *wbase, device const uchar *sbase, uint 
         for (int t = 0; t < CT; t++) acc[r][t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     for (uint ch = ch0; ch < nch; ch += cstep) {
         typename M::Raw raw[R];
-        for (int r = 0; r < R; r++) raw[r] = M::load(wr[r], ch, fn, sbase, rr[r], nblk);
+        for (int r = 0; r < R; r++) raw[r] = M::load(wr[r], ch, fn, sbase, rr[r], sstride);
 #if LIN_MMA_BULK
         float4 dv[R][S / 2];  // the thread's 2 S weights of each row tile, decoded once per chunk
         for (int r = 0; r < R; r++) M::decode(raw[r], dv[r]);
@@ -411,7 +426,7 @@ kernel void lin_gemv_mma(device const uchar *Wb [[buffer(0)]], device const ucha
     const uint row0 = tg.x * 8u * uint(R);
     if (row0 >= rows) return;  // the whole threadgroup: no barrier is skipped by part of it
     simdgroup_float8x8 acc[R][CT];
-    rows_mma<F, R, CT>(Wb + a.w_base + j.woff, Sb + a.s_base + j.soff, row0, rows, a.nblk, xp, sg, nsg, lane, acc);
+    rows_mma<F, R, CT>(Wb + a.w_base + j.woff, Sb + a.s_base + j.soff, row0, rows, a.nblk, a.srow_stride, xp, sg, nsg, lane, acc);
     for (int r = 0; r < R; r++)
         for (int t = 0; t < CT; t++) {
             red[sg][r][t][lane][0] = acc[r][t].thread_elements()[0];
@@ -459,7 +474,7 @@ kernel void lin_gemv_wide(device const uchar *Wb [[buffer(0)]], device const uch
     const uint row0 = tg.x * 8u * uint(R);
     if (row0 >= rows) return;  // the whole threadgroup: no barrier is skipped by part of it
     simdgroup_float8x8 acc[R][CT];
-    rows_mma<F, R, CT>(Wb + a.w_base + j.woff, Sb + a.s_base + j.soff, row0, rows, a.nblk, xp, sg, nsg, lane, acc);
+    rows_mma<F, R, CT>(Wb + a.w_base + j.woff, Sb + a.s_base + j.soff, row0, rows, a.nblk, a.srow_stride, xp, sg, nsg, lane, acc);
     for (int r = 0; r < R; r++)
         for (int t = 0; t < CT; t++) {
             red[sg][r][t][lane][0] = acc[r][t].thread_elements()[0];
@@ -755,7 +770,7 @@ kernel void lin_gate_up_mma(device const uchar *Wb [[buffer(0)]], device const u
     device const uchar *wb = (up ? W3b + a.w3 : Wb + a.w1) + j.woff;
     device const uchar *sb = (up ? S3b + a.s3 : Sb + a.s1) + j.soff;
     simdgroup_float8x8 acc[R][CT];
-    rows_mma<F, R, CT>(wb, sb, m0 + (t0 & 3u) * 8u, a.inter, a.nblk, xp, kpart, ks, lane, acc);
+    rows_mma<F, R, CT>(wb, sb, m0 + (t0 & 3u) * 8u, a.inter, a.nblk, a.srow_stride, xp, kpart, ks, lane, acc);
     for (int r = 0; r < R; r++)
         for (int t = 0; t < CT; t++)
             for (int e = 0; e < 2; e++) red[kpart][(t0 + uint(r)) * 8u + fm][8u * uint(t) + fn + uint(e)] = acc[r][t].thread_elements()[e];
@@ -932,7 +947,7 @@ inline uint fp4_bf16(uint c, uint s) {  // an E2M1 code (low 4 bits) times 2^(s 
 
 template <int MODE, int BM, int NSG, int BK>
 inline void fp4_tc(device const uchar *W1, device const uchar *S1, device const uchar *W3, device const uchar *S3,
-                   device const float *X, device const LinJob &j, uint ncol, uint xstride, bool by_yrow, uint K,
+                   device const float *X, device const LinJob &j, uint ncol, uint xstride, bool by_yrow, uint K, uint sstride,
                    uint n0, threadgroup bfloat *ws, threadgroup bfloat *xs, uint tid, threadgroup float (*part)[BM]) {
     constexpr int BN = 64, NT = NSG * 32;
     constexpr int NL = BN * BK / 32 / NT;  // 16-byte loads (32 values) per thread and step
@@ -944,21 +959,22 @@ inline void fp4_tc(device const uchar *W1, device const uchar *S1, device const 
     auto cT = op.template get_destination_cooperative_tensor<decltype(XT), decltype(WT), float>();
     for (uint16_t i = 0; i < cT.get_capacity(); ++i)
         if (cT.is_valid_element(i)) cT[i] = 0.f;
-    const uint kb = K / 2u, ks = K / 32u;
+    const uint kb = K / 2u;
     // load l of this thread: tile row r = (tid + l NT) / H, part h = (tid + l NT) % H (32 values each, H = BK / 32)
     constexpr uint H = BK / 32;
     device const uchar *wp[NL];
     device const uchar *sp[NL];
+    uint srow[NL], sh[NL];
     for (int l = 0; l < NL; l++) {
         const uint q = tid + uint(l) * NT, r = q / H, h = q % H;
         const bool up = MODE == 0 && r >= 32u;
         const uint row = MODE == 0 ? n0 + (r & 31u) : n0 + r;
         wp[l] = (up ? W3 : W1) + (ulong)row * kb + h * 16u;
-        sp[l] = (up ? S3 : S1) + (ulong)row * ks + h;
+        sp[l] = up ? S3 : S1, srow[l] = row, sh[l] = h;
     }
     uint4 raw[NL];
     uint sc[NL];
-    for (int l = 0; l < NL; l++) raw[l] = *(device const uint4 *)wp[l], sc[l] = sp[l][0];
+    for (int l = 0; l < NL; l++) raw[l] = *(device const uint4 *)wp[l], sc[l] = fp4_sbyte(sp[l], srow[l], sh[l], sstride);
     for (uint k0 = 0; k0 < K; k0 += BK) {
         for (int l = 0; l < NL; l++) {  // decode this step's weights into the tile
             const uint q = tid + uint(l) * NT, r = q / H, c = (q % H) * 32u;
@@ -979,7 +995,7 @@ inline void fp4_tc(device const uchar *W1, device const uchar *S1, device const 
         if (k0 + BK < K)  // the next step's weights in flight during the product
             for (int l = 0; l < NL; l++) {
                 raw[l] = *(device const uint4 *)(wp[l] + (k0 + BK) / 2u);
-                sc[l] = sp[l][(k0 + BK) >> 5];
+                sc[l] = fp4_sbyte(sp[l], srow[l], sh[l] + ((k0 + BK) >> 5), sstride);
             }
         op.run(XT, WT, cT);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1009,7 +1025,7 @@ kernel void lin_gate_up_tc(device const uchar *Wb [[buffer(0)]], device const uc
     if (ncol == 0) return;
     const uint m0 = tg.x * 32u;
     fp4_tc<0, BM, NSG, BK>(Wb + a.w1 + j.woff, Sb + a.s1 + j.soff, W3b + a.w3 + j.woff, S3b + a.s3 + j.soff, X, j, ncol,
-                       a.x_stride, false, a.k, m0, ws, xs, tid, part);
+                       a.x_stride, false, a.k, a.srow_stride, m0, ws, xs, tid, part);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     swiglu_quant<BM>(*(threadgroup float (*)[64][BM])shm, j, a, MID, GU, m0, ncol, sg, NSG, lane);
 }
@@ -1028,7 +1044,7 @@ kernel void lin_down_tc(device const uchar *Wb [[buffer(0)]], device const uchar
     if (ncol == 0) return;
     const uint rows = j.rows ? j.rows : a.rows, n0 = tg.x * 64u;
     device const uchar *w = Wb + a.w_base + j.woff, *s = Sb + a.s_base + j.soff;
-    fp4_tc<1, BM, NSG, BK>(w, s, w, s, X, j, ncol, a.x_stride, a.x_by_yrow != 0u, a.k, n0, ws, xs, tid, part);
+    fp4_tc<1, BM, NSG, BK>(w, s, w, s, X, j, ncol, a.x_stride, a.x_by_yrow != 0u, a.k, a.srow_stride, n0, ws, xs, tid, part);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i = tid; i < 64u * ncol; i += NSG * 32u) {
         const uint r = i % 64u, c = i / 64u, row = n0 + r;

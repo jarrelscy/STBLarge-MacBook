@@ -63,7 +63,7 @@ static_assert(experts::SlotOffsets::w1 == 0 && experts::SlotOffsets::w2 == 58982
 ExpertLayout expert_layout(int dim, int inter, size_t expert_bytes) {
     if (dim != 5120 || inter != 2304) throw std::invalid_argument("linear::routed: the store's slot is for 5120 x 2304");
     const ExpertLayout l = ExpertLayout::store(expert_bytes);
-    if (expert_bytes < l.s3 + (uint64_t)inter * dim / 32) throw std::invalid_argument("linear::routed: slot below the layout");
+    if (expert_bytes != ExpertLayout::kCompactSlot && expert_bytes < l.s3 + (uint64_t)inter * dim / 32) throw std::invalid_argument("linear::routed: slot below the layout");
     return l;
 }
 

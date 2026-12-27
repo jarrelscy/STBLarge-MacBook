@@ -165,15 +165,29 @@ struct ExpP {
     float limit;         // SwiGLU clamp (10)
     int pad;
     ulong seg[6];        // byte offsets in a slot: w1 codes, w1 scales, w3 codes, w3 scales, w2 codes, w2 scales
+    uint ss13, ss2;      // scale row strides of w1 / w3 and of w2: 0 raw (K / 32), else compact (experts/cscale.h)
 };
+
+// A scale byte of an FP4 table: raw, or compact (experts/cscale.h; linear.metal fp4_sbyte, the same arithmetic).
+inline uint pf_sbyte(device const uchar *s, uint row, uint kb, uint stride) {
+    if (!(stride & 0x80000000u)) return s[(size_t)row * stride + kb];
+    const uint nblk = stride & 0xffffu, P = (stride >> 16) & 0xffu, part = kb / P, kp = kb - part * P, pb = 1u + P / 4u;
+    device const uchar *rp = s + (size_t)(row * (nblk / P) + part) * pb;
+    const uint base = rp[0];
+    if (base < 0xfeu) return base + ((uint(rp[1u + kp / 4u]) >> (2u * (kp & 3u))) & 3u);
+    device const uchar *q = rp + (uint(rp[1]) | (uint(rp[2]) << 8) | (uint(rp[3]) << 16));
+    if (base == 0xffu) return q[kp];
+    return uint(q[0]) + ((uint(q[1u + kp / 2u]) >> (4u * (kp & 1u))) & 15u);
+}
 
 // Rows n0 .. n0 + BN - 1, inputs k0 .. k0 + BK - 1 of an FP4 matrix (K inputs a row) into ws [BN][BK].
 template <int BN, int BK, int NT>
-inline void deq_fp4(threadgroup bfloat *ws, device const uchar *w, device const uchar *sc, int n0, int k0, int K, uint tid) {
+inline void deq_fp4(threadgroup bfloat *ws, device const uchar *w, device const uchar *sc, int n0, int k0, int K, uint ss, uint tid) {
+    const uint stride = ss ? ss : uint(K / 32);
     for (int i = tid; i < BN * BK / 8; i += NT) {  // 4 bytes = 8 values a step
         const int r = i / (BK / 8), c = (i % (BK / 8)) * 8;
         const uint v = *(device const uint *)(w + (size_t)(n0 + r) * (K / 2) + (k0 + c) / 2);
-        const uint s = sc[(size_t)(n0 + r) * (K / 32) + ((k0 + c) >> 5)];
+        const uint s = pf_sbyte(sc, uint(n0 + r), uint((k0 + c) >> 5), stride);
         *(threadgroup uint4 *)(ws + r * BK + c) = uint4(fp4_bf16(v, s) | (fp4_bf16(v >> 4, s) << 16), fp4_bf16(v >> 8, s) | (fp4_bf16(v >> 12, s) << 16),
                                                       fp4_bf16(v >> 16, s) | (fp4_bf16(v >> 20, s) << 16), fp4_bf16(v >> 24, s) | (fp4_bf16(v >> 28, s) << 16));
     }
@@ -204,7 +218,7 @@ inline void exp_body(device const bfloat *xin, device const uchar *slots, device
     for (uint16_t i = 0; i < cT.get_capacity(); ++i)
         if (cT.is_valid_element(i)) cT[i] = 0.f;
     for (int k0 = 0, t = 0; k0 < K; k0 += BK, t ^= 1) {  // two stages, one barrier a step
-        deq_fp4<BN, BK, NT>(ws + t * BN * BK, wc, wsc, nr, k0, K, tid);
+        deq_fp4<BN, BK, NT>(ws + t * BN * BK, wc, wsc, nr, k0, K, MODE == 1 ? p.ss2 : p.ss13, tid);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         auto tX = X.template slice<BK, BM>(k0, m0);
         if (t) op.run(tX, W1, cT);

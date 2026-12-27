@@ -14,7 +14,7 @@ OBJCFLAGS := $(CXXFLAGS) -fobjc-arc
 METAL := -framework Metal -framework Foundation
 
 LIB_SRCS := layout.cpp cache.mm pack.cpp
-HDRS := layout.h cache.h pack.h
+HDRS := layout.h cache.h pack.h cscale.h
 
 # test_store builds against core and the engine's types: from the tree when they are there, else the shared copies.
 SHARED ?= $(HOME)/src/external/mac-dsv41-shared
@@ -51,8 +51,11 @@ $(BUILD)/test_store: $(LIB_SRCS) $(HDRS) store.mm experts.h $(TESTS)/test_store.
 $(BUILD)/cache_replay: $(LIB_SRCS) $(HDRS) sim.cpp sim.h replay_main.mm Makefile | $(BUILD)
 	$(CXX) $(OBJCFLAGS) $(LIB_SRCS) sim.cpp replay_main.mm $(METAL) -o $@
 
-$(BUILD)/pack: layout.cpp pack.cpp layout.h pack.h cache.h pack_main.cpp Makefile | $(BUILD)
+$(BUILD)/pack: layout.cpp pack.cpp layout.h pack.h cache.h cscale.h pack_main.cpp Makefile | $(BUILD)
 	$(CXX) $(CXXFLAGS) layout.cpp pack.cpp pack_main.cpp -o $@
+
+$(BUILD)/test_cscale: cscale.h layout.h $(TESTS)/test_cscale.cpp Makefile | $(BUILD)
+	$(CXX) $(CXXFLAGS) -I.. $(TESTS)/test_cscale.cpp -o $@
 
 $(BUILD)/test_pack: $(LIB_SRCS) $(HDRS) $(TESTS)/test_pack.mm Makefile | $(BUILD)
 	$(CXX) $(OBJCFLAGS) $(LIB_SRCS) $(TESTS)/test_pack.mm $(METAL) -o $@
@@ -60,7 +63,8 @@ $(BUILD)/test_pack: $(LIB_SRCS) $(HDRS) $(TESTS)/test_pack.mm Makefile | $(BUILD
 $(BUILD)/ssd_bench: ssd_bench.mm Makefile | $(BUILD)
 	$(CXX) $(OBJCFLAGS) ssd_bench.mm $(METAL) -o $@
 
-test: $(BUILD)/test_layout $(BUILD)/test_cache $(BUILD)/test_cache_tsan $(BUILD)/test_sim $(BUILD)/test_pack $(BUILD)/test_store
+test: $(BUILD)/test_cscale $(BUILD)/test_layout $(BUILD)/test_cache $(BUILD)/test_cache_tsan $(BUILD)/test_sim $(BUILD)/test_pack $(BUILD)/test_store
+	$(BUILD)/test_cscale $(if $(wildcard $(HOME)/models/DeepSeek-V4.1-Flash-1214.mac-experts/group-07.bin),$(HOME)/models/DeepSeek-V4.1-Flash-1214.mac-experts)
 	TMPDIR=$(BUILD) $(BUILD)/test_layout
 	TMPDIR=$(BUILD) $(BUILD)/test_cache
 	TMPDIR=$(BUILD) TSAN_OPTIONS=halt_on_error=1 $(BUILD)/test_cache_tsan

@@ -50,6 +50,7 @@
 #include "dspark/dspark.h"
 #include "engram/engram.h"
 #include "experts/experts.h"
+#include "experts/cscale.h"
 #include "experts/layout.h"
 #include "linear/linear.h"
 #include "pf_ane.h"
@@ -423,9 +424,10 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
         }
         const size_t D = c.dim, HS = (size_t)c.hc * D, I = c.inter;
         const int K = c.topk, E = c.experts;
-        const PfSlotLayout lay{{experts::SlotOffsets::w1, experts::SlotOffsets::s1, experts::SlotOffsets::w3, experts::SlotOffsets::s3,
-                                experts::SlotOffsets::w2, experts::SlotOffsets::s2},
-                               experts::kSlotBytes};
+        const size_t slot_bytes = experts::expert_bytes(md.experts, 0);
+        const experts::SlotFormat sf = slot_bytes == experts::kCsSlotBytes ? experts::SlotFormat::packed() : experts::SlotFormat::raw();
+        const PfSlotLayout lay{{sf.w1, sf.s1, sf.w3, sf.s3, sf.w2, sf.s2}, sf.bytes, sf.compact ? sf.s13_stride : 0u,
+                               sf.compact ? sf.s2_stride : 0u};
         p->t_a = p->t_read = p->t_b = 0;
         // the ANE for this run: in-process, always; the helper, when it runs already (a prompt in pieces) or the prompt
         // is long enough: the cache's tail goes back to the system first, so that the helper's models fit under the cap

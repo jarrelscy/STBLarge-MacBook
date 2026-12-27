@@ -13,6 +13,7 @@
 #include <set>
 #include <string>
 
+#include "experts/cscale.h"
 #include "harness.h"
 #include "ref.h"
 
@@ -161,6 +162,105 @@ int main() {
             for (size_t i = 0; i < (size_t)8 * KT * D; i++) touched += d.ptr<uint32_t>(out)[i] != sentinel;
             report("routed_encode: 8 pos x top6 unresolved misses (slot -1), pass 1", touched == 0,
                    std::to_string(touched) + " values written (none expected)");
+        }
+        {
+            // compact slots (experts/cscale.h): the same experts with their scales packed must give the same bits, every
+            // job kind (1, 2, 3+ columns), both passes, fast mode too. Scales: most parts within 3 of their base, some
+            // 4-15 wide (pool copies with 4-bit deltas), some wider (raw pool copies).
+            namespace X = stbl::mac::experts;
+            const size_t ceb = X::kCsSlotBytes;
+            Buf rawp = d.buf(eb * NS), csp = d.buf(ceb * NS);
+            uint8_t *rp = d.ptr<uint8_t>(rawp), *cp = d.ptr<uint8_t>(csp);
+            memcpy(rp, d.ptr<uint8_t>(pool), eb * NS);
+            int okpack = 1;
+            uint64_t parts = 0;
+            for (int e = 0; e < NS; e++) {
+                Rng rr(0x5ca1e000ull + e);
+                uint8_t *sl = rp + eb * e;
+                auto fill = [&](size_t off, size_t rows, int nblk, int P) {
+                    for (size_t row = 0; row < rows; row++)
+                        for (int q = 0; q < nblk / P; q++) {
+                            const uint32_t u = rr.u32() % 1000, base = 110 + rr.u32() % 8;
+                            const uint32_t span = u < 5 ? 40 : u < 30 ? 12 : 4;  // 0.5% raw, 2.5% 4-bit, else 2-bit
+                            for (int i = 0; i < P; i++) sl[off + row * nblk + q * P + i] = (uint8_t)(base + rr.u32() % span);
+                        }
+                };
+                fill(lay.s1, I, D / 32, 160), fill(lay.s2, D, I / 32, 36), fill(lay.s3, I, D / 32, 160);
+                memset(cp + ceb * e, 0, ceb);
+                okpack &= X::cs_pack_slot(sl, cp + ceb * e, &parts);
+            }
+            report("compact slots: packed", okpack, std::to_string(parts) + " parts in the pools");
+            for (int fast = 0; fast < 2; fast++)
+                for (int n : {1, 2, 3, 5, 8, 16}) {
+                    const int topk = 6;
+                    Buf w = d.buf(16 * KT * 4), hit = d.buf(16 * KT * 4), slot = d.buf(16 * KT * 4), xn = d.buf((size_t)16 * D * 4),
+                        o1 = d.buf((size_t)16 * KT * D * 4), o2 = d.buf((size_t)16 * KT * D * 4);
+                    for (int j = 0; j < n; j++) {
+                        std::vector<int> pick;
+                        while ((int)pick.size() < topk) {
+                            const int e = (j % 3 + (int)(r.u32() % 8)) % NS;
+                            if (std::find(pick.begin(), pick.end(), e) == pick.end()) pick.push_back(e);
+                        }
+                        for (int k = 0; k < topk; k++) {
+                            d.ptr<float>(w)[j * KT + k] = (float)(0.05 + 0.4 * r.uni());
+                            d.ptr<int>(hit)[j * KT + k] = r.uni() < 0.7;
+                            d.ptr<int>(slot)[j * KT + k] = (pick[k] * 7) % NS;
+                        }
+                        for (int i = 0; i < D; i++) d.ptr<float>(xn)[(size_t)j * D + i] = bf16r((float)r.normal());
+                    }
+                    memset(d.ptr<uint8_t>(o1), 0, (size_t)16 * KT * D * 4), memset(d.ptr<uint8_t>(o2), 0, (size_t)16 * KT * D * 4);
+                    Linear::set_fast_mode(fast);
+                    d.run([&](id<MTLComputeCommandEncoder> e) {
+                        for (int pass = 0; pass < 2; pass++)
+                            stbl::mac::linear::routed_encode(e, D, I, limit, KT, rawp.buf, eb, topk, xn.buf, o1.buf, n, w.buf, hit.buf, slot.buf, pass);
+                    });
+                    d.run([&](id<MTLComputeCommandEncoder> e) {
+                        for (int pass = 0; pass < 2; pass++)
+                            stbl::mac::linear::routed_encode(e, D, I, limit, KT, csp.buf, ceb, topk, xn.buf, o2.buf, n, w.buf, hit.buf, slot.buf, pass);
+                    });
+                    Linear::set_fast_mode(false);
+                    size_t diff = 0, nz = 0;
+                    for (size_t i = 0; i < (size_t)n * KT * D; i++)
+                        diff += d.ptr<uint32_t>(o1)[i] != d.ptr<uint32_t>(o2)[i], nz += d.ptr<uint32_t>(o1)[i] != 0;
+                    char nm[128];
+                    snprintf(nm, sizeof nm, "compact slots: %d pos x top%d, 2 passes%s", n, topk, fast ? ", fast mode" : "");
+                    report(nm, diff == 0 && nz > 0, std::to_string(diff) + " values differ from the raw slots' (" + std::to_string(nz) + " written)");
+                }
+            // the prefill-shaped direct kernels on one job: gate-up and down by the matmul2d configurations too
+            for (int mma : {0, 1, 2, 3}) {
+                const ExpertLayout cl = stbl::mac::linear::expert_layout(D, I, ceb);
+                Buf xb = d.buf((size_t)16 * D * 4), m1 = d.buf((size_t)16 * I * 4), m2 = d.buf((size_t)16 * I * 4),
+                    y1 = d.buf((size_t)16 * D * 4), y2 = d.buf((size_t)16 * D * 4), jb = d.buf(sizeof(Job));
+                const int nc = mma == 2 ? 16 : mma == 3 ? 4 : mma == 1 ? 6 : 1;
+                Job job{};
+                job.ncol = nc;
+                for (int c = 0; c < nc; c++) job.xrow[c] = c, job.yrow[c] = c, job.weight[c] = 0.3f;
+                for (size_t i = 0; i < (size_t)nc * D; i++) d.ptr<float>(xb)[i] = bf16r((float)r.normal());
+                for (int c = 0; c < nc; c++) act_quant_fp8(d.ptr<float>(xb) + (size_t)c * D, D);
+                int bad = 0;
+                for (int sl = 0; sl < NS; sl++) {
+                    job.woff = job.soff = (uint64_t)sl * eb;
+                    memcpy(d.ptr<Job>(jb), &job, sizeof job);
+                    const Cfg gc = mma == 2 ? Cfg{128, 16, 8, 2} : Linear::pick_gate_up(Fmt::FP4, nc);
+                    const Cfg dc = mma == 2 ? Cfg{128, 16, 8, 2} : mma == 3 ? Cfg{Linear::decode_g(Fmt::FP4, I), 1, 4, 3}
+                                 : mma == 1 ? Cfg{0, 1, 4, 1} : Linear::resolve(Fmt::FP4, D, I, nc, 1, Cfg{0, 0, 0, 0});
+                    d.run([&](id<MTLComputeCommandEncoder> e) {
+                        d.lin.expert_gate_up(e, lay, rawp, jb, 1, nc, xb, m1, limit, {}, gc);
+                        d.lin.expert_down(e, lay, rawp, jb, 1, nc, m1, y1, dc);
+                    });
+                    job.woff = job.soff = (uint64_t)sl * ceb;
+                    memcpy(d.ptr<Job>(jb), &job, sizeof job);
+                    d.run([&](id<MTLComputeCommandEncoder> e) {
+                        d.lin.expert_gate_up(e, cl, csp, jb, 1, nc, xb, m2, limit, {}, gc);
+                        d.lin.expert_down(e, cl, csp, jb, 1, nc, m2, y2, dc);
+                    });
+                    bad += memcmp(d.ptr<float>(m1), d.ptr<float>(m2), (size_t)nc * I * 4) != 0;
+                    bad += memcmp(d.ptr<float>(y1), d.ptr<float>(y2), (size_t)nc * D * 4) != 0;
+                }
+                char nm[128];
+                snprintf(nm, sizeof nm, "compact slots: direct kernels, %d cols, down config mma %d", nc, mma);
+                report(nm, bad == 0, std::to_string(bad) + " of " + std::to_string(2 * NS) + " products differ");
+            }
         }
         printf("\n%s: %d failed\n", g_fail ? "FAIL" : "OK", g_fail);
         return g_fail ? 1 : 0;

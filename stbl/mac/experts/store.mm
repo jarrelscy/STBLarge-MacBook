@@ -71,6 +71,7 @@ struct Store {
   FILE* guess_log = nullptr;  // STBL_MAC_GUESS_LOG=path: every guess (prefetch), for offline study
   FILE* route_log = nullptr;  // STBL_MAC_ROUTE_LOG=path: every resolve's route (sim.h, load_route_log)
   int64_t forwards = 0;
+  uint64_t slot_bytes = kSlotBytes;  // the source's: kSlotBytes, or kCsSlotBytes for a compact packed copy
   int borrow_s0 = -1, borrow_m = 0;  // borrow
   int topk(int group) const { return group < cfg.layers ? cfg.topk : cfg.ds_topk; }
   int n_experts(int group) const { return group < cfg.layers ? cfg.experts : cfg.ds_experts; }
@@ -120,9 +121,12 @@ Store* open(Ctx* c, st::Model* k, const ModelCfg& cfg, int64_t cache_bytes, std:
     x->src = std::make_unique<ShardSource>(x->map, true);
     x->source = "shards " + cfg.dir + " (no packed copy: " + why + ")";
   }
-  const uint64_t buf_slots = [c->dev maxBufferLength] / kSlotBytes;  // one MTLBuffer's most
-  uint64_t want = cache_bytes < 0 ? (uint64_t)(-cache_bytes) : (uint64_t)cache_bytes / kSlotBytes;
+  const uint64_t SB = x->src->slot_bytes();  // kSlotBytes, or a compact copy's kCsSlotBytes (cscale.h)
+  x->slot_bytes = SB;
+  const uint64_t buf_slots = [c->dev maxBufferLength] / SB;  // one MTLBuffer's most
+  uint64_t want = cache_bytes < 0 ? (uint64_t)(-cache_bytes) : (uint64_t)cache_bytes / SB;
   CacheConfig cc;
+  cc.slot_bytes = SB;
   cc.slots = (uint32_t)std::min<uint64_t>(want, INT32_MAX / 2);
   if (cc.slots < (uint32_t)(2 * kMaxPos * kMaxTopk)) {
     err = "experts: " + std::to_string(cc.slots) + " slots is too few (a verify forward pins up to " +
@@ -133,9 +137,9 @@ Store* open(Ctx* c, st::Model* k, const ModelCfg& cfg, int64_t cache_bytes, std:
   // the kernels bind pool() alone and reach GPU slot g at g * kSlotBytes from its start, as with a single buffer.
   uint64_t per_buf = buf_slots;  // STBL_MAC_POOL_BUF_SLOTS (testing): fewer, to split a smaller cache over several buffers
   if (const char* v = getenv("STBL_MAC_POOL_BUF_SLOTS"); v && *v) per_buf = std::max<uint64_t>(3, std::min<uint64_t>(buf_slots, atoll(v)));
-  cc.max_buffer_bytes = std::min<uint64_t>(cc.slots, per_buf) * kSlotBytes;
+  cc.max_buffer_bytes = std::min<uint64_t>(cc.slots, per_buf) * SB;
   cc.contiguous = true;
-  if (tail_bytes > 0) cc.tail_slots = (uint32_t)std::min<uint64_t>((tail_bytes + kSlotBytes - 1) / kSlotBytes, cc.slots / 2);
+  if (tail_bytes > 0) cc.tail_slots = (uint32_t)std::min<uint64_t>((tail_bytes + SB - 1) / SB, cc.slots / 2);
   cc.max_layers = x->groups;
   cc.max_experts = kExperts;
   cc.readers = 4;  // 4 x 4 MiB in flight reach the SSD's 13.7 GB/s; more only queues deeper (and delays Engram's rows)
@@ -161,7 +165,7 @@ Store* open(Ctx* c, st::Model* k, const ModelCfg& cfg, int64_t cache_bytes, std:
     // 21.1 against 33.1 tok/s at the 100 GiB cap, 47 s of system time against 16.)
     set_reach(x.get());
     fprintf(stderr, "stbl: experts: %u slots (%.1f GiB) in %d buffers (GPU slot numbers up to %d)\n", cc.slots,
-            (double)cc.slots * kSlotBytes / (1ull << 30), x->cache->buffer_count(), x->cache->gpu_slot((int)cc.slots - 1));
+            (double)cc.slots * SB / (1ull << 30), x->cache->buffer_count(), x->cache->gpu_slot((int)cc.slots - 1));
   }
   try {
     x->lookup = ctx_pipeline(c, ctx_library_source(c, "experts_lookup", kLookupSrc), "experts_lookup");
@@ -199,7 +203,7 @@ void close(Store* x) {
 }
 int slots(const Store* x) { return (int)x->cache->config().slots; }
 int free_slots(const Store* x) { return x->cache->free_slots(); }
-size_t expert_bytes(const Store*, int) { return kSlotBytes; }
+size_t expert_bytes(const Store* x, int) { return x ? x->slot_bytes : kSlotBytes; }
 int pool_buffers(const Store* x) { return x->cache->buffer_count(); }
 id<MTLBuffer> pool_buffer(const Store* x, int i) { return (__bridge id<MTLBuffer>)x->cache->metal_buffer(i); }
 id<MTLBuffer> pool(const Store* x) { return (__bridge id<MTLBuffer>)x->cache->metal_buffer(x->cache->pool_buffer()); }
@@ -304,7 +308,7 @@ void release(Store* x, int group) {
 
 int64_t borrow(Store* x, size_t bytes, id<MTLBuffer>* buf) {
   if (!x || x->borrow_s0 >= 0) return -1;
-  const int m = (int)((bytes + kSlotBytes - 1) / kSlotBytes);
+  const int m = (int)((bytes + x->slot_bytes - 1) / x->slot_bytes);
   const int s0 = x->cache->borrow(m);  // within one buffer
   if (s0 < 0) return -1;
   x->borrow_s0 = s0, x->borrow_m = m;
@@ -342,13 +346,13 @@ bool shed(Store* x, bool on, std::string& err) {
   }
   if (getenv("STBL_MAC_PREFILL_VERBOSE"))
     fprintf(stderr, "stbl: experts: the cache's tail (%.1f GiB) %s: footprint %.1f -> %.1f GiB\n",
-            (double)x->cache->tail_slots() * kSlotBytes / (1ull << 30), on ? "out" : "back", f0, footprint_gib());
+            (double)x->cache->tail_slots() * x->slot_bytes / (1ull << 30), on ? "out" : "back", f0, footprint_gib());
   return ok;
 }
 
 bool shed_on(const Store* x) { return x && x->cache->tail_shed(); }
 
-int64_t tail_bytes(const Store* x) { return x ? (int64_t)x->cache->tail_slots() * (int64_t)kSlotBytes : 0; }
+int64_t tail_bytes(const Store* x) { return x ? (int64_t)x->cache->tail_slots() * (int64_t)x->slot_bytes : 0; }
 
 std::string debug_state(const Store* x) { return x ? x->cache->debug_state() : std::string(); }
 
