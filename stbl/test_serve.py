@@ -459,7 +459,11 @@ def answer(eng, out):
 
 
 def script(eng, text):
+    """The stand-in model's answer from now on (text; None: back to the random model): a new answer is another model, so the
+    prompt-end checkpoints (whose first token and logits are the earlier model's) go; a real model gives a prompt the same logits."""
     eng.model.script = FakeTok().encode(text) + [EOS] if text is not None else None
+    for s in list(getattr(eng, "sessions", {}).values()) if text is not None else ():
+        s.top = None
 
 
 def fresh_ids(ckpt, req):
@@ -4518,6 +4522,7 @@ def check_mid_system(ckpt):
     for mode in ("inline", "merge", "reject"):
         e = held_engine(ckpt)
         e.mid_system = mode
+        e.top_ckpt = False  # (each endpoint's prefill is compared: the same prompt again would start at its prompt end, unfed)
         h = Http(e)
         try:
             for path, body in bodies.items():
@@ -4561,6 +4566,7 @@ def check_mid_system(ckpt):
     def dev_run(as_sent=False):
         e = held_engine(ckpt)
         e.dev_keeps = e.dev_keeps or as_sent
+        e.top_ckpt = False  # (both prefills compared, as above)
         h = Http(e)
         try:
             out = []

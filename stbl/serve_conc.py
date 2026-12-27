@@ -573,6 +573,8 @@ def conc_engine(srv):
                 return dropped
 
     class ConcEngine(srv.Engine):
+        top_ckpt = False  # no prompt-end checkpoints: a slot's state and logits are its own (the history checkpoint as before)
+
         def __init__(self, a):
             self._proxy, self.tl = None, threading.local()
             try:  # a model without sequence slots: said before the load (what the engine refuses of a load: by the engine after it)

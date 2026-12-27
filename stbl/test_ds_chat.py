@@ -10,6 +10,7 @@ usage: test_ds_chat.py [CHECKPOINT_DIR]   (encoding/encoding.py, tokenizer.json;
 """
 
 import contextlib
+from array import array
 import importlib.util
 import json
 import os
@@ -354,6 +355,7 @@ def check_serve():
         check_streamer(d)
         check_control_tokens(d)
         check_anthropic_stream(d)
+        check_prompt_end(d)
 
 
 class Earlier:
@@ -569,6 +571,96 @@ def check_anthropic_stream(d):
         serve.Streamer.tool_deltas = keep
     n_old = len([b for b in blocks if b["type"] == "tool_use"][0]["deltas"]) if blocks else 0
     caught("anthropic.calls_at_the_end", n_old < 5, f"{n_old} delta for the write call")
+
+
+def check_prompt_end(d):
+    """The prompt-end checkpoint: the same prompt again (a retry, a regenerate, a later choice of n) runs no layer and gives the
+    first run's output (greedy, and sampled with the same seed); where later prompts start with the prompt (tools declared) it
+    replaces the history checkpoint, else (thinking without tools: the next prompt renders the answer with </think>) both stay."""
+    import serve
+    e = T.held_engine(d, ctx=16384)
+    tools_req = {"messages": [SYS, u("weather in Paris?")], "tools": TOOLS, "max_tokens": 12, "thinking_mode": "thinking"}
+    rows = []
+    for extra in ({}, {"temperature": 1.0, "seed": 7}, {"temperature": 0.7, "top_k": 20, "seed": 3, "logprobs": True, "top_logprobs": 2}):
+        req = {**tools_req, **extra}
+        o1, s1 = e.chat(req, f"a{len(rows)}", None, given=False)
+        n_pf = len(e.held)
+        o2, s2 = e.chat(req, f"b{len(rows)}", None, given=False)  # the same request again (not named: found by its tokens)
+        o3, s3 = e.chat({**req, "_choice": 0}, f"c{len(rows)}", None, given=False)
+        f = T.held_engine(d, ctx=16384)
+        of, _ = f.chat(req, "fresh", None, given=False)
+        rows.append((s2["how"], s2["prefill_tokens"], len(e.held) == n_pf, o2 == o1 == o3 == of, s2["cached_tokens"] == s1["prompt_tokens"]))
+    say("prompt_end.same_prompt", all(r[0] == "resumed at prompt end" and r[1] == 0 and r[2] and r[3] and r[4] for r in rows),
+        f"(how, prefilled, no prefill call, output = the first run's = a new engine's, all cached): {rows}")
+    tops = {x.sid: x for x in e.sessions.values() if x.top is not None}
+    say("prompt_end.replaces_history_ckpt", "a0" in tops and "a1" in tops and all(x.ckpt is None for x in tops.values())
+        and tops["a0"].top.logits is None and tops["a1"].top.logits is not None,
+        f"history checkpoints {[x.ckpt is not None for x in tops.values()]}; logits kept: greedy on a screened head "
+        f"{tops['a0'].top.logits is not None if 'a0' in tops else '-'} (none needed), sampled "
+        f"{tops['a1'].top.logits is not None if 'a1' in tops else '-'} (the third request found a1's: the same prompt)")
+    # n choices: the later ones start at the first one's prompt end (no prefill), each with its own noise
+    h = T.Http(e)
+    try:
+        c, r = h.post("/v1/chat/completions", {**tools_req, "n": 3, "temperature": 1.0, "seed": 5})
+    finally:
+        h.close()
+    hows = [x["how"] for x in (r.get("stbl") or {}).get("choices", [])]
+    say("prompt_end.n_choices", c == 200 and hows[1:] == ["resumed at prompt end"] * 2 and all(x["prefill_tokens"] == 0 for x in r["stbl"]["choices"][1:]),
+        f"{c} {hows}")
+    # the next turn goes on from the prompt-end checkpoint when the answer comes back other than the model's tokens
+    o1, s1, _, back = T.held_turn(e, tools_req, "t1", given=False)
+    nxt = {**tools_req, "messages": tools_req["messages"] + [{**back, "content": "Sunny."}, u("and tomorrow?")]}
+    o2, s2, _, _ = T.held_turn(e, nxt, "t2", given=False)
+    of, _, _, _ = T.held_turn(T.held_engine(d, ctx=16384), nxt, "fresh", given=False)
+    say("prompt_end.next_turn", s2["how"] == "resumed at checkpoint" and s2["cached_tokens"] >= s1["prompt_tokens"] and o2 == of,
+        f"{s2['how']}, cached {s2['cached_tokens']} of {s2['prompt_tokens']} (the first prompt {s1['prompt_tokens']}), output as a new engine's {o2 == of}")
+    # thinking without tools: both checkpoints; the next turn (its answer's reasoning dropped) from the history one
+    plain = {"messages": [SYS, u("count to three")], "max_tokens": 12, "thinking_mode": "thinking"}
+    e2 = T.held_engine(d, ctx=16384)
+    o1, s1, _, back = T.held_turn(e2, plain, "p1", given=False)
+    o1b, s1b, _, _ = T.held_turn(e2, plain, "p1b", given=False)
+    sp = next(x for x in e2.sessions.values() if x.top is not None)
+    nxt = {**plain, "messages": plain["messages"] + [back, u("and to four?")]}
+    o2, s2, _, _ = T.held_turn(e2, nxt, "p2", given=False)
+    of, _, _, _ = T.held_turn(T.held_engine(d, ctx=16384), nxt, "fresh", given=False)
+    say("prompt_end.no_tools_thinking", s1b["how"] == "resumed at prompt end" and o1b == o1 and sp.ckpt is not None
+        and s2["how"] == "resumed at checkpoint" and o2 == of and e2.stored_bytes() >= sp.top.nbytes + sp.ckpt.nbytes,
+        f"again: {s1b['how']}; history checkpoint kept {sp.ckpt is not None}; next turn {s2['how']}, as a new engine's {o2 == of}")
+    # a budget for one state: the prompt-end checkpoint of a session that has both goes first, the session stays
+    e3 = T.held_engine(d, ctx=16384)
+    T.held_turn(e3, plain, "q1", given=False)
+    sq = next(x for x in e3.sessions.values() if x.top is not None)
+    e3.budget = e3.store.budget = e3.stored_bytes() - 1
+    e3.trim()
+    say("prompt_end.trimmed_first", sq.top is None and sq.ckpt is not None and e3.store.get(sq.sid) is sq, "the prompt-end checkpoint dropped, the session kept")
+    # counter-examples: the first token taken greedy while sampling; the checkpoint's state not loaded
+    keep = serve.Engine.top_first
+    serve.Engine.top_first = lambda self, top, ch, light: top.greedy
+    try:
+        req = {**tools_req, "temperature": 1.0, "seed": 11, "max_tokens": 4}
+        r = [e.chat(req, f"x{i}", None, given=False)[0] for i in range(2)]
+    finally:
+        serve.Engine.top_first = keep
+    caught("prompt_end.greedy_first_while_sampling", r[0] != r[1], f"{r}")
+    keep = serve.Engine.switch_to
+
+    def no_load(self, sess, at_checkpoint=False):
+        if at_checkpoint == "top":
+            self.cur = None
+            sess.hist, sess.pending = array("i", sess.top.ids), []
+            self.cur = sess
+            return
+        return keep(self, sess, at_checkpoint)
+    serve.Engine.switch_to = no_load
+    try:
+        e4 = T.held_engine(d, ctx=16384)
+        e4.chat(tools_req, "y1", None, given=False)
+        e4.chat({**tools_req, "messages": [SYS, u("something else entirely")]}, "y2", None, given=False)
+        r = run_ok = T.run(lambda: e4.chat(tools_req, "y3", None, given=False))  # (found y1's session by its tokens)
+        o_first = T.held_engine(d, ctx=16384).chat(tools_req, "f", None, given=False)[0]
+    finally:
+        serve.Engine.switch_to = keep
+    caught("prompt_end.state_not_loaded", isinstance(run_ok, str) or r[0] != o_first, f"{run_ok if isinstance(run_ok, str) else r[1]['how']}")
 
 
 def main():

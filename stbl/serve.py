@@ -224,14 +224,31 @@ class Session:
     state at the end of its last prompt's history (before the generation prompt), of the tokens ckpt_ids (None: none); marks
     (--message-checkpoints): saved states at earlier message boundaries, [(tokens, state, imgs)] shortest first. imgs /
     ckpt_imgs (and a mark's imgs): the images among hist / ckpt_ids (a mark's tokens), spans (slot, n, key, grid) in slot order
-    (vision_serve.py). disk: (path, bytes) of its state on disk (--session-disk-gib; state None then), else None."""
+    (vision_serve.py). disk: (path, bytes) of its state on disk (--session-disk-gib; state None then), else None.
+    top: the prompt-end checkpoint, Top (the state at the end of its last prompt, generation prompt included, with that
+    position's logits and greedy token), or None: the same prompt again (a retry, a regenerate, choices after the first of n)
+    starts generating from it without running a layer, as that prompt's first run went on from the same state and logits."""
 
     def __init__(self, sid):
         self.sid, self.msgs, self.tools, self.think = sid, None, None, "chat"
         self.pending, self.state, self.turns, self.hist = [], None, 0, array("i")
-        self.ckpt, self.ckpt_ids, self.marks = None, array("i"), []
+        self.ckpt, self.ckpt_ids, self.marks, self.top = None, array("i"), [], None
         self.imgs, self.ckpt_imgs = [], []
         self.disk = None
+
+
+class Top:
+    """A prompt-end checkpoint: ids (the prompt's tokens), state (the engine's after them), imgs (the images among them),
+    logits (the last position's, float32 [vocab]; None when the prefill did not compute them: a screened head, greedy) and
+    greedy (the engine's greedy token there)."""
+    __slots__ = ("ids", "state", "imgs", "logits", "greedy")
+
+    def __init__(self, ids, state, imgs, logits, greedy):
+        self.ids, self.state, self.imgs, self.logits, self.greedy = ids, state, imgs, logits, greedy
+
+    @property
+    def nbytes(self):
+        return self.state.nbytes + (self.logits.nbytes if self.logits is not None else 0)
 
 
 class Sessions:
@@ -262,12 +279,13 @@ class Sessions:
             self.spill.forget(s)
         return s
 
-    def by_tokens(self, ids, among=None, imgs=()):
+    def by_tokens(self, ids, among=None, imgs=(), logits=False):
         """(session, at_checkpoint) for the longest prefix of ids (a prompt that repeats a conversation so far, as clients
-        that resend the whole history send it) among the sessions' tokens (at_checkpoint False), their checkpoints' (True) and
-        their message checkpoints' (the mark: (tokens, state, imgs)); (None, False) for none. among: only these sessions. imgs:
-        the prompt's image spans; a prefix matches only with the same images in it (one picture's placeholders are the same ids
-        as another's of its size)."""
+        that resend the whole history send it) among the sessions' tokens (at_checkpoint False), their checkpoints' (True),
+        their prompt-end checkpoints' ("top"; all of ids too: the same prompt again, when the checkpoint has its logits or
+        the request needs none, logits False) and their message checkpoints' (the mark: (tokens, state, imgs)); (None, False)
+        for none. among: only these sessions. imgs: the prompt's image spans; a prefix matches only with the same images in it
+        (one picture's placeholders are the same ids as another's of its size)."""
         ids, best, n_best, at = array("i", ids), None, -1, False
         same = lambda have, n: have == [x for x in imgs if x[0] < n]  # noqa: E731
         for s in self.items.values() if among is None else among:
@@ -277,6 +295,10 @@ class Sessions:
             n = len(s.ckpt_ids)
             if s.ckpt is not None and n_best < n < len(ids) and ids[:n] == s.ckpt_ids and same(s.ckpt_imgs, n):
                 best, n_best, at = s, n, True
+            t = s.top
+            if (t is not None and n_best < len(t.ids) <= len(ids) and (len(t.ids) < len(ids) or t.logits is not None or not logits)
+                    and ids[:len(t.ids)] == t.ids and same(t.imgs, len(t.ids))):
+                best, n_best, at = s, len(t.ids), "top"
             for mk in s.marks:
                 n = len(mk[0])
                 if n_best < n < len(ids) and ids[:n] == mk[0] and same(mk[2], n):
@@ -286,12 +308,14 @@ class Sessions:
     def stored_bytes(self):
         return (sum(s.state.nbytes for s in self.items.values() if s.state is not None)
                 + sum(s.ckpt.nbytes for s in self.items.values() if s.ckpt is not None) + sum(p.nbytes for p in self.prefixes.values())
+                + sum(s.top.nbytes for s in self.items.values() if s.top is not None)
                 + sum(mk[1].nbytes for s in self.items.values() for mk in s.marks))
 
     def trim(self, keep):
         """Drops the least recently used snapshots past max_prefixes; then, past the budget: message checkpoints (all of the least
-        recently used session's that has any, `keep`'s last, its earliest first), then sessions (never `keep`) and snapshots;
-        returns how many sessions it dropped."""
+        recently used session's that has any, `keep`'s last, its earliest first), then the prompt-end checkpoints of sessions
+        that also keep a history checkpoint (`keep`'s last), then sessions (never `keep`) and snapshots; returns how many
+        sessions it dropped."""
         dropped = 0
         while len(self.prefixes) > self.max_prefixes:
             self.prefixes.popitem(last=False)
@@ -303,10 +327,16 @@ class Sessions:
             if keep is not None and keep.marks:
                 keep.marks.pop(0)
                 continue
+            two = next((s for s in self.items.values() if s.top is not None and s.ckpt is not None and s is not keep), None)
+            two = two or (keep if keep is not None and keep.top is not None and keep.ckpt is not None else None)
+            if two is not None:
+                two.top = None
+                continue
             if self.spill:  # the least recently used session holding memory goes to disk, the one past the disk budget is dropped
-                old = next((s for s in self.items.values() if s is not keep and (s.state is not None or s.ckpt is not None)), None)
+                old = next((s for s in self.items.values() if s is not keep and (s.state is not None or s.ckpt is not None
+                                                                                  or s.top is not None)), None)
                 if old is not None and old.state is not None and self.spill.put(old):
-                    old.state, old.ckpt, old.ckpt_ids, old.ckpt_imgs = None, None, array("i"), []
+                    old.state, old.ckpt, old.ckpt_ids, old.ckpt_imgs, old.top = None, None, array("i"), [], None
                     while self.spill.used > self.spill.budget:
                         far = next((s for s in self.items.values() if s.disk and s is not keep), None)
                         if far is None:
@@ -896,6 +926,7 @@ class Engine:
         self.queue, self.next_no, self.running, self.closing = deque(), 0, False, False
         self.last_sid = None            # the session the current request uses (dropped when the request fails)
         self.last_choice = None         # the current request's Choice (its logprobs, read while streaming)
+        self.first_kept = None          # Engine.prefill_first's (greedy, logits) for the prompt-end checkpoint
         self.mets, self.req_t0 = metrics_hist.Metrics(), None  # /metrics' histograms; the current request's arrival time
         self.counters = {"requests": 0, "resumed": 0, "fresh": 0, "prefix_hits": 0, "prefix_new": 0, "dropped": 0,
                          "state_save_s": 0.0, "state_load_s": 0.0, "saves": 0, "loads": 0, "warmed": 0, "not_saved": 0,
@@ -999,13 +1030,12 @@ class Engine:
         self.lib.stbl_reset(self.m)
         if s is None:
             return
-        if s.ckpt is not None:
-            back = (s.ckpt_ids, s.ckpt, s.ckpt_imgs)
-        elif s.marks:
-            back = s.marks[-1]
-        else:
+        whole = ([(s.ckpt_ids, s.ckpt, s.ckpt_imgs)] if s.ckpt is not None else []) + s.marks[-1:] \
+            + ([(s.top.ids, s.top.state, s.top.imgs)] if s.top is not None else [])
+        if not whole:
             self.drop(sid)
             return
+        back = max(whole, key=lambda b: len(b[0]))  # the longest of them
         if self.store.spill:
             self.store.spill.forget(s)
         # its sequence is the checkpoint's (state, tokens, images); nothing pending (Sessions.by_tokens: its checkpoints match)
@@ -1025,6 +1055,28 @@ class Engine:
     def prefill_pick(self, ids, ch):
         greedy = self.prefill(ids, logits=True)
         return ch.first(self.logits, self.pos(), greedy)
+
+    def prefill_first(self, ids, ch, light, keep=False):
+        """The prompt's last piece prefilled and the first token: greedy (ch None, or light), else ch's pick from the full
+        logits (prefill_pick). keep: (greedy, a copy of the logits before ch reads them, None when the prefill computed none)
+        in self.first_kept, for a prompt-end checkpoint."""
+        if ch is None or light:
+            g = self.prefill(ids)
+            if keep:
+                self.first_kept = (g, None if self.screen else self.logits.copy())
+            return g
+        g = self.prefill(ids, logits=True)
+        if keep:
+            self.first_kept = (g, self.logits.copy())
+        return ch.first(self.logits, self.pos(), g)
+
+    def top_first(self, top, ch, light):
+        """The first token of a turn resumed at prompt-end checkpoint top (nothing prefilled): what prefill_first gave after
+        the same prompt, from the same greedy token and logits."""
+        if ch is None or light:
+            return top.greedy
+        np.copyto(self.logits, top.logits)
+        return ch.first(self.logits, self.pos(), top.greedy)
 
     def step_pick(self, toks, ch, n_d, leaf, depth):
         p, arr, nx = self.pos(), (ctypes.c_int * len(toks))(*toks), (ctypes.c_int * len(toks))()
@@ -1178,6 +1230,10 @@ class Engine:
             self.load_state(at_checkpoint[1])
             sess.state, sess.hist, sess.pending = None, array("i", at_checkpoint[0]), []
             sess.imgs = list(at_checkpoint[2])
+        elif at_checkpoint == "top":  # the prompt-end checkpoint
+            self.load_state(sess.top.state)
+            sess.state, sess.hist, sess.pending = None, array("i", sess.top.ids), []
+            sess.imgs = list(sess.top.imgs)
         elif at_checkpoint:
             self.load_state(sess.ckpt)
             sess.state, sess.hist, sess.pending = None, array("i", sess.ckpt_ids), []
@@ -1354,8 +1410,13 @@ class Engine:
 
     # ---- one turn: prefill pending + ids, then decode as bench_suite.py run (greedy, DSpark drafts, conf auto)
     def turn(self, sess, ids, cap, emit=None, fed_before=0, ckpt_at=0, ch=None, alive=None, stopper=None, budget=None, marks=(), stream=False,
-             spans=(), imgs=()):
+             spans=(), imgs=(), top=0):
         """fed_before: tokens of the sequence this request prefilled before the turn (a new prefix snapshot), not reused.
+        top: 1, the state at the end of the prompt (after its whole prefill, before the first decode) is saved with the last
+        position's logits and greedy token as sess's prompt-end checkpoint (Top); 2, the same, and sess's history checkpoint
+        dropped (the prompt-end one serves every later prompt it would). Nothing to feed (sess resumed at its prompt-end
+        checkpoint, the same prompt again): no layer runs; the first token comes from that checkpoint's logits, as in the turn
+        that saved it, and the decode goes on from its state, so the output is that turn's (the same sampling seed: bit for bit).
         marks (--message-checkpoints): cuts in the tokens fed (message boundaries) where the state is saved as one of sess's
         message checkpoints, the prefill going on from there (as with ckpt_at).
         ckpt_at (0 < ckpt_at < the tokens fed): the first ckpt_at tokens fed are prefilled, the state saved as sess's checkpoint,
@@ -1373,8 +1434,10 @@ class Engine:
         feed = sess.pending + ids
         light = self.light(ch)
         step_ch = self.step_light if light else self.step_gpu if self.on_gpu(ch) else self.step_pick
-        prefill = self.prefill if ch is None or light else lambda x: self.prefill_pick(x, ch)  # light: the first token is greedy
+        prefill = lambda x: self.prefill_first(x, ch, light, bool(top))  # noqa: E731  (light: the first token is greedy)
         pos0 = self.pos()
+        if not feed and (sess.top is None or len(sess.top.ids) != pos0):
+            raise RuntimeError(f"{sess.sid}: a turn with nothing to feed is one resumed at its prompt-end checkpoint")
         cap = self.limit(pos0 + len(feed), cap)
         if ch is not None:  # the logit processors' context: the prompt, and the output as it grows (the same list)
             ch.out = []
@@ -1388,7 +1451,10 @@ class Engine:
         ck_s = 0.0
         self.pf_alive, self.pf_stream = alive, stream  # a long prefill goes in pieces, alive() asked between them
         try:
-            if marks:
+            if not feed:  # resumed at the prompt-end checkpoint: the same prompt again
+                out = [self.top_first(sess.top, ch, light)]
+                top = 0
+            elif marks:
                 prev = 0
                 for c in sorted({c for c in marks if 0 < c < len(feed)} | ({ckpt_at} if 0 < ckpt_at < len(feed) else set())):
                     self.prefill(feed[prev:c])
@@ -1427,6 +1493,16 @@ class Engine:
             return self.prefill_stopped(sess, feed, ids, pos0, fed_before, time.time() - t0, ck_s)
         finally:
             self.pf_alive, self.pf_stream = None, False
+        if top:  # the prompt-end checkpoint: this state, the last logits and greedy token, before any decode
+            t1 = time.time()
+            g, lg = self.first_kept
+            self.first_kept = None
+            sess.top = None
+            sess.top = Top(sess.hist[:pos0] + array("i", feed), self.save_state(), list(all_imgs), lg, g)
+            if top == 2:
+                sess.ckpt, sess.ckpt_ids, sess.ckpt_imgs = None, array("i"), []
+            self.trim()
+            ck_s += time.time() - t1
         pre_s = time.time() - t0
         if self.req_t0 is not None:  # the request's first token
             self.mets.observe("time_to_first_token_seconds", time.time() - self.req_t0)
@@ -1755,15 +1831,18 @@ class Engine:
                     f"({shift['dropped_tokens']} tokens), {len(full)} left")
         spans = self.vis.spans(full, imgs) if imgs else []
         self.limit(len(full), cap)  # before any session is touched (the turn checks the exact length again)
-        ckpt_at, marks = 0, ()
+        ckpt_at, marks, top = 0, (), 0
         if ids is None:  # a named conversation: only its own session's tokens and checkpoints are looked at
             kw = {"imgs": spans} if spans else {}
+            if self.top_ckpt and ch is not None and not self.light(ch):
+                kw["logits"] = True  # the same prompt again needs the prompt-end checkpoint's logits
             hit, at = (self.store.by_tokens(full, among=[old], **kw) if old else (None, False)) if given else self.store.by_tokens(full, **kw)
             if hit is not None:
                 sess = self.store.put(hit)
                 self.switch_to(sess, at)
-                ids, how = self.resume_feed(sess, full), ("resumed at message checkpoint" if isinstance(at, tuple) else
-                                                          "resumed at checkpoint" if at else "resumed" if given else "resumed by tokens")
+                ids = self.resume_feed(sess, full)
+                how = ("resumed at message checkpoint" if isinstance(at, tuple) else "resumed at prompt end" if at == "top" and not ids
+                       else "resumed at checkpoint" if at else "resumed" if given else "resumed by tokens")
                 self.mark_n[1] += isinstance(at, tuple)
             else:
                 sess = self.session(sid, True)
@@ -1788,6 +1867,10 @@ class Engine:
                 pos0 = len(sess.hist) - len(sess.pending)
                 if pos0 < len(hb) < len(full) and full[:len(hb)] == hb:
                     ckpt_at = self.ckpt_at(len(hb), pos0)
+            if self.prompt_ckpt and self.top_ckpt and not cont and ids:  # and one where the prompt ends, with its logits
+                top = 1
+                if self.continues(M, think, text):  # later prompts start with this one: the history checkpoint is not needed
+                    top, ckpt_at = 2, 0
             if self.mark_on:
                 marks = self.mark_cuts(sess, M, think, text, full, len(sess.hist) - len(sess.pending), ckpt_at, imgs)
         self.last_sid = sess.sid
@@ -1798,7 +1881,7 @@ class Engine:
         if [x[2] for x in sess.imgs + new] != [x[2] for x in spans]:  # the images the sequence holds and the prompt's
             raise RuntimeError(f"{sess.sid}: the sequence's images do not match the prompt's")
         out, st = self.turn(sess, ids, cap, emit, len(sess.hist) if how == "fresh, prefix new" else 0, ckpt_at, ch, alive, stopper, budget,
-                            marks, bool(req.get("stream")), new, imgs)
+                            marks, bool(req.get("stream")), new, imgs, **({"top": top} if top else {}))
         if st["stopped"] == "think_budget":
             out, st = self.close_thinking(sess, out, st, cap, emit, ch, alive, stopper)
         sess.msgs, sess.tools, sess.think = [dict(m) for m in msgs], tools, think
@@ -1806,6 +1889,19 @@ class Engine:
         if sampler:
             st["seed"] = sampler.seed
         return out, st
+
+    top_ckpt = True  # prompt-end checkpoints (serve_conc.py's engine keeps none)
+
+    def continues(self, M, think, text):
+        """Whether the prompts after this one (text, of messages M) start with all of it, its generation prompt included, as the
+        chat template renders an answer after it: then a checkpoint at its end serves every later turn the history checkpoint
+        would. Not so where the template renders an earlier answer otherwise than the generation prompt began it (DeepSeek-V4.1
+        thinking without tools: <think> opens the answer, </think> stands for it once a later user message drops its reasoning)."""
+        try:
+            nxt = self.E.history(list(M) + [{"role": "assistant", "content": "x", "reasoning_content": "r"}], think)
+        except (ValueError, NotImplementedError, AssertionError, KeyError, TypeError):
+            return False
+        return bool(nxt) and nxt.startswith(text) and len(nxt) > len(text)
 
     def close_thinking(self, sess, out, st, cap, emit, ch, alive, stopper):
         """The thinking budget reached (the turn stopped there, its last token pending): the end of the thinking
@@ -3142,8 +3238,8 @@ class Handler(BaseHTTPRequestHandler):
         self.write(b"data: [DONE]\n\n")
 
     def chat(self, req, sid, stream, given=True):
-        """n choices one after the other (each a turn; the later ones go on from the first one's checkpoint, so they prefill
-        only the generation prompt; sampled, choice i draws its own noise from the same seed)."""
+        """n choices one after the other (each a turn; the later ones start at the first one's prompt-end checkpoint, so they
+        prefill nothing; sampled, choice i draws its own noise from the same seed)."""
         n = req.get("n") or 1
         if isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= self.max_n:
             raise ValueError(f"n must be from 1 to {self.max_n} (--max-n), got {n!r}")
@@ -3460,8 +3556,10 @@ def main(prepare=None):
                          "prefilled only from the last boundary before the change; a budget under about three states at a whole "
                          "context leaves no room for them (the log says so and the size)")
     ap.add_argument("--no-prompt-checkpoint", action="store_true",
-                    help="do not save each conversation's state where its prompt's history ends (a resent history whose last answer "
-                         "comes back changed then starts over from the system prefix)")
+                    help="do not save each conversation's state where its prompt's history ends, nor where the prompt itself ends "
+                         "(with its last logits: the same prompt again, a retry, a regenerate or the later choices of n, then "
+                         "prefills its generation prompt or all of it, and a resent history whose last answer comes back changed "
+                         "starts over from the system prefix)")
     ap.add_argument("--state-dir", default=os.path.expanduser("~/.cache/stblarge"))
     ap.add_argument("--kv-shared", metavar="HOST:PORT", default=os.environ.get("STBL_KV_SHARED") or None,
                     help="also keep prefix snapshots in this Kvrocks / Redis, shared with other servers of the same model and engine "
