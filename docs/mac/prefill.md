@@ -291,6 +291,82 @@ The compute column uses the attention proxy x 2. The `attn` module's real kernel
 - These can be borrowed from the expert cache's slots during the pass, as CUDA does. The expert part can also run in
   position sub-batches without more reads: the expert stays in its slot for the layer, and only the decode repeats.
 
+## The tail (`STBL_MAC_PREFILL_TAIL`, default on)
+
+Past the last kv source (layer 20), a layer keeps nothing but its window ring of 128 positions. Its attention reads the
+compressed rows and index keys of layers 2 / 8 / 14 / 20 (written for every row by then), its picks come from its own
+index query (layers 24 / 28 / 32 / 36, against layer 20's keys and candidate flags) or from the last source's picks of the
+same row (PICKS), and the window. So after layer 20, the last row's logits and the state that decode reads need only:
+
+- at layer il > 20, the attention and FFN output of the rows that layer il + 1 reads (the last row at layer 39),
+- the window KV of those rows' 127 predecessors and of the last 128 positions (decode's window; the drafter's captures
+  of layers 37 .. 39 are their inputs at the last 128 positions),
+- so the input of rows aw[il] .. n - 1, where n - aw[il] is about 128 + 127 x (39 - il): 2,541 rows at layer 21, 128 at
+  layer 39 (ds41-fast's `ced_exact_win_tail_for_layer`).
+
+`prefill::run` therefore runs layer il's attention for rows aw[il] .. n - 1 and its FFN (FFN front, router, shared and
+routed experts, MoE sum) for rows af[il] .. n - 1, af[il] = aw[il + 1]. Layer 20 runs its attention for every row (its
+compressor, index keys, candidate flags and picks) and its FFN from af[20]. Rows aw .. af - 1 run the attention only to
+write their window KV with the same calls as before; their outputs (from windows that reach rows not computed) are
+dropped. Layers up to 19 are unchanged.
+
+**Exact.** Both starts are rounded down to whole attention calls (128 rows) from their pass's start, so every row still
+computed goes through the same `attn_encode` calls as before (the prompt pass's linear kernels run in FastScope, where a
+call's row count changes the sum order) and the same 16-row block calls. The shared expert starts at a multiple of 256
+rows with the tile the whole pass would take, so its rows sit at the same places of the same `pf_gemm` tiles. The routed
+experts of a layer see fewer rows; each expert's rows keep their order and are computed by tiles planned from its own
+count, and the outputs came out bit for bit equal. `attn_skip_to` lets a layer's first call start past positions it never
+wrote. With the tail the rounding costs about one call per layer: layer 21 starts at row 13,312 of 15,834 (exact need
+13,293), layer 39 at 15,616 (its FFN at 15,744).
+
+Checked bit for bit (logits of the last position and 16 greedy decode tokens, tail off against on): 3,823, 4,500
+(two passes), 15,834 and 22,435 positions (six passes, candidate flags kept per position), `prefill_bits.py tail`; the
+bench gates bfcl-multiple_0 and lbv2-66f39aa7 (64 tokens) give the reference `gen_ids` and `top`.
+
+**Speed**, M5 Max, 90 GiB, a fresh process each (cold expert cache), drafter off:
+
+| prompt | tail off (as before) | tail on, read-ahead 1 layer | tail on, read-ahead 8 layers, landed first (default) |
+|---|---|---|---|
+| lbv2-66f39aa7, 15,834 | 307.5 tok/s | 434 | 479 to 481 |
+| lbv2-66fcf2f2, 22,435 | 294 to 304 | 470 | 485 |
+| tau-airline-113, 3,823 | 176 | 196 | 192 to 210 |
+
+At 15.8K the GPU time drops from 50.4 s to 29.5 s (dense 36.3 -> 21.4 s, experts 14.0 -> 8.1 s), and the SSD becomes the
+limit in the tail's layers, which compute less than their experts take to read: with one layer of read-ahead 6.7 s of the
+run waited for reads. Short prompts barely change: a cold 4K prompt is read-bound in every layer (12 s of its 20 s).
+
+**What the cache keeps.** The prompt's expert counts weigh what the cache keeps for decode (`experts::prompt_counts`).
+Counted over the tail's fewer rows, the late layers' experts weighed less and went first after the prompt: decode after
+15.8K tokens fell from 12.5 to 9.8 tok/s. Each pass's counts are scaled to its whole row count, and the experts of a layer
+the tail skipped for a whole pass get that pass's share of the age the counts are weighed against (`prompt_counts`'s
+`scale` and `add`): decode after the same prompt is back to 11.5 to 11.8 tok/s (tail off: 12.5, within run to run noise
+of the misses per token, 39 to 44 against 41).
+
+`STBL_MAC_PREFILL_TAIL=0` turns it off. It is off on the ANE path (`STBL_MAC_ANE=1`, whose attention runs in fixed
+512-row shapes; ane.md), with `STBL_MAC_PREFILL_DUMP`, and for a model whose window is not 128 or whose candidate or Engram
+layers come after its last kv source.
+
+## Read-ahead depth and landed-first experts
+
+- `STBL_MAC_PREFILL_DEPTH` (layers pinned and read ahead of the one computing; 1 = the next layer only, as before): the SSD
+  keeps reading through the first 20 layers, whose compute hides it, for the tail's layers. Capped by the cache (all of a
+  layer's 384 experts per layer ahead; 8 fit at 90 GiB). A low-priority read still queued when its layer's last pin goes
+  (never routed) is dropped (`ExpertCache::release`). Kept, such reads of a prompt that routes to few experts per layer
+  (`prefill_bits.py`'s repeated text: 90 to 230 of 384) piled up once the tail made the late layers fast: they filled every
+  slot with reads nobody waited for, until a layer could not pin its own experts ("the expert cache could not pin the
+  layer's experts" at layer 38 of 4,500 tokens). On the ANE path the depth counts only the slots left while the helper's
+  models hold the shed part of the cache.
+- `STBL_MAC_PREFILL_LANDED_FIRST` (default on): when some of a pass's experts are still being read, those already landed
+  go to the GPU in their own command buffer first, while the rest land (`experts::landed`). Each expert is computed as
+  before: the same bits.
+- Tried, exact, no gain: capping the routed experts' tile rows at 128 or 64 (`STBL_MAC_PREFILL_EXP_TILE`, default 256:
+  bit for bit, 471 to 481 tok/s either way), and committing the dense step in 1,024-row command buffers as it is encoded
+  (host encoding no longer waited on, 2.4 -> 1.0 s, but the GPU time grew as much; removed). In the tail's profile at
+  15.8K (GPU s) attention is 14.7 of 19.6 dense. Leaving pieces out (timing only): the output projections wo_a + wo_b
+  about 5.0, wq_b 2.8, the sparse attention core 3.1, the rest (wq_a + wkv, compressors, indexer) about 3.8. The linear
+  parts are FP8 GEMMs already at the call grid exactness needs; the core keeps the official kernel's sum order, which a
+  fused attention kernel has to keep too to stay exact.
+
 ## Not done
 
 - (Done since: `prefill::run` runs layers outer and passes inner. Each layer's experts are read once per prompt, the

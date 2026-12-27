@@ -57,6 +57,8 @@ int resolve(Store *x, int n, const Route &r);
 bool wait(Store *x, int group, uint64_t timeout_ns, std::string &err, const std::atomic<int64_t> *stop = nullptr);
 // The group's distinct experts still being read (0: wait would not block).
 int pending(Store *x, int group);
+// out[i] = 1 when expert ids[i] of group is cached and its read has landed (the prompt pass computes those first)
+int landed(const Store *x, int group, const int32_t *ids, int n, uint8_t *out);
 // The GPU is past the group's experts: its pins go.
 void release(Store *x, int group);
 // Reads the listed experts of `group` ahead (guesses: demand reads go first; a guess not routed when its group is acquired
@@ -80,7 +82,9 @@ id<MTLBuffer> ahead_guess(Store *x, int group, int d);  // d in 2 .. lookahead(x
 // The layer-wise prompt pass (prefill): prompt(x, true) before it, prompt(x, false) after; prompt_counts after a
 // group's resolve, each expert's token count in the prompt. The cache then keeps each layer's most used experts.
 void prompt(Store *x, bool on);
-void prompt_counts(Store *x, int group, const int *experts, const int *counts, int n, float scale = 1);  // scale: the weights times this
+// scale: the weights times this; add: added to each listed expert's weight (the prompt pass's tail: the passes it skipped,
+// whose acquires would each have counted the expert once)
+void prompt_counts(Store *x, int group, const int *experts, const int *counts, int n, float scale = 1, float add = 0);
 // The prompt pass runs each layer over all its passes before the next layer. keep(x, group) after a pass's resolve sets
 // the group's pins aside: the group's next resolve adds to them instead of releasing them, and release(x, group) drops
 // them all. pin_ahead(x, group, ids, n) pins the listed experts of a group (kept likewise until release) and starts the

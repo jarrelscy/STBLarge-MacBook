@@ -4,6 +4,8 @@
 
 Checks, each by the last position's logits (bit for bit) and the greedy tokens of 16 decode steps after:
   same       one prompt prefilled twice (from stbl_reset): equal                                   (guaranteed)
+  tail       the prompt pass with its tail (STBL_MAC_PREFILL_TAIL, the default) against every position through every layer
+             (STBL_MAC_PREFILL_TAIL=0): equal                                                        (guaranteed)
   saved      a prefix prefilled, stbl_state_save, reset, stbl_state_load, the rest prefilled; against the same split without
              the save: equal                                                                          (guaranteed)
   split      a prefix then the rest, against the whole prompt in one call                          (not guaranteed: reported)
@@ -24,6 +26,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, "stbl"))  # model_registry imports its siblings (ckpt_native) by name
 FAILS = []
 
 
@@ -36,7 +39,7 @@ def main():
     args = ap.parse_args()
     os.environ.setdefault("STBL_DSPARK", "0")
     os.environ.setdefault("STBL_MEM_CAP_GIB", "90")
-    from stbl import model_registry
+    import model_registry
 
     lib = ctypes.CDLL(args.lib)
     V, I = ctypes.c_void_p, ctypes.c_int
@@ -113,6 +116,15 @@ def main():
     n = len(ids)
     whole = seq(ids)
     compare("same", whole, seq(ids), True)
+    tail_env = os.environ.get("STBL_MAC_PREFILL_TAIL")
+    os.environ["STBL_MAC_PREFILL_TAIL"] = "0"
+    full = seq(ids)
+    os.environ["STBL_MAC_PREFILL_TAIL"] = "1"
+    compare("tail", seq(ids), full, True)
+    if tail_env is None:
+        del os.environ["STBL_MAC_PREFILL_TAIL"]
+    else:
+        os.environ["STBL_MAC_PREFILL_TAIL"] = tail_env
     for a in (1000, 4096, 4100):
         if a < n:
             split = seq(ids[:a], ids[a:])

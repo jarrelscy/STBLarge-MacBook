@@ -296,6 +296,11 @@ void attn_set_filled(AttnModule *m, int pos) {
     for (auto &l : m->L) l.next_pos = pos;
 }
 
+void attn_skip_to(AttnModule *m, int layer, int pos) {
+    AttnLayerState &l = m->L.at(layer);
+    l.next_pos = std::max(l.next_pos, pos);
+}
+
 // ---- encoding helpers ------------------------------------------------------------------------------------------------
 
 static void set_ps(AttnModule *m, id<MTLComputeCommandEncoder> e, const std::string &k) { [e setComputePipelineState:m->ps.at(k)]; }

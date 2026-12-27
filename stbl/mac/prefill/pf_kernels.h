@@ -88,7 +88,9 @@ struct PfExperts {
 // The row tiles of a batch: each expert's rows in tiles of 256, the rest in the smallest tile that holds it (each
 // tile decodes the expert's weights once, so the fewest tiles that cover the rows). force_rows (32 / 64 / 128 / 256):
 // every tile that size instead.
-void pf_expert_tiles(const std::vector<int> &cnt, std::vector<int> &items, int cls[5], int force_rows = 0);
+// max_rows (32, 64, 128 or 256): the widest tile; an expert's rows are covered by tiles of max_rows, the rest by the
+// smallest that holds it
+void pf_expert_tiles(const std::vector<int> &cnt, std::vector<int> &items, int cls[5], int force_rows = 0, int max_rows = 256);
 // gate/up (one product over w1 and w3 rows), SwiGLU (+ routing weight) fused with act_quant, down into eo. Three
 // dispatches, with memory barriers between them.
 void pf_experts(PfCtx &c, id<MTLComputeCommandEncoder> enc, const PfExperts &e);

@@ -193,7 +193,8 @@ void pf_gather_rows(PfCtx &c, id<MTLComputeCommandEncoder> enc, PfBuf x, PfBuf x
     [enc dispatchThreads:MTLSizeMake(k / 4, rows, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
-void pf_expert_tiles(const std::vector<int> &cnt, std::vector<int> &items, int cls[5], int force_rows) {
+void pf_expert_tiles(const std::vector<int> &cnt, std::vector<int> &items, int cls[5], int force_rows, int max_rows) {
+    const int mc = max_rows <= 32 ? 0 : max_rows <= 64 ? 1 : max_rows <= 128 ? 2 : 3, mr = 32 << mc;
     static const int rows[4] = {32, 64, 128, 256};
     std::vector<int> by[4];
     for (int e = 0; e < (int)cnt.size(); e++) {
@@ -203,7 +204,7 @@ void pf_expert_tiles(const std::vector<int> &cnt, std::vector<int> &items, int c
             continue;
         }
         int m = 0;
-        for (; cnt[e] - m >= 256; m += 256) by[3].push_back(e), by[3].push_back(m);
+        for (; cnt[e] - m >= mr; m += mr) by[mc].push_back(e), by[mc].push_back(m);
         const int r = cnt[e] - m;
         if (r > 0) {
             const int c = r <= 32 ? 0 : r <= 64 ? 1 : r <= 128 ? 2 : 3;

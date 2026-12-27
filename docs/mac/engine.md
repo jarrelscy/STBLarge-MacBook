@@ -422,6 +422,7 @@ for bit `stbl_step_n` in chunks of 8, so how a prompt is cut never changes a bit
 | drafting on = drafting off (greedy) | yes | bench_suite A/B |
 | the same calls from the same state give the same bits: run to run, process to process, whatever the expert cache holds | yes | `prefill_bits.py` `same` (cold cache, then warm) |
 | a state saved and loaded goes on as the sequence it was saved from | yes | `prefill_bits.py` `saved@N` |
+| the prompt pass's tail (`STBL_MAC_PREFILL_TAIL`, on) = every position through every layer (`=0`) | yes | `prefill_bits.py` `tail` |
 | `stbl_prefill` = `stbl_step_n` in chunks of 8 | **no** | `prefill_bits.py` `exact`, `short` |
 | one `stbl_prefill` of a prompt = several over its pieces | **no** (a cut at 4,096, a whole pass, measured bit for bit) | `prefill_bits.py` `split@N` |
 
@@ -447,7 +448,7 @@ Measured (`prefill_bits.py`, the same run): one prompt twice, cold cache then wa
 2.98, greedy tokens differ from the 5th decode step on (a near tie). For scale, the official implementation's own logits
 move by up to 4.5 when only its chunking changes (docs/mac/ref.md).
 
-What serve.py does with it. It relies on the four "yes" rows and on nothing else:
+What serve.py does with it. It relies on the first four "yes" rows and on nothing else:
 
 - A prefix snapshot is made by prefilling the prefix, saving, then prefilling the rest; a later "prefix hit" loads it and
   prefills the rest: the same calls from the same state, so a hit gives exactly what the request that made it gave. A

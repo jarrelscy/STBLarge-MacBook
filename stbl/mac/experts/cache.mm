@@ -26,12 +26,12 @@ std::string CacheStats::str() const {
   char b[768];
   snprintf(b, sizeof b,
            "lookups %llu hits %llu (%.2f%%) misses %llu | guesses %llu: hit %llu late %llu demoted %llu "
-           "abandoned %llu cancelled %llu | evictions %llu | read %.3f GB in %llu pieces, %llu errors, %llu CRC errors, moves+CRC %.2f ms | "
+           "abandoned %llu cancelled %llu | evictions %llu, ahead dropped %llu | read %.3f GB in %llu pieces, %llu errors, %llu CRC errors, moves+CRC %.2f ms | "
            "wait %.3f ms total over %llu waits (%llu blocked)",
            (unsigned long long)lookups, (unsigned long long)hits, lookups ? 100.0 * hits / lookups : 0.0,
            (unsigned long long)misses, (unsigned long long)guesses, (unsigned long long)guess_hits,
            (unsigned long long)guess_late, (unsigned long long)guess_demoted, (unsigned long long)guess_abandoned,
-           (unsigned long long)guess_cancelled, (unsigned long long)evictions, bytes_read / 1e9,
+           (unsigned long long)guess_cancelled, (unsigned long long)evictions, (unsigned long long)ahead_dropped, bytes_read / 1e9,
            (unsigned long long)pieces_read, (unsigned long long)read_errors, (unsigned long long)crc_errors, move_seconds * 1e3, wait_seconds * 1e3,
            (unsigned long long)waits, (unsigned long long)waits_blocked);
   return b;
@@ -659,6 +659,18 @@ bool ExpertCache::wait_for(const Lease& l, uint64_t timeout_ns, std::string* err
   return ok;
 }
 
+int ExpertCache::landed(int layer, const int* experts, int n, uint8_t* out) const {
+  std::lock_guard<std::mutex> g(mu_);
+  int k = 0;
+  for (int i = 0; i < n; ++i) {
+    const int e = experts[i];
+    const int s = layer >= 0 && layer < cfg_.max_layers && e >= 0 && e < cfg_.max_experts ? where_[key(layer, e)] : -1;
+    out[i] = s >= 0 && slots_[s].st == St::Ready;
+    k += out[i];
+  }
+  return k;
+}
+
 int ExpertCache::pending(const Lease& l) const {
   std::lock_guard<std::mutex> g(mu_);
   std::vector<int> seen;
@@ -720,7 +732,31 @@ void ExpertCache::slot_refs(const Lease& l, SlotRef* out) const {
 void ExpertCache::release(Lease& l) {
   if (!l.valid()) return;
   std::lock_guard<std::mutex> g(mu_);
-  for (int s : l.slots) slots_[s].pins--;
+  for (int s : l.slots) {
+    Slot& x = slots_[s];
+    // A low-priority read (pin_ahead) still queued when its last pin goes was never routed to: its layer is done, so the
+    // read is dropped (pieces in flight finish into a slot that is then freed). Kept, such reads of a prompt whose layers
+    // route to few experts (a repeated text: 140 of 384) filled every slot with reads that no one waits for, faster than
+    // the SSD drained them, until a layer could not pin its own experts.
+    if (--x.pins == 0 && x.st == St::Reading && !x.demand && !x.guess) {
+      int claimed_now = 0;
+      for (int i = 0; i < x.n_pieces; ++i)
+        if (!x.pieces[i].claimed) {
+          x.pieces[i].claimed = 1;
+          ++claimed_now;
+        }
+      x.pending -= claimed_now;
+      if (x.key >= 0 && where_[x.key] == s) where_[x.key] = -1;
+      if (x.pending == 0) {
+        x.key = -1;
+        x.st = St::Free;
+        free_.push_back(s);
+      } else {
+        x.abandoned = true;
+      }
+      ++st_.ahead_dropped;
+    }
+  }
   l.layer = -1;
 }
 

@@ -86,6 +86,7 @@ struct CacheStats {
   uint64_t guess_late = 0;                          // routed guesses still reading at acquire (counted in misses)
   uint64_t guesses = 0, guess_cancelled = 0, guess_abandoned = 0, guess_demoted = 0;
   uint64_t evictions = 0;
+  uint64_t ahead_dropped = 0;                       // pin_ahead reads dropped at release, never routed to
   uint64_t bytes_read = 0, pieces_read = 0, read_errors = 0, crc_errors = 0;
   double move_seconds = 0;  // reader threads moving aligned reads into place and checking CRCs (verify_crc)
   double wait_seconds = 0;                          // time blocked in wait()
@@ -137,6 +138,8 @@ class ExpertCache {
   // The same with a timeout (0: none); false with *err on a failed read or a timeout.
   bool wait_for(const Lease& l, uint64_t timeout_ns, std::string* err, const std::atomic<int64_t>* stop = nullptr);
   int pending(const Lease& l) const;  // distinct slots of the lease still reading
+  // out[i] = 1 when expert experts[i] of layer is in a slot whose read has landed; returns how many
+  int landed(int layer, const int* experts, int n, uint8_t* out) const;
   void slot_refs(const Lease& l, SlotRef* out) const;  // one per expert of the lease
   void release(Lease& l);
   // A prompt pass's read-ahead: pins the experts (distinct), starting reads of those not present at low priority (behind

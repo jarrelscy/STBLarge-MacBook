@@ -88,6 +88,10 @@ void attn_set_skip(AttnModule *m, int bits);  // debugging: 1 skips the compress
 // The caches hold positions 0 .. pos - 1 (written by the prefill, or garbage for a timing run): the next call may start
 // at pos.
 void attn_set_filled(AttnModule *m, int pos);
+// The prompt pass's tail (stbl/mac/prefill): layer `layer`'s next call may start at pos, the positions before it not
+// written (no later call reads them: only a layer that keeps nothing but its window ring, for positions more than a
+// window before every row still computed). Never moves the layer back.
+void attn_skip_to(AttnModule *m, int layer, int pos);
 
 // Bytes the caches take per token of context (all layers), and the fixed bytes (window rings, state rings, scratch).
 size_t attn_kv_bytes_per_token(const AttnConfig &c);
