@@ -1,8 +1,8 @@
 <!-- README.zh-CN.md is this page in 简体中文: change them together. -->
 
-> **This branch (`mac-dsv41`) runs DeepSeek-V4.1-Flash-1214 on a 128 GB Apple silicon Mac** with Metal kernels: 22.5
-> tok/s average decode under a 90 GiB memory cap, about the speed of one DGX Spark, with the released weights as they
-> are. Install with one command:
+> **This branch (`mac-dsv41`) runs DeepSeek-V4.1-Flash-1214 on a 128 GB Apple silicon Mac** with Metal kernels: 23.5
+> tok/s average decode under a 90 GiB memory cap (22.5 without the optional compact expert copy), about the speed of one
+> DGX Spark, and long prompts prefilled at about 520 tok/s, with the released weights as they are. Install with one command:
 >
 > ```bash
 > curl -fsSL https://raw.githubusercontent.com/jarrelscy/STBLarge-MacBook/mac-dsv41/scripts/mac-setup.sh | bash

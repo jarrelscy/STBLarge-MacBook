@@ -11,34 +11,36 @@ Tested only on an Apple M5 Max (40-core GPU, 128 GB), macOS 27.2.1 (Darwin 27.2.
 ## Speed
 
 Decode speed in tokens per second, from `scripts/bench_suite.py` at its defaults: one sample per process, cold start,
-greedy, DSpark drafting on. Measured on the M5 Max above: under the default 90 GiB memory cap on 2026-12-21, and under a
-100 GiB cap (`STBL_MEM_CAP_GIB=100`) on 2026-12-20. Both write the same tokens. The DGX Spark figures are the README's
+greedy, DSpark drafting on. Measured on the M5 Max above: under the default 90 GiB memory cap on 2026-12-28 (compact
+expert slots, prompt lookup, the faster routed-expert pass) and 2026-12-21, and under a 100 GiB cap
+(`STBL_MEM_CAP_GIB=100`) on 2026-12-20. All three write the same tokens. The DGX Spark figures are the README's
 chart.
 
-| Sample | Mac, 90 GiB cap | Mac, 100 GiB cap | DGX Spark |
-|---|---:|---:|---:|
-| Code, C | 29.9 | 32.5 | 31.0 |
-| Code, Python | 25.8 | 28.3 | 26.7 |
-| Tool call, simple | 25.8 | 28.0 | 26.4 |
-| Tool call, parallel | 21.1 | 23.2 | 26.2 |
-| Tool call, multiple | 25.2 | 28.1 | 26.2 |
-| Airline support | 20.4 | 22.6 | 22.2 |
-| Chat | 22.8 | 24.1 | 19.3 |
-| Long document 1 (15,834-token prompt) | 18.2 | 20.5 | 21.3 |
-| Long writing, English | 21.5 | 21.0 | 18.4 |
-| Long writing, Chinese | 20.7 | 20.4 | 19.0 |
-| Essay, Chinese | 19.6 | 20.4 | 17.4 |
-| Story, English | 19.4 | 19.5 | 15.5 |
-| **Average of these 12** | **22.5** | **24.1** | **22.5** |
+| Sample | Mac, 90 GiB cap, 2026-12-28 | Mac, 90 GiB cap, 2026-12-21 | Mac, 100 GiB cap | DGX Spark |
+|---|---:|---:|---:|---:|
+| Code, C | 31.5 | 29.9 | 32.5 | 31.0 |
+| Code, Python | 27.0 | 25.8 | 28.3 | 26.7 |
+| Tool call, simple | 27.2 | 25.8 | 28.0 | 26.4 |
+| Tool call, parallel | 22.7 | 21.1 | 23.2 | 26.2 |
+| Tool call, multiple | 26.9 | 25.2 | 28.1 | 26.2 |
+| Airline support | 22.2 | 20.4 | 22.6 | 22.2 |
+| Chat | 23.7 | 22.8 | 24.1 | 19.3 |
+| Long document 1 (15,834-token prompt) | 18.6 | 18.2 | 20.5 | 21.3 |
+| Long writing, English | 21.9 | 21.5 | 21.0 | 18.4 |
+| Long writing, Chinese | 20.8 | 20.7 | 20.4 | 19.0 |
+| Essay, Chinese | 19.7 | 19.6 | 20.4 | 17.4 |
+| Story, English | 19.8 | 19.4 | 19.5 | 15.5 |
+| **Average of these 12** | **23.5** | **22.5** | **24.1** | **22.5** |
 
-- Long document 2 (a 22,435-token prompt) decodes at 19.9 tokens per second (21.7 under the 100 GiB cap).
+- Long document 2 (a 22,435-token prompt) decodes at 20.3 tokens per second on 2026-12-28 (19.9 on 2026-12-21, 21.7
+  under the 100 GiB cap).
 - Prefill of the two long prompts was 284 and 293 tokens per second at the time of the table, against the Spark's 277.
   The prompt pass runs layer by layer, so each layer's experts are read from the SSD once per prompt. Its attention runs
   128 rows per call, with each row's sums in the same order as at one row.
 - Since 2026-12-28 the prompt pass skips the rows that no later layer reads: past layer 20 each layer keeps only a
   128-position window, so layer 39 computes one row. It also reads experts up to 8 layers ahead and computes cached
   experts while the misses load ([prefill.md](prefill.md)). The same bits as before. Long document 1 (15,834 tokens)
-  now prefills at about 500-510 tokens per second and Long document 2 (22,435 tokens) at about 485. A 4K prompt gains
+  now prefills at 516 tokens per second and Long document 2 (22,435 tokens) at 537 (2026-12-28 table run). A 4K prompt gains
   less (about 176 to 210), since it waits on the SSD.
 - With the opt-in ANE prefill (`STBL_MAC_ANE=1`, below) the long prompts now prefill at about 560-640 tokens per
   second.
@@ -46,7 +48,7 @@ chart.
   packed losslessly, 3.4% smaller per expert ([experts.md](experts.md), "Compact slots"). Pointing the engine at it
   with `STBL_MAC_EXPERTS_DIR=~/models/DeepSeek-V4.1-Flash-1214.mac-experts-c` fits 3.5% more experts in the cache and
   measured 3-7% faster decode. Prompt lookup drafting (`STBL_PLD`, on) copies repeated stretches of the context as
-  drafts. The table above predates both and was not measured again.
+  drafts. The 2026-12-28 column uses both.
 - What limits decode is reading routed experts from the SSD. The expert cache is 75.6 GiB under the 90 GiB cap and
   85.6 GiB under the 100 GiB cap, against about 104 GiB on the Spark.
 - Under the 100 GiB cap the cache takes two Metal buffers, since one is at most 80.6 GiB on this GPU
