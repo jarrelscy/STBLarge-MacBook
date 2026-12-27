@@ -32,11 +32,21 @@ chart.
 | **Average of these 12** | **22.5** | **24.1** | **22.5** |
 
 - Long document 2 (a 22,435-token prompt) decodes at 19.9 tokens per second (21.7 under the 100 GiB cap).
-- Prefill of the two long prompts is 284 and 293 tokens per second, against the Spark's 277. The prompt pass runs
-  layer by layer, so each layer's experts are read from the SSD once per prompt, and the next layer's are read while
-  this one computes. Its attention runs 128 rows per call, with each row's sums in the same order as at one row.
-- With the opt-in ANE prefill (`STBL_MAC_ANE=1`, below) the same prompts prefill at 381 to 401 tokens per second on
-  a quiet machine.
+- Prefill of the two long prompts was 284 and 293 tokens per second at the time of the table, against the Spark's 277.
+  The prompt pass runs layer by layer, so each layer's experts are read from the SSD once per prompt. Its attention runs
+  128 rows per call, with each row's sums in the same order as at one row.
+- Since 2026-12-28 the prompt pass skips the rows that no later layer reads: past layer 20 each layer keeps only a
+  128-position window, so layer 39 computes one row. It also reads experts up to 8 layers ahead and computes cached
+  experts while the misses load ([prefill.md](prefill.md)). The same bits as before. Long document 1 (15,834 tokens)
+  now prefills at about 500-510 tokens per second and Long document 2 (22,435 tokens) at about 485. A 4K prompt gains
+  less (about 176 to 210), since it waits on the SSD.
+- With the opt-in ANE prefill (`STBL_MAC_ANE=1`, below) the long prompts now prefill at about 560-640 tokens per
+  second.
+- Compact expert slots (opt-in, same bits): `pack --compact-from` writes a copy of the packed experts with the scales
+  packed losslessly, 3.4% smaller per expert ([experts.md](experts.md), "Compact slots"). Pointing the engine at it
+  with `STBL_MAC_EXPERTS_DIR=~/models/DeepSeek-V4.1-Flash-1214.mac-experts-c` fits 3.5% more experts in the cache and
+  measured 3-7% faster decode. Prompt lookup drafting (`STBL_PLD`, on) copies repeated stretches of the context as
+  drafts. The table above predates both and was not measured again.
 - What limits decode is reading routed experts from the SSD. The expert cache is 75.6 GiB under the 90 GiB cap and
   85.6 GiB under the 100 GiB cap, against about 104 GiB on the Spark.
 - Under the 100 GiB cap the cache takes two Metal buffers, since one is at most 80.6 GiB on this GPU
@@ -64,7 +74,9 @@ Prefill on Long document 1 (15,834 tokens), 90 GiB cap, single runs with other a
 
 Decode after the prompt is about the same either way, since the cache is the same size (serve: 14.4 tok/s off, 15.7
 on). On a quiet machine prefill went from 285-289 to 389-401 tok/s, and chip energy per prompt token from 0.21 to about
-0.14 J. See [ane.md](ane.md).
+0.14 J. These figures predate the 2026-12-28 tail change; with it, prefill is about 500 tok/s with the ANE off and
+about 560-640 with it on (Speed, above). `STBL_MAC_ANE_BACKEND=private` runs the same models through the private ANE
+API instead of Core AI, about 2% faster. See [ane.md](ane.md).
 
 ## Quality
 
