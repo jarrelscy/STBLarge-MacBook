@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <random>
 #include <string>
 #include <vector>
@@ -66,7 +67,19 @@ int main(int argc, char **argv) {
         printf("L%d private program: load %.0f ms (%s)\n", L, lp, compiled ? "compiled" : "cached");
         for (const K &k : kinds) {
             T x = tensor(dev, k.cin);
-            for (size_t i = 0; i < (size_t)S * k.cin; i++) x.p[i] = (__fp16)(nd(rng) * k.scale);
+            // DIST=heavy: magnitudes over several decades, 1% FP16 subnormals and a few values near the top of FP16's range
+            const bool heavy = getenv("DIST") && !strcmp(getenv("DIST"), "heavy");
+            std::uniform_real_distribution<float> ud(0.f, 1.f);
+            for (size_t i = 0; i < (size_t)S * k.cin; i++) {
+                float v = nd(rng) * k.scale;
+                if (heavy) {
+                    const float u = ud(rng);
+                    v *= std::exp(1.5f * nd(rng));
+                    if (u < 0.01f) v = (nd(rng) > 0 ? 1 : -1) * 3e-6f * ud(rng);  // subnormal (< 6.1e-5)
+                    else if (u < 0.0102f) v = (nd(rng) > 0 ? 1 : -1) * 2000.f;
+                }
+                x.p[i] = (__fp16)v;
+            }
             std::vector<T> oc, op;
             for (auto &o : k.outs) oc.push_back(tensor(dev, o.second)), op.push_back(tensor(dev, o.second));
             // Core AI
