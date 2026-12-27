@@ -130,10 +130,11 @@ int Linear::cols_instance(int ncol) {
 id<MTLComputePipelineState> Linear::pipeline(const char *kind, Fmt fmt, int g, int rs, int nc, std::string *err) {
     char name[96];
     const bool tc = strcmp(kind, "tcgu") == 0 || strcmp(kind, "tcdn") == 0;
-    const bool wide = strcmp(kind, "wide") == 0;
+    const bool wideb = strcmp(kind, "wideb") == 0;  // lin_gemv_wide on bfloat operands (FP8)
+    const bool wide = strcmp(kind, "wide") == 0 || wideb;
     const bool mma = strcmp(kind, "mma") == 0 || strcmp(kind, "gumma") == 0;
     const bool xmma = strcmp(kind, "xmma") == 0 || strcmp(kind, "guxmma") == 0;  // g: G (lanes 32 / G), rs: NSG / KS
-    if (wide) snprintf(name, sizeof name, "lin_wide_%s_r%d_t%d", fmt_name(fmt), rs, nc);
+    if (wide) snprintf(name, sizeof name, "lin_%s_%s_r%d_t%d", kind, fmt_name(fmt), rs, nc);
     else if (xmma) snprintf(name, sizeof name, "lin_%s_%s_l%d_s%d_r%d", kind, fmt_name(fmt), 32 / g, rs, nc);  // nc: R row tiles
     else if (tc) snprintf(name, sizeof name, "lin_%s_m%d_s%d_k%d", kind, rs, nc, g ? g : 64);
     else if (mma) snprintf(name, sizeof name, "lin_%s_%s_r%d_t%d", kind, fmt_name(fmt), rs, nc);
@@ -143,7 +144,7 @@ id<MTLComputePipelineState> Linear::pipeline(const char *kind, Fmt fmt, int g, i
     if (it != impl_->pipes.end()) return it->second;
     char inst[160];
     if (wide)
-        snprintf(inst, sizeof inst, "\nLIN_WIDE(%s, %s, %d, %d)\n", fmt_enum(fmt), fmt_name(fmt), rs, nc);
+        snprintf(inst, sizeof inst, "\n%s(%s, %s, %d, %d)\n", wideb ? "LIN_WIDEB" : "LIN_WIDE", fmt_enum(fmt), fmt_name(fmt), rs, nc);
     else if (xmma)
         snprintf(inst, sizeof inst, "\n%s(%s, %s, %d, %d, %d)\n", strcmp(kind, "xmma") == 0 ? "LIN_XMMA" : "LIN_GU_XMMA",
                  fmt_enum(fmt), fmt_name(fmt), 32 / g, rs, nc);
@@ -425,7 +426,10 @@ void Linear::encode_gemv_wide(id<MTLComputeCommandEncoder> enc, Fmt fmt, int row
     }
     if (cfg.nsg > 8 || wr * wt > 16) throw std::invalid_argument("linear::gemv: wide config");
     std::string err;
-    id<MTLComputePipelineState> p = pipeline("wide", fmt, 0, wr, wt, &err);
+    // FP8: bfloat operands (lin_gemv_wide<.., 1>, rows_mma_bf: the same bits, the inputs being FP8-quantized; 3-26% faster
+    // at the attention's shapes). STBL_LIN_WIDEB=0: FP32 operands.
+    static const bool wideb = [] { const char *v = getenv("STBL_LIN_WIDEB"); return !v || !*v || atoi(v) != 0; }();
+    id<MTLComputePipelineState> p = pipeline(wideb && fmt == Fmt::FP8 ? "wideb" : "wide", fmt, 0, wr, wt, &err);
     if (!p) throw std::runtime_error(err);
     GemvArgs a = {};
     a.w_base = w_base, a.s_base = s_base;

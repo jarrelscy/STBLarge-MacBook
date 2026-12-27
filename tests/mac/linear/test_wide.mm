@@ -136,8 +136,9 @@ int main(int argc, char **argv) {
             double tw = 1e30, t16 = 1e30;
             for (int t = 0; t < 5; t++) tw = std::min(tw, d.run([&](id<MTLComputeCommandEncoder> e) { for (int r = 0; r < 4; r++) wide(e); }) / 4);
             for (int t = 0; t < 5; t++) t16 = std::min(t16, d.run([&](id<MTLComputeCommandEncoder> e) { for (int r = 0; r < 4; r++) by16(e); }) / 4);
-            printf("%-48s %d columns: %zu of %zu outputs differ; per 16 columns %.1f us wide, %.1f us in 16s (%.2fx)\n", s.name, cols,
-                   diff, nout, tw * 1e6 / (cols / 16), t16 * 1e6 / (cols / 16), t16 / tw);
+            const double tflops = 2.0 * (double)yrows * s.k * cols / tw / 1e12;
+            printf("%-48s %d columns: %zu of %zu outputs differ; per 16 columns %.1f us wide (%.1f TFLOPS), %.1f us in 16s (%.2fx)\n",
+                   s.name, cols, diff, nout, tw * 1e6 / (cols / 16), tflops, t16 * 1e6 / (cols / 16), t16 / tw);
             if (diff) g_fail++;
         }
         printf(g_fail ? "test_wide: FAILED\n" : "test_wide: all bit for bit\n");

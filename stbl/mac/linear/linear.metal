@@ -403,6 +403,59 @@ inline void rows_mma(device const uchar *wbase, device const uchar *sbase, uint 
     }
 }
 
+// rows_mma on bfloat operands, for FP8 weights in the prompt pass's wide calls (lin_gemv_wide<F_FP8, .., 1>): a decoded
+// weight (an E4M3 value times a power of two: 4 significant bits) and an input (FP8-quantized by act_quant before every FP8
+// product: 4 bits) are BF16 values exactly, and simdgroup_multiply_accumulate of bfloat operands into an FP32 accumulator
+// gives the bits of the FP32 one (the products are exact either way, then the same sequential FP32 FMA; measured bit for
+// bit on 0.26 M chains of 512 on the M5 Max). So each output has rows_mma's bits. The operands take half the registers
+// (more simdgroups resident): 3-26% faster at the attention's shapes (tests/mac/linear/test_wide).
+template <int R, int CT>
+inline void rows_mma_bf(device const uchar *wbase, device const uchar *sbase, uint row0, uint rows, uint nblk, uint sstride,
+                        thread device const float *(&xp)[2 * CT], uint ch0, uint cstep, uint lane,
+                        thread simdgroup_float8x8 (&acc)[R][CT]) {
+    using M = Mma<F_FP8>;
+    const uint q = lane / 4u;
+    const uint fm = (q & 4u) + (lane / 2u) % 4u, fn = (q & 2u) * 2u + (lane % 2u) * 2u;
+    const uint nch = nblk / 2u;
+    const uint rowbytes = nblk * 32u;
+    device const uchar *wr[R];
+    uint rr[R];
+    for (int r = 0; r < R; r++) {
+        rr[r] = min(row0 + 8u * uint(r) + fm, rows - 1u);
+        wr[r] = wbase + (ulong)rr[r] * rowbytes;
+    }
+    for (int r = 0; r < R; r++)
+        for (int t = 0; t < CT; t++) acc[r][t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint ch = ch0; ch < nch; ch += cstep) {
+        bfloat dv[R][16];  // the thread's 16 weights of each row tile: A elements st, 8 + st of step st (rows_mma's)
+        for (int r = 0; r < R; r++) {
+            const typename M::Raw raw = M::load(wr[r], ch, fn, sbase, rr[r], sstride);
+            float4 v[4];
+            M::decode(raw, v);
+            for (int i = 0; i < 16; i++) dv[r][i] = bfloat(v[i / 4][i % 4]);
+        }
+        bfloat xv[2 * CT][8];  // the inputs of the 8 steps: k 64 ch + 8 fm + st of the thread's 2 CT columns
+        for (int c = 0; c < 2 * CT; c++) {
+            device const float4 *p = (device const float4 *)(xp[c] + ch * 64u + fm * 8u);
+            const float4 x0 = p[0], x1 = p[1];
+            for (int i = 0; i < 4; i++) xv[c][i] = bfloat(x0[i]), xv[c][4 + i] = bfloat(x1[i]);
+        }
+        for (int st = 0; st < 8; st++) {
+            simdgroup_bfloat8x8 b[CT];
+            for (int t = 0; t < CT; t++) {
+                b[t].thread_elements()[0] = xv[2 * t][st];
+                b[t].thread_elements()[1] = xv[2 * t + 1][st];
+            }
+            for (int r = 0; r < R; r++) {
+                simdgroup_bfloat8x8 a;
+                a.thread_elements()[0] = dv[r][st];
+                a.thread_elements()[1] = dv[r][8 + st];
+                for (int t = 0; t < CT; t++) simdgroup_multiply_accumulate(acc[r][t], a, b[t], acc[r][t]);
+            }
+        }
+    }
+}
+
 // Grid: (ceil(rows / 8R), njobs); NSG simdgroups split the chunks of k and add their sums in simdgroup order.
 template <int F, int R, int CT>
 kernel void lin_gemv_mma(device const uchar *Wb [[buffer(0)]], device const uchar *Sb [[buffer(1)]],
@@ -453,7 +506,7 @@ kernel void lin_gemv_mma(device const uchar *Wb [[buffer(0)]], device const ucha
 // output has the bits lin_gemv_mma gives it at the same NSG, whatever CT and R: columns c0 .. c0 + 8 CT - 1 of
 // a.wide_cols (grid z), column c reading x row c and writing y row c. Grid: (ceil(rows / 8R), njobs, ceil(cols / 8CT)).
 // R 4, CT 2 (linear.mm): 1.2-1.8x the 16-column calls' speed at the attention's shapes (more R CT spills registers).
-template <int F, int R, int CT>
+template <int F, int R, int CT, int OP>  // OP 1: bfloat operands (FP8, rows_mma_bf)
 kernel void lin_gemv_wide(device const uchar *Wb [[buffer(0)]], device const uchar *Sb [[buffer(1)]],
                           device const float *X [[buffer(2)]], device float *Y [[buffer(3)]],
                           constant GemvArgs &a [[buffer(4)]], device const LinJob *jobs [[buffer(5)]],
@@ -474,7 +527,10 @@ kernel void lin_gemv_wide(device const uchar *Wb [[buffer(0)]], device const uch
     const uint row0 = tg.x * 8u * uint(R);
     if (row0 >= rows) return;  // the whole threadgroup: no barrier is skipped by part of it
     simdgroup_float8x8 acc[R][CT];
-    rows_mma<F, R, CT>(Wb + a.w_base + j.woff, Sb + a.s_base + j.soff, row0, rows, a.nblk, a.srow_stride, xp, sg, nsg, lane, acc);
+    if (OP == 1 && F == F_FP8)
+        rows_mma_bf<R, CT>(Wb + a.w_base + j.woff, Sb + a.s_base + j.soff, row0, rows, a.nblk, a.srow_stride, xp, sg, nsg, lane, acc);
+    else
+        rows_mma<F, R, CT>(Wb + a.w_base + j.woff, Sb + a.s_base + j.soff, row0, rows, a.nblk, a.srow_stride, xp, sg, nsg, lane, acc);
     for (int r = 0; r < R; r++)
         for (int t = 0; t < CT; t++) {
             red[sg][r][t][lane][0] = acc[r][t].thread_elements()[0];
@@ -1122,7 +1178,11 @@ kernel void lin_bw_read4(device const uint4 *src [[buffer(0)]], device uint *sin
         device const LinJob *, uint2, uint, uint, uint);
 
 #define LIN_WIDE(F, FN, R, CT)                                                                                          \
-    template [[host_name("lin_wide_" #FN "_r" #R "_t" #CT)]] kernel void lin_gemv_wide<F, R, CT>(                     \
+    template [[host_name("lin_wide_" #FN "_r" #R "_t" #CT)]] kernel void lin_gemv_wide<F, R, CT, 0>(                  \
+        device const uchar *, device const uchar *, device const float *, device float *, constant GemvArgs &,        \
+        device const LinJob *, uint3, uint, uint, uint);
+#define LIN_WIDEB(F, FN, R, CT)                                                                                         \
+    template [[host_name("lin_wideb_" #FN "_r" #R "_t" #CT)]] kernel void lin_gemv_wide<F, R, CT, 1>(                 \
         device const uchar *, device const uchar *, device const float *, device float *, constant GemvArgs &,        \
         device const LinJob *, uint3, uint, uint, uint);
 
