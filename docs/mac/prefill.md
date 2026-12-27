@@ -355,7 +355,8 @@ layers come after its last kv source.
   (`prefill_bits.py`'s repeated text: 90 to 230 of 384) piled up once the tail made the late layers fast: they filled every
   slot with reads nobody waited for, until a layer could not pin its own experts ("the expert cache could not pin the
   layer's experts" at layer 38 of 4,500 tokens). On the ANE path the depth counts only the slots left while the helper's
-  models hold the shed part of the cache.
+  models hold the shed part of the cache (lbv2-66f39aa7 with `STBL_MAC_ANE=1`: bit for bit with the code before, 404 ->
+  415 tok/s).
 - `STBL_MAC_PREFILL_LANDED_FIRST` (default on): when some of a pass's experts are still being read, those already landed
   go to the GPU in their own command buffer first, while the rest land (`experts::landed`). Each expert is computed as
   before: the same bits.
