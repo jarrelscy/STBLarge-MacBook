@@ -120,14 +120,14 @@ PfAne *pf_ane_open_helper(const std::string &dir, int layers, int rows, int max_
     a->S = rows, a->layers = layers, a->helper = true, a->dir = dir, a->priv = priv;
     a->max_chunks = (max_rows + rows - 1) / rows;
     for (int il = 0; il < layers; il++)
-        for (const char *k : {"attn_in", "attn_out", "shared"})
-            for (const char *ext : priv ? std::initializer_list<const char *>{"/model.mil", "/weights/weight.bin"}
-                                        : std::initializer_list<const char *>{".aimodel"})
-                if (access((dir + "/L" + std::to_string(il) + "_" + k + ext).c_str(), R_OK) != 0) {
-                    err = "ane: " + dir + "/L" + std::to_string(il) + "_" + k + ext + " missing" +
-                          (priv ? " (scripts/ane/convert_dsv41_mil.py)" : "");
-                    return nullptr;
-                }
+        for (const char *k : {"attn_in", "attn_out", "shared"}) {
+            // the private route: one program per layer (L<il>/), the Core AI route one model per kind
+            const std::string m = priv ? dir + "/L" + std::to_string(il) + "/weights/weight.bin" : dir + "/L" + std::to_string(il) + "_" + k + ".aimodel";
+            if (access(m.c_str(), R_OK) != 0) {
+                err = "ane: " + m + " missing" + (priv ? " (scripts/ane/convert_dsv41_mil.py)" : "");
+                return nullptr;
+            }
+        }
     if (access(helper_path().c_str(), X_OK) != 0) {
         err = "ane: no helper at " + helper_path() + " (make -C stbl/mac; STBL_MAC_ANE_HELPER=0: the models in this process)";
         return nullptr;

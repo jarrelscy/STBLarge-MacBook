@@ -6,8 +6,10 @@ checkpoint's FP8 x UE8M0 values dequantized to FP16 (no scaling), K split in pie
 same order, the hand-written q_norm, the shared expert's clamps. Written as MIL text for _ANEInMemoryModel instead of a
 Core AI model:
 
-  OUT/L<L>_<kind>/model.mil           the program
-  OUT/L<L>_<kind>/weights/weight.bin  its weights (one constant per K piece: slicing one big constant blows the program up)
+  OUT/L<L>/model.mil           the layer's program: three functions (procedures) attn_in, attn_out, shared
+  OUT/L<L>/weights/weight.bin  its weights (one constant per K piece: slicing one big constant blows the program up)
+One program per layer, not per kind: a process can load 119 programs at most ("no ANE resources" for the 120th).
+Inputs / outputs: attn_in x -> qa, kv, q; attn_out o -> ao; shared xs -> sy (names are unique across the functions).
 
 I/O are row-major [S, C] FP16, the engine's chunk buffers. --layout lin (the default): rank-2 [S, C] tensors and linear
 ops; rm: [1, 1, S, C] I/O transposed to the ANE's [1, C, 1, S] for conv ops and back; cm: [1, C, 1, S] I/O, no
@@ -64,7 +66,7 @@ def pieces(k):
 class Prog:
     """One MIL program and its weight blob (the format of ~/src/ane-mx-probe/src/gen.py)."""
     def __init__(s):
-        s.lines, s.blobs, s.n = [], [], 0
+        s.lines, s.blobs, s.n, s.funcs = [], [], 0, []
     def name(s, p="v"):
         s.n += 1
         return f"{p}{s.n}"
@@ -105,11 +107,20 @@ class Prog:
             if LIN:
                 y = s.op(sh(n), f"linear(x = {xi}, weight = {wi})")
             else:
-                y = s.op(sh(n), f"conv(dilations = dl, groups = gr, pad = pd, pad_type = pt, strides = st, weight = {wi}, x = {xi})")
+                y = s.op(sh(n), f"conv(dilations = {s.cv['dl']}, groups = {s.cv['gr']}, pad = {s.cv['pd']}, pad_type = {s.cv['pt']}, strides = {s.cv['st']}, weight = {wi}, x = {xi})")
             acc = y if acc is None else s.op(sh(n), f"add(x = {acc}, y = {y})")
         return acc
-    def write(s, path, ins, outs):
-        """ins / outs: [(name, channels)]"""
+    def endfunc(s, fname, ins, outs):
+        """the lines so far are function fname; ins / outs: [(name, channels)]"""
+        if LIN:
+            sig = ", ".join(f"tensor<fp16, [{S}, {c}]> {n}" for n, c in ins)
+        elif a.layout == "rm":
+            sig = ", ".join(f"tensor<fp16, [1, 1, {S}, {c}]> {n}_rm" for n, c in ins)
+        else:
+            sig = ", ".join(f"tensor<fp16, [1, {c}, 1, {S}]> {n}" for n, c in ins)
+        s.funcs.append((fname, sig, s.lines, outs))
+        s.lines = []
+    def write(s, path):
         hdr = bytearray(struct.pack("<II", len(s.blobs), 2) + b"\0" * 56)
         offs, body = [], bytearray()
         for b in s.blobs:
@@ -117,19 +128,17 @@ class Prog:
             offs.append(meta)
             body += struct.pack("<IIQQQ", 0xDEADBEEF, 1, len(b), meta + 64, 0) + b"\0" * 32
             body += b + b"\0" * ((-len(b)) % 64)
-        text = "\n".join("        " + l for l in s.lines)
+        fs = []
+        for fname, sig, lines, outs in s.funcs:
+            text = "\n".join("        " + l for l in lines)
+            fs.append(f"    func {fname}<ios18>({sig}) {{\n{text}\n    }} -> ({', '.join(n for n, _ in outs)});\n")
+        text = "".join(fs)
         for i, o in enumerate(offs):
             text = text.replace(f"@B{i}@", str(o), 1)
-        if LIN:
-            sig = ", ".join(f"tensor<fp16, [{S}, {c}]> {n}" for n, c in ins)
-        elif a.layout == "rm":
-            sig = ", ".join(f"tensor<fp16, [1, 1, {S}, {c}]> {n}_rm" for n, c in ins)
-        else:
-            sig = ", ".join(f"tensor<fp16, [1, {c}, 1, {S}]> {n}" for n, c in ins)
         mil = ('program(1.3)\n'
                '[buildInfo = dict<string, string>({{"coremlc-component-MIL", "3510.2.1"}, {"coremlc-version", "3505.4.1"}, '
                '{"coremltools-component-milinternal", ""}, {"coremltools-version", "9.0"}})]\n{\n'
-               f"    func main<ios18>({sig}) {{\n{text}\n    }} -> ({', '.join(n for n, _ in outs)});\n}}\n")
+               f"{text}}}\n")
         tmp = path + ".tmp"
         os.makedirs(tmp + "/weights", exist_ok=True)
         with open(tmp + "/weights/weight.bin", "wb") as f:
@@ -140,11 +149,13 @@ class Prog:
 def start(p, ins):
     if LIN:
         return
-    p.lines += ['string pt = const()[name = string("pt"), val = string("valid")];',
-                'tensor<int32, [2]> st = const()[name = string("st"), val = tensor<int32, [2]>([1, 1])];',
-                'tensor<int32, [4]> pd = const()[name = string("pd"), val = tensor<int32, [4]>([0, 0, 0, 0])];',
-                'tensor<int32, [2]> dl = const()[name = string("dl"), val = tensor<int32, [2]>([1, 1])];',
-                'int32 gr = const()[name = string("gr"), val = int32(1)];']
+    p.cv = {k: p.name(k) for k in ("pt", "st", "pd", "dl", "gr")}  # conv's parameters (names unique in the program)
+    c = p.cv
+    p.lines += [f'string {c["pt"]} = const()[name = string("{c["pt"]}"), val = string("valid")];',
+                f'tensor<int32, [2]> {c["st"]} = const()[name = string("{c["st"]}"), val = tensor<int32, [2]>([1, 1])];',
+                f'tensor<int32, [4]> {c["pd"]} = const()[name = string("{c["pd"]}"), val = tensor<int32, [4]>([0, 0, 0, 0])];',
+                f'tensor<int32, [2]> {c["dl"]} = const()[name = string("{c["dl"]}"), val = tensor<int32, [2]>([1, 1])];',
+                f'int32 {c["gr"]} = const()[name = string("{c["gr"]}"), val = int32(1)];']
     if a.layout == "rm":  # [1, 1, S, C] -> [1, C, 1, S]
         pin = p.ints([0, 3, 1, 2])
         for n, c in ins:
@@ -160,8 +171,7 @@ def finish(p, y, n, c):
     else:
         p.op([1, c, 1, S], f"identity(x = {y})", nm=n)
 
-def attn_in(L):
-    p = Prog()
+def attn_in(p, L):
     start(p, [("x", 5120)])
     qa = p.lin("x", deq(f"layers.{L}.attn.wq_a"))
     kv = p.lin("x", deq(f"layers.{L}.attn.wkv"))
@@ -174,24 +184,22 @@ def attn_in(L):
     qr = p.op(sh(1280), f"mul(x = {t}, y = {p.const(qn.reshape((1, 1280) if LIN else (1, 1280, 1, 1)))})")
     q = p.lin(qr, deq(f"layers.{L}.attn.wq_b"))
     finish(p, qa, "qa", 1280), finish(p, kv, "kv", 512), finish(p, q, "q", 32768)
-    return p, [("x", 5120)], [("qa", 1280), ("kv", 512), ("q", 32768)]
+    p.endfunc("attn_in", [("x", 5120)], [("qa", 1280), ("kv", 512), ("q", 32768)])
 
-def attn_out(L):
-    p = Prog()
+def attn_out(p, L):
     start(p, [("o", 32768)])
     wa = deq(f"layers.{L}.attn.wo_a")  # [8 x 1024, 4096]
     gs = [p.lin(p.slice_c("o", g * 4096, (g + 1) * 4096), wa[g * 1024:(g + 1) * 1024]) for g in range(8)]
     low = p.op(sh(8192), f"concat(values = ({', '.join(gs)}), axis = {p.scalar('int32', 1)}, interleave = {p.scalar('bool', 'false')})")
     y = p.lin(low, deq(f"layers.{L}.attn.wo_b"))
-    finish(p, y, "y", 5120)
-    return p, [("o", 32768)], [("y", 5120)]
+    finish(p, y, "ao", 5120)
+    p.endfunc("attn_out", [("o", 32768)], [("ao", 5120)])
 
-def shared(L):
-    p = Prog()
-    start(p, [("x", 5120)])
+def shared(p, L):
+    start(p, [("xs", 5120)])
     w1 = deq(f"layers.{L}.ffn.shared_experts.w1")
-    g = p.lin("x", w1)
-    u = p.lin("x", deq(f"layers.{L}.ffn.shared_experts.w3"))
+    g = p.lin("xs", w1)
+    u = p.lin("xs", deq(f"layers.{L}.ffn.shared_experts.w3"))
     F = w1.shape[0]
     g = p.op(sh(F), f"minimum(x = {g}, y = {p.scalar('fp16', '0x1.4p+3')})")  # clamp(max=10)
     u = p.op(sh(F), f"clip(x = {u}, alpha = {p.scalar('fp16', '-0x1.4p+3')}, beta = {p.scalar('fp16', '0x1.4p+3')})")
@@ -199,8 +207,8 @@ def shared(L):
     si = p.op(sh(F), f"mul(x = {g}, y = {sg})")
     mid = p.op(sh(F), f"mul(x = {si}, y = {u})")
     y = p.lin(mid, deq(f"layers.{L}.ffn.shared_experts.w2"))
-    finish(p, y, "y", 5120)
-    return p, [("x", 5120)], [("y", 5120)]
+    finish(p, y, "sy", 5120)
+    p.endfunc("shared", [("xs", 5120)], [("sy", 5120)])
 
 KINDS = {"attn_in": attn_in, "attn_out": attn_out, "shared": shared}
 
@@ -216,14 +224,15 @@ def layers(spec):
 def main():
     os.makedirs(OUT, exist_ok=True)
     for L in layers(a.layers):
+        path = os.path.join(OUT, f"L{L}")
+        if os.path.exists(path + "/model.mil") and os.path.exists(path + "/weights/weight.bin"):
+            continue
+        t0 = time.time()
+        p = Prog()
         for kind in a.kinds.split(","):
-            path = os.path.join(OUT, f"L{L}_{kind}")
-            if os.path.exists(path + "/model.mil") and os.path.exists(path + "/weights/weight.bin"):
-                continue
-            t0 = time.time()
-            p, ins, outs = KINDS[kind](L)
-            p.write(path, ins, outs)
-            print(f"L{L} {kind}: {time.time() - t0:.1f}s -> {path}", flush=True)
+            KINDS[kind](p, L)
+        p.write(path)
+        print(f"L{L}: {time.time() - t0:.1f}s -> {path}", flush=True)
 
 if __name__ == "__main__":
     with torch.no_grad():

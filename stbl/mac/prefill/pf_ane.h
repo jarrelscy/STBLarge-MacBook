@@ -79,7 +79,7 @@ struct PfAne {
 PfAne *pf_ane_open(const std::string &dir, int layers, int rows, bool wob_gpu, std::string &err);
 // The helper mode: no model loaded here; the chunks for up to max_rows rows in a shared region. pf_ane_start runs the
 // helper (loads the models there: 0.4-2.3 s once compiled), pf_ane_stop ends it (its exit frees the models' memory).
-// priv: the private route (MIL programs L<il>_<kind>/ in dir; the chunks in IOSurfaces the helper looks up).
+// priv: the private route (MIL programs L<il>/ in dir; the chunks in IOSurfaces the helper looks up).
 PfAne *pf_ane_open_helper(const std::string &dir, int layers, int rows, int max_rows, id<MTLDevice> dev, std::string &err,
                           bool priv = false);
 bool pf_ane_start(PfAne *a, std::string &err);

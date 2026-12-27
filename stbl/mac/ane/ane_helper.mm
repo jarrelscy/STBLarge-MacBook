@@ -1,7 +1,7 @@
 // stbl_ane_helper: the process that holds the ANE prefill's models (ane_proc.h, docs/mac/ane.md "Helper").
 //   stbl_ane_helper DIR LAYERS ROWS CHUNKS SHM_FD SOCK_FD
 //   stbl_ane_helper DIR LAYERS ROWS CHUNKS ios:ID,ID,... SOCK_FD    the private route (ane_private.h): the MIL programs
-//     L<il>_<kind>/{model.mil,weights/weight.bin} in DIR, the chunks' pieces in the engine's global IOSurfaces (8 a chunk, in Layout's order)
+//     L<il>/{model.mil,weights/weight.bin} in DIR (functions attn_in, attn_out, shared), the chunks' pieces in the engine's global IOSurfaces (8 a chunk, in Layout's order)
 // Loads L<il>_{attn_in,attn_out,shared}.aimodel for every layer, maps the shared region (CHUNKS chunks of ROWS rows),
 // says ready (Rep, secs = load seconds; status != 0 and err: it could not), then runs one call per request until QUIT or
 // the engine's end of the socket closes.
@@ -45,7 +45,8 @@ static void fail(int sock, const std::string &e) {
     put(sock, &r, sizeof r);
 }
 
-// The private route: one program per (kind, layer), one request per (kind, chunk) on the engine's IOSurfaces.
+// The private route: one program per layer (functions attn_in, attn_out, shared), one request per (kind, chunk) on the
+// engine's IOSurfaces, bound by name; a request serves every layer's program.
 static int run_private(const std::string &dir, int layers, int S, int nch, const char *ids, int sock) {
     @autoreleasepool {
         std::vector<IOSurfaceRef> surf;
@@ -61,33 +62,49 @@ static int run_private(const std::string &dir, int layers, int S, int nch, const
         std::string err;
         if (!ane::priv::available(&err)) return fail(sock, err), 1;
         const auto t0 = std::chrono::steady_clock::now();
-        std::vector<ane::priv::Prog *> fn[3];
+        std::vector<ane::priv::Prog *> fn;
         int compiled = 0;
-        for (int il = 0; il < layers; il++)
-            for (int k = 0; k < 3; k++) {
-                static const char *kind[3] = {"attn_in", "attn_out", "shared"};
-                bool c = false;
-                ane::priv::Prog *f = ane::priv::load(dir + "/L" + std::to_string(il) + "_" + kind[k], &err, &c);
-                if (!f) return fail(sock, err), 1;
-                compiled += c;
-                fn[k].push_back(f);
+        for (int il = 0; il < layers; il++) {
+            bool c = false;
+            ane::priv::Prog *f = ane::priv::load(dir + "/L" + std::to_string(il), &err, &c);
+            if (!f) return fail(sock, err), 1;
+            compiled += c;
+            fn.push_back(f);
+        }
+        if (compiled) fprintf(stderr, "stbl: ane helper: compiled %d of %d programs\n", compiled, layers);
+        // the functions, the same in every layer's program; their inputs and outputs by name: the chunk's piece (Layout's
+        // order XH QA KV Q OH YH FH SH)
+        static const char *kind[3] = {"attn_in", "attn_out", "shared"};
+        auto piece = [](std::string n) {
+            if (n.size() > 3 && n.compare(n.size() - 3, 3, "_rm") == 0) n.resize(n.size() - 3);
+            static const char *names[8] = {"x", "qa", "kv", "q", "o", "ao", "xs", "sy"};
+            for (int k = 0; k < 8; k++)
+                if (n == names[k]) return k;
+            return -1;
+        };
+        ane::priv::Proc pr[3];
+        for (int k = 0; k < 3; k++) {
+            if (!ane::priv::procedure(fn[0], kind[k], &pr[k])) return fail(sock, std::string("ane helper: no function ") + kind[k] + " in " + dir + "/L0"), 1;
+            for (int il = 1; il < layers; il++) {
+                ane::priv::Proc q;
+                if (!ane::priv::procedure(fn[il], kind[k], &q) || q.id != pr[k].id || q.in_sym != pr[k].in_sym || q.out_sym != pr[k].out_sym)
+                    return fail(sock, std::string("ane helper: function ") + kind[k] + " differs in layer " + std::to_string(il)), 1;
             }
-        if (compiled) fprintf(stderr, "stbl: ane helper: compiled %d of %d programs\n", compiled, 3 * layers);
-        // requests: attn_in's outputs in the daemon's order (by name: kv, q, qa), checked on layer 0's program
-        int ord[3] = {-1, -1, -1};  // the request's output i is the chunk's piece 1 + ord[i] (QA KV Q)
-        const std::vector<std::string> on = ane::priv::output_names(fn[0][0]);
-        for (size_t i = 0; i < on.size() && i < 3; i++) ord[i] = on[i] == "qa" ? 0 : on[i] == "kv" ? 1 : on[i] == "q" ? 2 : -1;
-        if (on.size() != 3 || ord[0] < 0 || ord[1] < 0 || ord[2] < 0 || ord[0] == ord[1] || ord[1] == ord[2] || ord[0] == ord[2])
-            return fail(sock, "ane helper: attn_in's outputs not qa, kv, q (" + std::to_string(on.size()) + " names)"), 1;
+            for (const auto &n : pr[k].in_names)
+                if (piece(n) < 0) return fail(sock, "ane helper: unknown input " + n), 1;
+            for (const auto &n : pr[k].out_names)
+                if (piece(n) < 0) return fail(sock, "ane helper: unknown output " + n), 1;
+        }
         std::vector<ane::priv::Req *> rq[3];
         for (int c = 0; c < nch; c++) {
-            IOSurfaceRef *p = &surf[(size_t)c * 8];  // XH QA KV Q OH YH FH SH
-            const ane::priv::Buf xh{p[0], 0}, oh{p[4], 0}, fh{p[6], 0}, yh{p[5], 0}, sh{p[7], 0};
-            const ane::priv::Buf ino[3] = {{p[1 + ord[0]], 0}, {p[1 + ord[1]], 0}, {p[1 + ord[2]], 0}};
-            rq[0].push_back(ane::priv::request(&xh, 1, ino, 3));
-            rq[1].push_back(ane::priv::request(&oh, 1, &yh, 1));
-            rq[2].push_back(ane::priv::request(&fh, 1, &sh, 1));
-            if (!rq[0].back() || !rq[1].back() || !rq[2].back()) return fail(sock, "ane helper: _ANERequest failed"), 1;
+            IOSurfaceRef *p = &surf[(size_t)c * 8];
+            for (int k = 0; k < 3; k++) {
+                std::vector<ane::priv::Buf> in, out;
+                for (const auto &n : pr[k].in_names) in.push_back({p[piece(n)], 0});
+                for (const auto &n : pr[k].out_names) out.push_back({p[piece(n)], 0});
+                rq[k].push_back(ane::priv::request(pr[k], in.data(), out.data()));
+                if (!rq[k].back()) return fail(sock, "ane helper: _ANERequest failed"), 1;
+            }
         }
         Rep ready{};
         ready.secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -100,7 +117,7 @@ static int run_private(const std::string &dir, int layers, int S, int nch, const
                 snprintf(r.err, sizeof r.err, "ane helper: bad request %d %d %d", q.kind, q.layer, q.chunk);
             } else {
                 const auto t = std::chrono::steady_clock::now();
-                const bool ok = ane::priv::run(fn[q.kind][q.layer], rq[q.kind][q.chunk], &err);
+                const bool ok = ane::priv::run(fn[q.layer], rq[q.kind][q.chunk], &err);
                 r.secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
                 if (!ok) r.status = 2, snprintf(r.err, sizeof r.err, "%s", err.c_str());
             }

@@ -228,9 +228,10 @@ double ane_model_bytes(int layers) {
     const std::string dir = ane_dir();
     for (int il = 0; il < layers; il++)
         for (const char *k : {"attn_in", ane_wob_gpu() ? "attn_oa" : "attn_out", "shared"}) {
-            if (ane_private()) {  // the weight blob (the program text is a few KB)
+            if (ane_private()) {  // the layer's weight blob, once (the program text is a few KB)
+                if (strcmp(k, "attn_in")) continue;
                 NSDictionary *at = [[NSFileManager defaultManager]
-                    attributesOfItemAtPath:@((dir + "/L" + std::to_string(il) + "_" + k + "/weights/weight.bin").c_str()) error:nil];
+                    attributesOfItemAtPath:@((dir + "/L" + std::to_string(il) + "/weights/weight.bin").c_str()) error:nil];
                 files += (double)[at fileSize];
                 continue;
             }

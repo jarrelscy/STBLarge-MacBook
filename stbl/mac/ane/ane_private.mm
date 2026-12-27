@@ -84,18 +84,27 @@ Prog *load(const std::string &dir, std::string *err, bool *compiled) {
             return nullptr;
         }
         NSError *e = nil;
+        NSDictionary *opt = @{@"kANEFModelType": @"kANEFModelMIL"};  // a load that compiles must know it is MIL too
         const BOOL cached = ((BOOL(*)(id, SEL, id))objc_msgSend)(c.conn, @selector(compiledModelExistsFor:), model);
         if (compiled) *compiled = !cached;
-        if (!cached && !((BOOL(*)(id, SEL, id, id, unsigned, NSError **))objc_msgSend)(
-                           c.conn, @selector(compileModel:options:qos:error:), model, @{@"kANEFModelType": @"kANEFModelMIL"}, kQoS, &e)) {
+        auto compile = [&] {
+            return ((BOOL(*)(id, SEL, id, id, unsigned, NSError **))objc_msgSend)(c.conn, @selector(compileModel:options:qos:error:), model, opt,
+                                                                                kQoS, &e);
+        };
+        if (!cached && !compile()) {
             if (err) *err = "ane private: compile " + dir + ": " + describe(e);
             return nullptr;
         }
         auto ld = [&] {
-            return ((BOOL(*)(id, SEL, id, id, unsigned, NSError **))objc_msgSend)(c.conn, @selector(loadModel:options:qos:error:), model, @{},
+            return ((BOOL(*)(id, SEL, id, id, unsigned, NSError **))objc_msgSend)(c.conn, @selector(loadModel:options:qos:error:), model, opt,
                                                                                 kQoS, &e);
         };
         BOOL ok = ld();
+        if (!ok && cached) {  // a cache entry the daemon could not use: compile again
+            e = nil;
+            if (compiled) *compiled = true;
+            ok = compile() && ld();
+        }
         for (int i = 0; i < 5 && !ok; i++) {  // "no ANE resources" can be transient (docs/mac/ane.md): again, after a pause
             usleep(200000 << i);
             e = nil, ok = ld();
@@ -117,18 +126,35 @@ std::string attributes(Prog *p) {
     }
 }
 
-std::vector<std::string> output_names(Prog *p) {
-    std::vector<std::string> r;
+bool procedure(Prog *p, const std::string &name, Proc *out) {
     @autoreleasepool {
         NSDictionary *at = ((id(*)(id, SEL))objc_msgSend)(p->model, @selector(modelAttributes));
-        NSArray *outs = [at[@"ANEFModelDescription"] objectForKey:@"kANEFModelOutputSymbolsArrayKey"];
-        for (NSString *s in outs) {
+        NSDictionary *d = at[@"ANEFModelDescription"];
+        NSNumber *id_ = [d[@"kANEFModelProcedureNameToIDMapKey"] objectForKey:@(name.c_str())];
+        if (!id_) return false;
+        Proc r;
+        r.id = id_.intValue;
+        NSDictionary *pd = nil;
+        for (NSDictionary *q in d[@"ANEFModelProcedures"])
+            if ([q[@"ANEFModelProcedureID"] intValue] == r.id) pd = q;
+        if (!pd) return false;
+        NSArray *in_names = d[@"kANEFModelInputSymbolsArrayKey"], *out_names = d[@"kANEFModelOutputSymbolsArrayKey"];
+        auto strip = [](NSString *s) {
             std::string n = s.UTF8String;
-            if (const size_t at_ = n.find('@'); at_ != std::string::npos) n.resize(at_);
-            r.push_back(n);
+            if (const size_t k = n.find('@'); k != std::string::npos) n.resize(k);
+            return n;
+        };
+        for (NSNumber *i in pd[@"ANEFModelInputSymbolIndexArray"]) {
+            r.in_sym.push_back(i.intValue);
+            r.in_names.push_back(i.unsignedIntegerValue < in_names.count ? strip(in_names[i.unsignedIntegerValue]) : std::string());
         }
+        for (NSNumber *i in pd[@"ANEFModelOutputSymbolIndexArray"]) {
+            r.out_sym.push_back(i.intValue);
+            r.out_names.push_back(i.unsignedIntegerValue < out_names.count ? strip(out_names[i.unsignedIntegerValue]) : std::string());
+        }
+        *out = r;
+        return true;
     }
-    return r;
 }
 
 void free_prog(Prog *p) {
@@ -142,7 +168,7 @@ void free_prog(Prog *p) {
     delete p;
 }
 
-Req *request(const Buf *in, int n_in, const Buf *out, int n_out) {
+Req *request(const Proc &pr, const Buf *in, const Buf *out) {
     if (!available(nullptr)) return nullptr;
     Cls &c = cls();
     @autoreleasepool {
@@ -150,11 +176,11 @@ Req *request(const Buf *in, int n_in, const Buf *out, int n_out) {
         auto obj = [&](const Buf &b) {
             return ((id(*)(id, SEL, IOSurfaceRef, id))objc_msgSend)(c.ios, @selector(objectWithIOSurface:startOffset:), b.s, @(b.off));
         };
-        for (int i = 0; i < n_in; i++) [ins addObject:obj(in[i])], [ii addObject:@(i)];
-        for (int i = 0; i < n_out; i++) [outs addObject:obj(out[i])], [oi addObject:@(i)];
+        for (size_t i = 0; i < pr.in_sym.size(); i++) [ins addObject:obj(in[i])], [ii addObject:@(pr.in_sym[i])];
+        for (size_t i = 0; i < pr.out_sym.size(); i++) [outs addObject:obj(out[i])], [oi addObject:@(pr.out_sym[i])];
         id r = ((id(*)(id, SEL, id, id, id, id, id, id, id))objc_msgSend)(
             c.req, @selector(requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:perfStats:procedureIndex:), ins, ii, outs,
-            oi, nil, nil, @0);
+            oi, nil, nil, @(pr.id));
         if (!r) return nullptr;
         Req *q = new Req;
         q->req = r;

@@ -20,16 +20,21 @@ bool available(std::string *err);  // the framework and its classes are there
 // (compiled: set when it compiled).
 Prog *load(const std::string &dir, std::string *err, bool *compiled = nullptr);
 std::string attributes(Prog *p);  // the daemon's description of the loaded program (inputs, outputs, sizes)
-// The names of the outputs in the order a request gives them (the daemon's order: by name, not the program's return
-// order), without the "@output" suffix. Empty if unknown.
-std::vector<std::string> output_names(Prog *p);
+// A function (procedure) of a loaded program: its index, and its inputs' and outputs' symbol indices and names (without
+// the "@output" suffix), in the daemon's order (by name, not the program's return order). false: no such function.
+struct Proc {
+    int id = -1;
+    std::vector<int> in_sym, out_sym;
+    std::vector<std::string> in_names, out_names;
+};
+bool procedure(Prog *p, const std::string &name, Proc *out);
 void free_prog(Prog *p);
-// in / out: the program's inputs in its signature order, outputs in its return order; each an IOSurface and a byte offset
+// A request for function pr: in / out in pr's in_sym / out_sym order, each an IOSurface and a byte offset
 struct Buf {
     IOSurfaceRef s;
     size_t off;
 };
-Req *request(const Buf *in, int n_in, const Buf *out, int n_out);
+Req *request(const Proc &pr, const Buf *in, const Buf *out);
 void free_req(Req *r);
 bool run(Prog *p, Req *r, std::string *err);  // blocks until done
 
