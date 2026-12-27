@@ -43,6 +43,10 @@ void router(Block *b, Step &s, int il, const Acts &a, int n, const Route &r);
 void guess(Block *b, Step &s, int il_next, const Acts &a, int n, const Route &r, int top);
 // The shared expert on acts.xn (its FP8 copy from attn_out) -> acts.shared, by linear's kernels (shared_gate_up, gemv).
 void shared(Block *b, Step &s, int il, const Acts &a, int n);
+// The shared expert in two parts into encoder e, for a caller that interleaves it with other work in a concurrent
+// encoder: part 0 gate + up + SwiGLU + quant, part 1 w2 (it reads part 0's output: a buffer barrier between them).
+// Returns false (nothing encoded) when the module runs its own kernels (STBL_MAC_BLOCK_OWN): call shared() then.
+bool shared_part(Block *b, id<MTLComputeCommandEncoder> e, int il, const Acts &a, int n, int part);
 // The MoE's sum: acts.shared + the routed rows acts.routed[j][0 .. topk) (weights applied, BF16 values), added in ascending
 // expert id as the official MoE.forward does (STBL_MAC_MOE_SUM=rank: in rank order, as the CUDA engine), rounded to BF16,
 // then hc_post into acts.h (the layer's output stream).

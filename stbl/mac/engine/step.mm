@@ -103,10 +103,30 @@ struct Forward {
         experts::lookup(md.experts, k, n, r);
         ev::signal(k, m->ev, R(il));
         signaled = il;
-        block::shared(md.block, k, il, a, n);
         id<MTLBuffer> pool = experts::pool(md.experts);
         const size_t eb = experts::expert_bytes(md.experts, il);
-        routed(k, c, pool, eb, c.topk, a, n, r, 0);
+        // the shared expert and the cached experts: independent, interleaved in one concurrent encoder (shared gate/up
+        // beside the job tables, shared w2 beside the routed gate/up, then the routed down projections); the same
+        // kernels and values as one after the other
+        bool done = false;
+        if (routed_concurrent()) {
+            id<MTLComputeCommandEncoder> e = step_encoder(k, MTLDispatchTypeConcurrent);
+            [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            if (block::shared_part(md.block, e, il, a, n, 0)) {
+                routed_stages(e, c, pool, eb, c.topk, a, n, r, 0, 1);
+                [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                block::shared_part(md.block, e, il, a, n, 1);
+                routed_stages(e, c, pool, eb, c.topk, a, n, r, 0, 2);
+                [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                routed_stages(e, c, pool, eb, c.topk, a, n, r, 0, 4);
+                [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                done = true;
+            }
+        }
+        if (!done) {
+            block::shared(md.block, k, il, a, n);
+            routed(k, c, pool, eb, c.topk, a, n, r, 0);
+        }
         if (m->spec_top > 0) ev::signal(k, m->ev_p, P(il));  // the guess may read the cached experts' rows now
         ev::wait_for(k, m->ev, S(il));
         routed(k, c, pool, eb, c.topk, a, n, r, 1);

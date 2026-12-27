@@ -357,6 +357,15 @@ void shared(Block *b, Step &s, int il, const Acts &a, int n) {
     b->lin.gemv(e, M8(l.w2), {b->mid, 0}, I, {a.shared, 0}, D, n, true);
 }
 
+bool shared_part(Block *b, id<MTLComputeCommandEncoder> e, int il, const Acts &a, int n, int part) {
+    if (b->own_kernels) return false;
+    const Layer &l = b->L[il];
+    const int D = b->cfg.dim, I = b->cfg.inter;
+    if (part == 0) b->lin.shared_gate_up(e, M8(l.w1), M8(l.w3), {b->s->xq, 0}, D, {b->mid, 0}, I, n, b->cfg.swiglu_limit, {}, {}, {b->gu, 0});
+    else b->lin.gemv(e, M8(l.w2), {b->mid, 0}, I, {a.shared, 0}, D, n, true);
+    return true;
+}
+
 void combine(Block *b, Step &s, int il, const Acts &a, int n, const Route &r) {
     blk_moe_combine_post(b->k, enc(s), B(a.routed), B(r.ids), b->cfg.topk, B(a.shared), B(a.res), B(b->s->fpost), B(b->s->fcomb), B(a.h),
                          BlkBuf{}, n, b->rank_sum, kMaxTopk);

@@ -37,6 +37,9 @@ $(B)/test_linear: $(T)/test_linear.mm $(T)/ref.h $(T)/harness.h $(B)/liblinear.a
 $(B)/bench_linear: $(T)/bench_linear.mm $(T)/harness.h $(B)/liblinear.a $(B)/mac_ctx.o $(B)/safetensors.o
 	$(CXX) $(CXXFLAGS) $< $(B)/liblinear.a $(B)/mac_ctx.o $(B)/safetensors.o $(LIBS) -o $@
 
+$(B)/bench_routed: $(T)/bench_routed.mm $(T)/harness.h $(B)/liblinear.a $(B)/mac_ctx.o
+	$(CXX) $(CXXFLAGS) $< $(B)/liblinear.a $(B)/mac_ctx.o $(LIBS) -o $@
+
 $(B)/test_wide: $(T)/test_wide.mm $(T)/harness.h $(B)/liblinear.a $(B)/mac_ctx.o
 	$(CXX) $(CXXFLAGS) $(REF_FLAGS) $< $(B)/liblinear.a $(B)/mac_ctx.o $(LIBS) -o $@
 $(B)/test_routed: $(T)/test_routed.mm $(T)/ref.h $(T)/harness.h $(B)/liblinear.a $(B)/mac_ctx.o $(B)/safetensors.o

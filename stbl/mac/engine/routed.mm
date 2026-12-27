@@ -2,6 +2,7 @@
 #include "engine/routed.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -72,13 +73,20 @@ ExpertLayout store_layout(int dim, int inter, size_t expert_bytes) {
 
 }  // namespace
 
-void routed(Step &s, const ModelCfg &cfg, id<MTLBuffer> pool, size_t expert_bytes, int topk, const Acts &acts, int n,
-            const Route &r, int pass) {
+int routed_conc_mask() {
+    static const int on = [] {
+        const char *v = getenv("STBL_MAC_ROUTED_CONC");
+        return v && *v ? atoi(v) : 1;
+    }();
+    return on;
+}
+bool routed_concurrent() { return routed_conc_mask() & 1; }
+
+void routed_stages(id<MTLComputeCommandEncoder> e, const ModelCfg &cfg, id<MTLBuffer> pool, size_t expert_bytes, int topk,
+                   const Acts &acts, int n, const Route &r, int pass, int mask) {
     if (n < 1) return;
     const int dim = cfg.dim, inter = cfg.inter, kt = kMaxTopk;
     if (n > kPos || topk < 1 || topk > kt || kt > kTop) throw std::invalid_argument("routed experts: n / topk / kt");
-    id<MTLComputeCommandEncoder> e = step_encoder(s);
-    use_reach(e, pool);  // the pool's other slot buffers, reached through it
     State &st = state(pool.device, dim, inter);
     const ExpertLayout lay = store_layout(dim, inter, expert_bytes);
     // Forwards: jobs of 1 column (decode's kernel), of 2 (the row-dot kernel for 2) and of 3 or more (the exact
@@ -94,18 +102,42 @@ void routed(Step &s, const ModelCfg &cfg, id<MTLBuffer> pool, size_t expert_byte
     const Cfg gb = Linear::pick_gate_up(Fmt::FP4, std::max(n, 3));
     const Cfg db = Linear::resolve(Fmt::FP4, dim, inter, std::max(n, 3), njobs,
                                   Linear::fast_mode() ? Cfg{0, 0, 0, 1} : Cfg{});
-    const int dn_small = (dim + Linear::rows_per_threadgroup(ds) - 1) / Linear::rows_per_threadgroup(ds);
-    const int dn_mid = (dim + Linear::rows_per_threadgroup(dm) - 1) / Linear::rows_per_threadgroup(dm);
-    const int dn_big = (dim + Linear::rows_per_threadgroup(db) - 1) / Linear::rows_per_threadgroup(db);
     const Buf pb{pool, 0}, midb{st.mid, 0}, xqb{st.xq, 0}, js{st.jsmall, 0}, jb{st.jbig, 0}, jm{st.jmid, 0};
-    st.lin.expert_jobs(e, Buf{r.w, 0}, Buf{r.hit, 0}, Buf{r.slot, 0}, n, topk, kt, pass, expert_bytes, big_min, js, jb,
-                       Buf{st.ind, 0}, inter / 32, dn_small, dn_big, Buf{acts.xn, 0}, xqb, dim, true, mid_min, jm, dn_mid);
-    st.lin.expert_gate_up(e, lay, pb, js, njobs, small, xqb, midb, cfg.swiglu_limit, {}, gs, Buf{st.ind, 0});
-    if (big_min) st.lin.expert_gate_up(e, lay, pb, jb, njobs, n, xqb, midb, cfg.swiglu_limit, {}, gb, Buf{st.ind, 24});
-    if (mid_min) st.lin.expert_gate_up(e, lay, pb, jm, njobs, 2, xqb, midb, cfg.swiglu_limit, {}, gm, Buf{st.ind, 48});
-    st.lin.expert_down(e, lay, pb, js, njobs, small, midb, Buf{acts.routed, 0}, ds, Buf{st.ind, 12});
-    if (big_min) st.lin.expert_down(e, lay, pb, jb, njobs, n, midb, Buf{acts.routed, 0}, db, Buf{st.ind, 36});
-    if (mid_min) st.lin.expert_down(e, lay, pb, jm, njobs, 2, midb, Buf{acts.routed, 0}, dm, Buf{st.ind, 60});
+    if (mask & 1) {
+        use_reach(e, pool);  // the pool's other slot buffers, reached through it (once per encoder is enough)
+        const int dn_small = (dim + Linear::rows_per_threadgroup(ds) - 1) / Linear::rows_per_threadgroup(ds);
+        const int dn_mid = (dim + Linear::rows_per_threadgroup(dm) - 1) / Linear::rows_per_threadgroup(dm);
+        const int dn_big = (dim + Linear::rows_per_threadgroup(db) - 1) / Linear::rows_per_threadgroup(db);
+        st.lin.expert_jobs(e, Buf{r.w, 0}, Buf{r.hit, 0}, Buf{r.slot, 0}, n, topk, kt, pass, expert_bytes, big_min, js, jb,
+                           Buf{st.ind, 0}, inter / 32, dn_small, dn_big, Buf{acts.xn, 0}, xqb, dim, true, mid_min, jm, dn_mid);
+    }
+    if (mask & 2) {
+        st.lin.expert_gate_up(e, lay, pb, js, njobs, small, xqb, midb, cfg.swiglu_limit, {}, gs, Buf{st.ind, 0});
+        if (big_min) st.lin.expert_gate_up(e, lay, pb, jb, njobs, n, xqb, midb, cfg.swiglu_limit, {}, gb, Buf{st.ind, 24});
+        if (mid_min) st.lin.expert_gate_up(e, lay, pb, jm, njobs, 2, xqb, midb, cfg.swiglu_limit, {}, gm, Buf{st.ind, 48});
+    }
+    if (mask & 4) {
+        st.lin.expert_down(e, lay, pb, js, njobs, small, midb, Buf{acts.routed, 0}, ds, Buf{st.ind, 12});
+        if (big_min) st.lin.expert_down(e, lay, pb, jb, njobs, n, midb, Buf{acts.routed, 0}, db, Buf{st.ind, 36});
+        if (mid_min) st.lin.expert_down(e, lay, pb, jm, njobs, 2, midb, Buf{acts.routed, 0}, dm, Buf{st.ind, 60});
+    }
+}
+
+void routed(Step &s, const ModelCfg &cfg, id<MTLBuffer> pool, size_t expert_bytes, int topk, const Acts &acts, int n,
+            const Route &r, int pass) {
+    if (n < 1) return;
+    if (n >= 2 && (routed_conc_mask() & 2)) {
+        id<MTLComputeCommandEncoder> e = step_encoder(s, MTLDispatchTypeConcurrent);
+        [e memoryBarrierWithScope:MTLBarrierScopeBuffers];  // after whatever this encoder already holds
+        routed_stages(e, cfg, pool, expert_bytes, topk, acts, n, r, pass, 1);
+        [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        routed_stages(e, cfg, pool, expert_bytes, topk, acts, n, r, pass, 2);
+        [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        routed_stages(e, cfg, pool, expert_bytes, topk, acts, n, r, pass, 4);
+        [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        return;
+    }
+    routed_stages(step_encoder(s), cfg, pool, expert_bytes, topk, acts, n, r, pass, 7);
 }
 
 }  // namespace stbl::mac
