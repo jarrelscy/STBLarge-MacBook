@@ -109,17 +109,20 @@ void routed_stages(id<MTLComputeCommandEncoder> e, const ModelCfg &cfg, id<MTLBu
         const int dn_mid = (dim + Linear::rows_per_threadgroup(dm) - 1) / Linear::rows_per_threadgroup(dm);
         const int dn_big = (dim + Linear::rows_per_threadgroup(db) - 1) / Linear::rows_per_threadgroup(db);
         st.lin.expert_jobs(e, Buf{r.w, 0}, Buf{r.hit, 0}, Buf{r.slot, 0}, n, topk, kt, pass, expert_bytes, big_min, js, jb,
-                           Buf{st.ind, 0}, inter / 32, dn_small, dn_big, Buf{acts.xn, 0}, xqb, dim, true, mid_min, jm, dn_mid);
+                           Buf{st.ind, 0}, inter / 32, dn_small, dn_big, Buf{acts.xn, 0}, xqb, dim, pass == 0, mid_min, jm, dn_mid);
     }
+    // the longest jobs first (3+ positions, then 2, then 1): in a concurrent encoder their threadgroups start first and
+    // the short ones fill the tail (ds41-fast's longest-first order); each job writes its own rows, so the order changes
+    // no value
     if (mask & 2) {
-        st.lin.expert_gate_up(e, lay, pb, js, njobs, small, xqb, midb, cfg.swiglu_limit, {}, gs, Buf{st.ind, 0});
         if (big_min) st.lin.expert_gate_up(e, lay, pb, jb, njobs, n, xqb, midb, cfg.swiglu_limit, {}, gb, Buf{st.ind, 24});
         if (mid_min) st.lin.expert_gate_up(e, lay, pb, jm, njobs, 2, xqb, midb, cfg.swiglu_limit, {}, gm, Buf{st.ind, 48});
+        st.lin.expert_gate_up(e, lay, pb, js, njobs, small, xqb, midb, cfg.swiglu_limit, {}, gs, Buf{st.ind, 0});
     }
     if (mask & 4) {
-        st.lin.expert_down(e, lay, pb, js, njobs, small, midb, Buf{acts.routed, 0}, ds, Buf{st.ind, 12});
         if (big_min) st.lin.expert_down(e, lay, pb, jb, njobs, n, midb, Buf{acts.routed, 0}, db, Buf{st.ind, 36});
         if (mid_min) st.lin.expert_down(e, lay, pb, jm, njobs, 2, midb, Buf{acts.routed, 0}, dm, Buf{st.ind, 60});
+        st.lin.expert_down(e, lay, pb, js, njobs, small, midb, Buf{acts.routed, 0}, ds, Buf{st.ind, 12});
     }
 }
 

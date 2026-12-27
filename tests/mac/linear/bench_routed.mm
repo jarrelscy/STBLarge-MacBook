@@ -130,13 +130,22 @@ int main(int argc, char **argv) {
             const int tsel = (mask >> 3) & 7 ? (mask >> 3) & 7 : 7;
             const bool conc = e.dispatchType == MTLDispatchTypeConcurrent;
             if (conc && (mask & 1) && (mask & 6)) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            if (mask & 2) {
+            static const bool lpt = getenv("BR_LPT") && atoi(getenv("BR_LPT"));
+            if ((mask & 2) && lpt) {
+                if (big_min && (tsel & 2)) L.expert_gate_up(e, lay, pb, t.jb, njobs, n, t.xq, t.mid, 10.f, {}, gb, Buf{t.ind.buf, 24});
+                if (mid_min && (tsel & 4)) L.expert_gate_up(e, lay, pb, t.jm, njobs, 2, t.xq, t.mid, 10.f, {}, gm, Buf{t.ind.buf, 48});
+                if (tsel & 1) L.expert_gate_up(e, lay, pb, t.js, njobs, small, t.xq, t.mid, 10.f, {}, gs, Buf{t.ind.buf, 0});
+            } else if (mask & 2) {
                 if (tsel & 1) L.expert_gate_up(e, lay, pb, t.js, njobs, small, t.xq, t.mid, 10.f, {}, gs, Buf{t.ind.buf, 0});
                 if (big_min && (tsel & 2)) L.expert_gate_up(e, lay, pb, t.jb, njobs, n, t.xq, t.mid, 10.f, {}, gb, Buf{t.ind.buf, 24});
                 if (mid_min && (tsel & 4)) L.expert_gate_up(e, lay, pb, t.jm, njobs, 2, t.xq, t.mid, 10.f, {}, gm, Buf{t.ind.buf, 48});
             }
             if (conc && (mask & 2) && (mask & 4)) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            if (mask & 4) {
+            if ((mask & 4) && lpt) {
+                if (big_min && (tsel & 2)) L.expert_down(e, lay, pb, t.jb, njobs, n, t.mid, Buf{out.buf, 0}, db, Buf{t.ind.buf, 36});
+                if (mid_min && (tsel & 4)) L.expert_down(e, lay, pb, t.jm, njobs, 2, t.mid, Buf{out.buf, 0}, dm, Buf{t.ind.buf, 60});
+                if (tsel & 1) L.expert_down(e, lay, pb, t.js, njobs, small, t.mid, Buf{out.buf, 0}, ds, Buf{t.ind.buf, 12});
+            } else if (mask & 4) {
                 if (tsel & 1) L.expert_down(e, lay, pb, t.js, njobs, small, t.mid, Buf{out.buf, 0}, ds, Buf{t.ind.buf, 12});
                 if (big_min && (tsel & 2)) L.expert_down(e, lay, pb, t.jb, njobs, n, t.mid, Buf{out.buf, 0}, db, Buf{t.ind.buf, 36});
                 if (mid_min && (tsel & 4)) L.expert_down(e, lay, pb, t.jm, njobs, 2, t.mid, Buf{out.buf, 0}, dm, Buf{t.ind.buf, 60});

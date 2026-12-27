@@ -108,8 +108,11 @@ struct GemvArgs {
 // (0xFE: base and 4-bit deltas; 0xFF: the P raw bytes). The same value as the raw table's in every case.
 inline uint fp4_sbyte(device const uchar *s, uint row, uint kb, uint stride) {
     if (!(stride & 0x80000000u)) return s[row * stride + kb];
-    const uint nblk = stride & 0xffffu, P = (stride >> 16) & 0xffu, part = kb / P, kp = kb - part * P, pb = 1u + P / 4u;
-    device const uchar *rp = s + (row * (nblk / P) + part) * pb;
+    // kb / P and nblk / P as mulhi by ceil(2^32 / P) (P > 1): exact for every value below 2^24 (P < 256); M depends on the
+    // stride only, so the division that makes it leaves the kernels' loops
+    const uint nblk = stride & 0xffffu, P = (stride >> 16) & 0xffu, M = 0xffffffffu / P + 1u;
+    const uint part = P > 1u ? mulhi(kb, M) : kb, kp = kb - part * P, pb = 1u + P / 4u;
+    device const uchar *rp = s + (row * (P > 1u ? mulhi(nblk, M) : nblk) + part) * pb;
     const uint base = rp[0];
     if (base < 0xfeu) return base + ((uint(rp[1u + kp / 4u]) >> (2u * (kp & 3u))) & 3u);
     device const uchar *q = rp + (uint(rp[1]) | (uint(rp[2]) << 8) | (uint(rp[3]) << 16));
