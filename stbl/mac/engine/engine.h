@@ -13,6 +13,7 @@
 #include "block/block.h"
 #include "dspark/dspark.h"
 #include "engine/events.h"
+#include "engine/pld.h"
 #include "engine/types.h"
 #include "engram/engram.h"
 #include "experts/experts.h"
@@ -69,6 +70,12 @@ struct stbl_model {
     // a stbl_draft_auto round in progress (its verify ends at the next stbl_rollback)
     bool round_open = false;
     int round_drafts = 0;
+    bool round_copy = false;    // the round's drafts are a prompt lookup copy (STBL_PLD), not the drafter's
+    double round_draft_s = 0;   // the drafter's seconds of the round (a DSpark round)
+
+    // prompt lookup drafting (STBL_PLD, engine/pld.h): the committed tokens and the copy-or-draft choice
+    stbl::mac::pld::History pld_hist;
+    stbl::mac::pld::Chooser pld;
 
     // the stall-time guess (step.mm, the CUDA engine's STBL_SPEC_PF): when layer il waits for missing experts, layer il + 1's
     // front half runs on a second queue on layer il's output without them, and its router's top experts are read ahead

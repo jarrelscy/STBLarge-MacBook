@@ -967,6 +967,18 @@ class Engine:
         self.counters["state_load_s"] += time.time() - t0
         self.counters["loads"] += 1
 
+    def pld_seed(self, ids):
+        """The Mac engine's prompt lookup drafting (STBL_PLD) copies from the sequence's own tokens; a loaded state does not
+        carry them, so they are given back here (positions 0 .. len - 1, at most the engine's position). Only the drafts
+        change, never the tokens; a library without it: nothing."""
+        f = getattr(self.lib, "stbl_mac_pld_seed", None)
+        if f is None or not len(ids):
+            return
+        f.argtypes, f.restype = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int], ctypes.c_int
+        n = min(len(ids), self.lib.stbl_pos(self.m))
+        if n > 0:
+            f(self.m, (ctypes.c_int * n)(*ids[:n]), n)
+
     def prefill(self, ids, logits=None):
         """Prefill ids; the greedy token after them (the last position's logits in self.logits when the output head is not
         screened, or when logits is true). In a turn that can be stopped (pf_alive set, chunk_s > 0) a long prompt goes in
@@ -1258,6 +1270,7 @@ class Engine:
             getattr(self.vis, "set_ctx", lambda c: None)(self.ctx)  # the images' memory bounds (vision_mem.py)
         if self.vis is not None:
             self.vis.sync(sess.imgs)  # the engine's image set follows its sequence (a saved state holds none)
+        self.pld_seed(sess.hist)
         self.cur = sess
         self.trim()
 
@@ -1285,6 +1298,7 @@ class Engine:
             self.prefixes.move_to_end(key)
             try:
                 self.load_state(self.prefixes[key])
+                self.pld_seed(prefix)
                 self.counters["prefix_hits"] += 1
                 return ids[len(prefix):], "hit"
             except RuntimeError as e:  # a state the engine refuses (another format): dropped, prefilled again
@@ -1296,6 +1310,7 @@ class Engine:
             buf = np.frombuffer(data, np.uint8)
             try:
                 self.load_state(buf)
+                self.pld_seed(prefix)
                 self.prefixes[key] = buf  # (on the local disk at exit, as every snapshot)
                 self.counters["prefix_hits"] += 1
                 self.trim()

@@ -180,6 +180,9 @@ void load(stbl_model *m, const char *path, int ctx, int expert_slots) {
     m->use_dspark = env_on("STBL_DSPARK", false) && m->cfg.ds_layers > 0;
     m->draft_lazy = env_on("STBL_DRAFT_LAZY", true);
     m->draft_ext = env_on("STBL_DRAFT_EXT", false);
+    m->pld.sw.on = env_on("STBL_PLD", true);
+    m->pld.sw.min_match = std::clamp((int)env_int("STBL_PLD_MIN_MATCH", 6), 4, 64);
+    if (const char *v = getenv("STBL_PLD_MARGIN"); v && *v) m->pld.sw.margin = atof(v);
     m->rwait.assign((size_t)m->cfg.layers * 4, 0);
     m->guess_top = (int)env_int("STBL_PREFETCH", 5);
     // 6 (was 7, before that 8): the guess is close to the real router, so its 7th per position was nearly never routed
@@ -350,7 +353,9 @@ int stbl_step(stbl_model *m, int token, float *logits) {
         seq_checks(m, &token, 1, 1);
         int next = -1;
         prefill::ane_release(m->mods.prefill);  // the ANE helper's models out, the expert cache whole again
+        const int pos0 = m->pos;
         seq_forward(m, [&] { forward(m, &token, 1, logits, &next); });
+        m->pld_hist.feed(pos0, &token, 1);
         return next;
     });
 }
@@ -360,7 +365,9 @@ int stbl_step_n(stbl_model *m, const int *tokens, int n, float *logits, int *nex
         seq_ready(m);
         seq_checks(m, tokens, n, kMaxPos);
         prefill::ane_release(m->mods.prefill);
+        const int pos0 = m->pos;
         seq_forward(m, [&] { forward(m, tokens, n, logits, next); });
+        m->pld_hist.feed(pos0, tokens, n);
         return 0;
     });
 }
@@ -371,6 +378,7 @@ int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits) {
         seq_checks(m, tokens, n, 1 << 30);
         if (m->cancel.load(std::memory_order_relaxed)) throw std::runtime_error("cancelled");  // nothing written yet
         int r = -1;
+        const int pos0 = m->pos;
         seq_forward(m, [&] {
             // the prompt pass keeps the kernels of before row-count independence, layer-wise and in forwards of 8 alike,
             // so a prompt's state is bit for bit f6a1f4a's (docs/mac/linear.md "Row-count independence"); the forwards
@@ -408,6 +416,7 @@ int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits) {
             }
         });
         m->batch_n = 0;  // stbl.h: afterwards stbl_rollback has nothing to drop
+        m->pld_hist.feed(pos0, tokens, n);
         return r;
     });
 }
@@ -440,12 +449,18 @@ int stbl_sample_logits(stbl_model *m, int, float *) { return unsupported(m, "stb
 
 int stbl_rollback(stbl_model *m, int keep) {
     return guarded(m, -1, [&] {
-        if (m->round_open) {  // a stbl_draft_auto round ends here: the drafter's online calibration
+        if (m->round_open && m->round_copy) {  // a prompt lookup round: its drafts' outcome, the drafter untouched
+            m->pld.observe_copy(m->round_drafts, keep - 1);
+            m->round_open = m->round_copy = false;
+            m->ext_next = 0;
+        } else if (m->round_open) {  // a stbl_draft_auto round ends here: the drafter's online calibration
             if (m->mods.dspark) dspark::round_end(m->mods.dspark, m->round_drafts, keep - 1);
             m->round_open = false;
             m->ext_next = m->mods.dspark && m->round_drafts >= dspark::block(m->mods.dspark) && keep > m->round_drafts;
+            m->pld.observe_dspark(m->round_drafts, keep, m->round_draft_s);
         }
         rollback(m, keep);
+        m->pld_hist.truncate(m->pos);
         return 0;
     });
 }
@@ -455,8 +470,10 @@ void stbl_reset(stbl_model *m) {
     m->seq_bad = false;
     m->pos = 0;
     m->batch_n = 0;
-    m->round_open = false;
+    m->round_open = m->round_copy = false;
     m->ext_next = 0;
+    m->pld_hist.clear();
+    m->pld.reset();
     Modules &md = m->mods;
     if (md.attn) attn::reset(md.attn);
     if (md.engram) engram::reset(md.engram);
@@ -528,7 +545,8 @@ int stbl_state_load(stbl_model *m, const void *src, size_t len) {
         p += h.sections[1];
         if (md.dspark && (h.parts & 2) && !dspark::restore(md.dspark, (int)h.pos, p, h.sections[2], e)) throw std::runtime_error("draft state: " + e);
         if (md.dspark && !(h.parts & 2)) dspark::reset(md.dspark);  // a state saved without the drafter: its windows empty
-        m->pos = (int)h.pos, m->batch_n = 0, m->seq_bad = false, m->round_open = false;
+        m->pos = (int)h.pos, m->batch_n = 0, m->seq_bad = false, m->round_open = m->round_copy = false;
+        m->pld_hist.unknown(m->pos);  // its tokens are not in the state (stbl_mac_pld_seed gives them)
         return 0;
     });
 }
@@ -597,13 +615,22 @@ int stbl_draft_auto(stbl_model *m, int token, int *ids, float *conf, double a, d
         if (!m->mods.dspark) throw std::runtime_error("no draft head loaded (STBL_DSPARK)");
         if (m->pos < 2) throw std::runtime_error("draft needs at least two positions");
         if (token < 0 || token >= m->cfg.vocab) throw std::runtime_error("token out of range");
+        // prompt lookup (STBL_PLD): a copy of the history's continuation instead of the drafter's round, when its priced
+        // rate beats the drafter rounds' (engine/pld.h); at most 7 drafts, and none past the context
+        if (const int k = m->pld.choose(m->pld_hist, token, std::min(kMaxPos - 1, m->ctx - m->pos - 1), a, s, ids); k > 0) {
+            for (int j = 0; j < k; j++) conf[j] = NAN;
+            m->round_open = m->round_copy = true, m->round_drafts = k;
+            return k;
+        }
         const dspark::Rule rule{a, s, draft_s};
+        const auto t_draft = std::chrono::steady_clock::now();
         std::string e;
         // STBL_DRAFT_EXT: the long block (7) after a round that kept its whole block, room permitting (core/engine_api.cu)
         const int nb = m->draft_ext && m->ext_next && m->pos + 7 <= m->ctx ? 7 : 0;
         const int r = dspark::draft(m->mods.dspark, token, m->pos, nb, &rule, ids, conf, e);
         if (r < 0) throw std::runtime_error(e);
-        m->round_open = true, m->round_drafts = r;
+        m->round_open = true, m->round_copy = false, m->round_drafts = r;
+        m->round_draft_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_draft).count();
         return r;
     });
 }
@@ -811,8 +838,36 @@ int stbl_dsv_prefill(stbl_model *m, const int *tokens, int n, const uint16_t *im
             m->pos += n;
         });
         m->batch_n = 0;
+        m->pld_hist.feed(m->pos - n, tokens, n);
+        for (int k = 0; k < n_img; k++) m->pld_hist.mark_unknown(m->pos - n + img_pos[k]);  // placeholders, not text
         return r;
     });
+}
+
+// Prompt lookup (STBL_PLD): the tokens of positions 0 .. n - 1 of the sequence, when a state load left them unknown
+// (serve.py after a session or prefix snapshot). n must not pass the position. Returns 0, -1 on error.
+int stbl_mac_pld_seed(stbl_model *m, const int *tokens, int n) {
+    return guarded(m, -1, [&] {
+        if (n < 0 || n > m->pos) throw std::runtime_error("stbl_mac_pld_seed: more tokens than positions");
+        std::vector<int> rest;
+        for (int p = n; p < m->pos; p++) rest.push_back(p < m->pld_hist.size() ? m->pld_hist.at(p) : -1);
+        m->pld_hist.feed(0, tokens, n);
+        if (!rest.empty()) m->pld_hist.feed(n, rest.data(), (int)rest.size());
+        return 0;
+    });
+}
+
+// Prompt lookup's counters: {lookups, hits (a long enough match), copy rounds, drafts copied, of them kept, DSpark
+// rounds}. Returns 6.
+int stbl_mac_pld_stats(const stbl_model *m, int64_t *out, int n) {
+    int64_t v[6] = {};
+    if (m) {
+        const auto &s = m->pld.st;
+        v[0] = (int64_t)s.lookups, v[1] = (int64_t)s.hits, v[2] = (int64_t)s.rounds, v[3] = (int64_t)s.drafted,
+        v[4] = (int64_t)s.accepted, v[5] = (int64_t)s.ds_rounds;
+    }
+    for (int i = 0; i < n && i < 6; i++) out[i] = v[i];
+    return 6;
 }
 
 }  // extern "C"

@@ -575,6 +575,13 @@ def run(out_path, name, bench, lib_path, tokens=0):
         top2.append(np.stack(tops).astype(np.float16))
         pending = [out[-1]] + ([] if out[-1] in eos_ids else [eos])  # 最后一个输出 token 未喂；截断的一轮补 EOS 收尾
     h_end = hstats(h_run[5])  # (before close)
+    pld = None
+    if hasattr(lib, "stbl_mac_pld_stats"):  # the Mac engine's prompt lookup drafting (STBL_PLD)
+        pv = (ctypes.c_int64 * 6)()
+        lib.stbl_mac_pld_stats.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+        lib.stbl_mac_pld_stats(m, pv, 6)
+        pld = dict(zip(["lookups", "hits", "rounds", "drafted", "kept", "ds_rounds"], list(pv)))
+        print(f"suite: prompt lookup {pld}", flush=True)
     lib.stbl_close(m)
     gen = sum(len(g) - 1 for g in gens)
     dec = sum(s["decode_s"] for s in stats)
@@ -588,6 +595,7 @@ def run(out_path, name, bench, lib_path, tokens=0):
            **counter_fields(dsum, max(gen, 1), sum(s["passes"] for s in stats)), **({"nospec": True} if nospec else {}),
            "verify_n_hist": [sum(s["verify_n_hist"][i] for s in stats) for i in range(8)],
            **({"head_screen": hs_fields(h_end, h_run)} if has_gs else {}),
+           **({"pld": pld} if pld else {}),
            "machine": machine}
     json.dump({"name": name, "fed_ids": fed, "gen_ids": gens, "top": "top1" if screen else "top2",
                "text": [tok.decode(g) for g in gens]}, open(f"{out_path}/{name}.ids.json", "w"), ensure_ascii=False)

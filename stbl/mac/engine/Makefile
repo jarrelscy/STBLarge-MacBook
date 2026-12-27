@@ -6,8 +6,9 @@ PY ?= $(firstword $(wildcard $(HOME)/src/external/mac-dsv41-venvs/engine/bin/pyt
 BUILD := $(STBL)/build/mac/engine-tests
 
 .PHONY: test lib event_rtt
-test: lib $(BUILD)/test_config
+test: lib $(BUILD)/test_config $(BUILD)/test_pld
 	$(BUILD)/test_config $(TESTS)/data
+	$(BUILD)/test_pld
 	$(PY) $(TESTS)/test_api.py
 	$(PY) $(TESTS)/test_python_darwin.py
 
@@ -17,6 +18,10 @@ lib:
 $(BUILD)/test_config: $(TESTS)/test_config.cpp $(MAC)/engine/config.cpp $(MAC)/engine/json.h $(MAC)/engine/config.h
 	@mkdir -p $(dir $@)
 	clang++ -O1 -g -std=c++20 -Wall -Wextra -fsanitize=address,undefined -I$(MAC) $(TESTS)/test_config.cpp $(MAC)/engine/config.cpp -o $@
+
+$(BUILD)/test_pld: $(TESTS)/test_pld.cpp $(MAC)/engine/pld.h
+	@mkdir -p $(dir $@)
+	clang++ -O1 -g -std=c++20 -Wall -Wextra -fsanitize=address,undefined -I$(MAC) $(TESTS)/test_pld.cpp -o $@
 
 # the GPU <-> host handshake the step depends on (docs/mac/engine.md, "Measured"): not part of test (it times the GPU)
 event_rtt: $(BUILD)/event_rtt

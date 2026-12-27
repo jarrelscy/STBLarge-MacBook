@@ -100,6 +100,11 @@ int stbl_cache_free_slots(const stbl_model *m);
 // The Mac engine only (a debug check, between forwards): {expert cache slots pinned, slots reading, expert store groups holding a
 // lease, Engram tickets held, a draft round open, the sequence half written, pos}; returns 7.
 int stbl_mac_idle(const stbl_model *m, int64_t *out, int n);
+// The Mac engine only, prompt lookup drafting (STBL_PLD): the sequence's tokens of positions 0 .. n - 1 after a state load
+// (a loaded state does not carry them; without them a copy finds only what came after the load); returns 0 or -1.
+int stbl_mac_pld_seed(stbl_model *m, const int *tokens, int n);
+// The Mac engine only: prompt lookup's counters {lookups, hits, copy rounds, drafts copied, of them kept, DSpark rounds}; returns 6.
+int stbl_mac_pld_stats(const stbl_model *m, int64_t *out, int n);
 // The Mac engine only, tests: the n-th expert read (kind 0, a forward's) or Engram row read (kind 1) from now fails as a
 // short read would (n 0: off). The forward that needed it fails; its pins and Engram slot are given back at once.
 int stbl_mac_fault(stbl_model *m, int kind, int n);
