@@ -393,6 +393,10 @@ survived rebuilding `stbl_ane_helper` this time.) So the private route does not 
 is the limit, so most of the ANE's 26% per-call gain is not visible. It relies on private API (dlopen, nothing linked)
 and on global IOSurfaces, so it stays opt-in; Core AI stays the default.
 
+**The tail on the ANE path** (prefill.md, "The tail"): since the GPU path skips rows past layer 20 (480 tok/s at 15.8K),
+the ANE path does too, with its 512-row calls from the chunk holding a layer's first needed row, bit for bit against
+itself with the tail off. 15,834 tokens, fresh process: Core AI 577-580 tok/s, private 546-593, GPU default 476-495.
+
 ## Tools
 
 - `scripts/ane/convert_dsv41.py` (converter), `check_layer.py` (layer vs FP32/exact references), `compare_logits.py`,
