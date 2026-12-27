@@ -224,6 +224,16 @@ class Format:
             return self.tools.parse(text, thinking_mode, tools=tools)
         return self.tools.parse(text, thinking_mode)
 
+    def decode(self, ids, tok):
+        """A completion's text as the parser and the stream read it: tools.py's decode when it has one (DeepSeek-V4.1: a control
+        string counts only where the model wrote its special token; one spelled out in ordinary tokens is a stand-in character
+        until restore()), else tok.decode."""
+        return self.tools.decode(ids, tok) if hasattr(self.tools, "decode") else tok.decode(ids)
+
+    def restore(self, text):
+        """Text of decode() as the client sees it (the stand-in characters their control strings again)."""
+        return self.tools.restore(text) if hasattr(self.tools, "restore") else text
+
     def stream_parts(self, text, thinking_mode):
         """The reasoning and content a client sees of a growing completion, when tools.py tells them (stream_parts: for turns
         written with protocol markers); else None (the stream splits the text at thinking_end)."""

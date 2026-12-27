@@ -1830,10 +1830,12 @@ class Engine:
         """The completion out as a message; tools (the request's) type the call arguments; calls False (tool_choice "none"):
         no calls, their text stays in the content; stop (st["stop_reason"]): the text ends before that stop string, or
         without that stop token."""
-        text = self.tok.decode(out[:-1] if isinstance(stop, int) else out)
+        text = completion_text(self, out[:-1] if isinstance(stop, int) else out)  # control strings only where written as tokens
         eos = self.E.eos_token
-        if isinstance(stop, str) and stop in text:
-            text = text[:text.index(stop)]
+        if isinstance(stop, str):
+            j = next((j for j in (text.find(stop), text.find(plain_text(self, stop))) if j >= 0), -1)
+            if j >= 0:
+                text = text[:j]
         try:
             msg = self.E.parse(text if out[-1] in self.eos_ids else text + eos, think, tools)
         except Exception:  # noqa: BLE001  (not the model's format: the raw text)
@@ -1851,6 +1853,11 @@ class Engine:
             c["id"], c["index"] = f"call_{uuid.uuid4().hex[:24]}", i
             if not isinstance(c["function"].get("arguments"), str):
                 c["function"]["arguments"] = json.dumps(c["function"]["arguments"], ensure_ascii=False)
+            c["function"]["name"] = shown_text(self, c["function"]["name"])
+            c["function"]["arguments"] = shown_text(self, c["function"]["arguments"])
+        for k in ("content", "reasoning_content"):
+            if isinstance(msg.get(k), str):
+                msg[k] = shown_text(self, msg[k])
         return msg
 
     # ---- cache manifest, prefix snapshots on disk
@@ -2520,6 +2527,29 @@ def log(msg):
     print(f"serve: {time.strftime('%H:%M:%S')} {msg}", file=sys.stderr, flush=True)
 
 
+def completion_text(eng, ids):
+    """The text of a completion's ids as the parser and the stream read it (model_registry.Format.decode: on DeepSeek-V4.1 a
+    tool call's DSML marker or </think> only where the model wrote the special token); eng.tok.decode for a format without it."""
+    dec = getattr(eng.E, "decode", None)
+    return dec(ids, eng.tok) if dec else eng.tok.decode(ids)
+
+
+def shown_text(eng, text):
+    """completion_text's text as the client gets it (Format.restore)."""
+    r = getattr(eng.E, "restore", None)
+    return r(text) if r else text
+
+
+def plain_text(eng, text):
+    """text as completion_text has it where ordinary tokens spell it (its control strings their stand-ins)."""
+    plain = getattr(getattr(eng.E, "tools", None), "plain", None)
+    if not plain:
+        return text
+    for c, v in plain.items():
+        text = text.replace(c, v)
+    return text
+
+
 class Streamer:
     """Content (and reasoning) deltas of a growing completion, holding back what may still turn into the tool calls block
     (DeepSeek-V4.1: DSML), a special token or an unfinished character."""
@@ -2552,12 +2582,12 @@ class Streamer:
     def tool_deltas(self, out):
         """Tool call deltas of a growing completion: a call's header once its name is complete, each parameter once its
         value is ("{" or ", " then "key": value as JSON), the "}" once the call is closed."""
-        sc = self.eng.E.stream_calls(self.eng.tok.decode(out), self.tools) if self.calls else None
+        sc = self.eng.E.stream_calls(completion_text(self.eng, out), self.tools) if self.calls else None
         res = []
         for i, c in enumerate(sc or []):
             items = ", ".join(f"{json.dumps(k, ensure_ascii=False)}: {json.dumps(v, ensure_ascii=False)}" for k, v in c["params"])
             target = ("{" + items if c["params"] else "") + ("}" if c["closed"] and c["params"] else "{}" if c["closed"] else "")
-            res += self._call_delta(i, c["name"], target)
+            res += self._call_delta(i, shown_text(self.eng, c["name"]), shown_text(self.eng, target))
         return res
 
     def final_tool_deltas(self, msg):
@@ -2569,12 +2599,14 @@ class Streamer:
         return res
 
     @staticmethod
-    def hold(text, stops):
-        """text up to its first stop (all of it final); without one, less what may be the start of a stop or of a character."""
+    def hold(text, stops, partial=()):
+        """text up to its first stop (all of it final); without one, less what may be the start of a stop or of a character,
+        or of a string in partial (the format's control strings: spelled out by ordinary tokens, one becomes its stand-in
+        character once whole, Format.decode, so its start waits until it is whole or cannot be)."""
         cut = [text.find(s) for s in stops if s in text]
         if cut:
             return text[:min(cut)]
-        for s in stops:
+        for s in (*stops, *partial):
             for n in range(min(len(s) - 1, len(text)), 0, -1):
                 if text.endswith(s[:n]):
                     return text[:-n]
@@ -2584,7 +2616,7 @@ class Streamer:
         # any end token reads as the chat format's own (a stop string: the text before it final, it never sent), as in the reply
         # not streamed
         ends, eos = set(self.eng.eos_ids), self.eng.eos
-        text = self.eng.tok.decode([eos if t in ends else t for t in out if t not in self.stop_ids])
+        text = completion_text(self.eng, [eos if t in ends else t for t in out if t not in self.stop_ids])
         sp = getattr(self.eng.E, "stream_parts", None)
         parts = sp(text, self.think) if sp else None  # the model's tools.py, for turns written with protocol markers
         if parts is None:
@@ -2595,11 +2627,11 @@ class Streamer:
                 if sep:
                     c = "" if len(c) < len(after) and after.startswith(c) else c.removeprefix(after)
                 parts = {"reasoning_content": self.hold(r, [before + end]) if not sep else r.removesuffix(before), "content": c if sep else ""}
-        res = []
+        res, partial = [], getattr(getattr(self.eng.E, "tools", None), "controls", ())
         for k, v in parts.items():
-            v = self.hold(v, self.stops)
+            v = self.hold(v, self.stops, partial)
             if len(v) > self.sent[k]:
-                res.append((k, v[self.sent[k]:]))
+                res.append((k, shown_text(self.eng, v[self.sent[k]:])))
                 self.sent[k] = len(v)
         return res
 

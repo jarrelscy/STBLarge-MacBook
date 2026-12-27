@@ -5,16 +5,75 @@ stream_calls reads the calls of a growing completion by the parser's own rules (
 ">\\n" between tags), a call once the tag after its name has begun, a parameter once its closing tag has. The parser gives a
 call's arguments as text: each parameter "key": value, a string one as JSON, another as the model wrote it; serve streams them
 as JSON, so a parameter is streamed only while its JSON is that text (else the rest comes with the final message), and a
-completion the parser would refuse (a duplicate parameter, a malformed tag) streams nothing more."""
+completion the parser would refuse (a duplicate parameter, a malformed tag) streams nothing more.
+
+decode reads a completion from its token ids: the DSML marker, </think> and the other control strings count only where the
+model wrote their special tokens; spelled out in ordinary tokens (code, docs about the format) they are text, which the parser
+and the stream never take for a tool call or the end of the thinking."""
 
 import json
 import re
+
+
+PLAIN = 0x10FF00  # the first of the characters that stand for a control string written as ordinary text (Unicode private use)
 
 
 class Tools:
     def __init__(self, chat):
         self.E = chat.E
         self.stops = [f"\n\n<{self.E.dsml_token}{self.E.tool_calls_block_name}"]  # where the tool calls block starts
+        # the control strings the parser reads, each a token of its own: the tool calls' DSML marker, the end of the thinking, ...
+        self.controls = [c for c in (getattr(self.E, n, None) for n in ("dsml_token", "thinking_end_token", "thinking_start_token",
+                                                                       "eos_token", "bos_token")) if c]
+        self.plain = {c: chr(PLAIN + k) for k, c in enumerate(self.controls)}
+        self.back = {v: c for c, v in self.plain.items()}
+        self._ids = {}  # tokenizer -> {control token id: its string}
+
+    def control_ids(self, tok):
+        """{id: string} of the control strings that are one token of tok's (the special tokens the model writes them with)."""
+        k = id(tok)
+        if k not in self._ids:
+            got = {}
+            for c in self.controls:
+                ids = tok.encode(c, add_special_tokens=False)
+                if len(ids) == 1 and tok.decode(ids) == c:
+                    got[ids[0]] = c
+            self._ids[k] = got
+        return self._ids[k]
+
+    def decode(self, ids, tok):
+        """The text of a completion's ids with each control string (DSML, </think>, ...) only where the model wrote its special
+        token: one spelled out by ordinary tokens (in code, in docs about the format, in a quoted tool call) is its stand-in
+        character (restore() gives it back), so the parser, the stream's stops and the thinking split never read it as a tool
+        call or the end of the thinking (ds41-fast's MarkedText: control markers recognised only where the control token was
+        emitted). (A stand-in character the model writes itself, U+10FF00 to U+10FF04, comes back as its control string.)"""
+        ctl = self.control_ids(tok)
+        parts, run = [], []
+
+        def flush():
+            if run:
+                t = tok.decode(run)
+                for c in self.controls:
+                    if c in t:
+                        t = t.replace(c, self.plain[c])
+                parts.append(t)
+                run.clear()
+        for t in ids:
+            if t in ctl:
+                flush()
+                parts.append(ctl[t])
+            else:
+                run.append(t)
+        flush()
+        return "".join(parts)
+
+    def restore(self, text):
+        """decode()'s text as the model wrote it: each stand-in character its control string again."""
+        if not text or not any(v in text for v in self.back):
+            return text
+        for v, c in self.back.items():
+            text = text.replace(v, c)
+        return text
 
     def parse(self, text, thinking_mode):
         return self.E.parse_message_from_completion_text(text, (thinking_mode or "chat").partition(":")[0])

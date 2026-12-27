@@ -350,6 +350,7 @@ def check_serve():
         check_resume(d)
         check_marks(d)
         check_streamer(d)
+        check_control_tokens(d)
 
 
 class Earlier:
@@ -454,6 +455,59 @@ def check_streamer(d):
         f"{len(early)} deltas before the end; arguments joined = the message's {[args[i] for i in sorted(args)] == want}")
     early, args, want = stream(False)
     caught("serve.earlier_arguments_at_the_end", not len(early) > 4, f"{len(early)} deltas before the end without stream_calls")
+
+
+def check_control_tokens(d):
+    """A tool call or </think> counts only where the model wrote its special token: the same text spelled out by ordinary tokens
+    (code, docs about the format) is content, streamed and parsed as such."""
+    import serve
+    e = T.make_engine(d)
+    tok = T.FakeTok()
+    sp = lambda t: [T.BASE + ord(c) for c in t]  # noqa: E731  (ordinary tokens, one a character)
+    D, END = E.dsml_token, E.thinking_end_token
+    block = f"\n\n<{D} calls>\n<{D} invoke name=\"get_weather\">\n<{D} parameter name=\"city\" string=\"true\">Rome</{D} parameter>\n</{D} invoke>\n</{D} calls>"
+    doc = "The format is:" + block  # (an answer that ends with the example: the old text search parses it as a call)
+    plain = sp(doc) + [1]  # the whole answer in ordinary tokens, then the end
+    real = tok.encode("Checking." + block) + [1]  # the tool call written with the special tokens
+
+    def stream(out, think="chat"):
+        sm = serve.Streamer(e, think, TOOLS, True, edges=True)
+        text, calls = {"content": "", "reasoning_content": ""}, []
+        for n in range(1, len(out) + 1):
+            for k, v in sm.deltas(out[:n]):
+                text[k] += v
+            calls += sm.tool_deltas(out[:n])
+        m = e.parse(out, think, TOOLS, True, None)
+        return text, calls + sm.final_tool_deltas(m), m
+    t1, c1, m1 = stream(plain)
+    t2, c2, m2 = stream(real)
+    say("control.spelled_tool_call_is_text", not m1["tool_calls"] and m1["content"] == doc and t1["content"] == doc and not c1,
+        f"parsed calls {len(m1['tool_calls'])}, content as written {m1['content'] == doc}, streamed {t1['content'] == doc}, tool deltas {len(c1)}")
+    say("control.real_tool_call", [c["function"]["name"] for c in m2["tool_calls"]] == ["get_weather"] and m2["content"] == "Checking."
+        and t2["content"] == "Checking." and len(c2) >= 2, f"calls {[c['function'] for c in m2['tool_calls']]}, streamed content {t2['content']!r}")
+    # </think> spelled out in the reasoning: the thinking goes on to the real one
+    th = tok.encode("about the ") + sp(END) + tok.encode(" tag" + END + "Done.") + [1]
+    t3, _, m3 = stream(th, "thinking")
+    say("control.spelled_think_end", m3["reasoning_content"] == f"about the {END} tag" and m3["content"] == "Done."
+        and t3["reasoning_content"] == f"about the {END} tag" and t3["content"] == "Done.", f"{m3['reasoning_content']!r} / {m3['content']!r}")
+    # the real tokenizer: the DSML marker spelled in pieces decodes to its stand-in, the special token to itself
+    path = os.path.join(CKPT, "tokenizer.json")
+    if os.path.isfile(path):
+        from run import Tok
+        rt = Tok(CKPT)
+        pieces = rt.encode("<｜DS", add_special_tokens=False) + rt.encode("ML｜ calls>", add_special_tokens=False)
+        special = rt.encode(f"<{D} calls>", add_special_tokens=False)
+        got = (tools.decode(pieces, rt), tools.decode(special, rt))
+        say("control.real_tokenizer", got[0] != rt.decode(pieces) and tools.restore(got[0]) == rt.decode(pieces) == f"<{D} calls>"
+            and got[1] == f"<{D} calls>" and pieces != special, f"spelled {got[0]!r}, special {got[1]!r}")
+    # counter-example: the decoded text searched as before (no control ids): a phantom tool call
+    keep = e.E.decode
+    e.E.decode = lambda ids, t: t.decode(ids)
+    try:
+        m5 = e.parse(plain, "chat", TOOLS, True, None)
+    finally:
+        e.E.decode = keep
+    caught("control.text_search_phantom_call", bool(m5["tool_calls"]), f"{len(m5['tool_calls'])} calls from the spelled-out block")
 
 
 def main():
