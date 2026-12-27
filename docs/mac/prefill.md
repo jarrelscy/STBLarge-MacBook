@@ -401,6 +401,11 @@ experts 8.3 s; the host's encoding about 1.5 s, the GPU idle meanwhile.
 - lbv2-66f39aa7 (15,834), six base / new pairs back to back (ABBA): GPU dense 19.2 -> 18.0 s, 485 -> 498 tok/s mean (runs
   of one library vary by 5% between runs); tau-airline-113 (3,823, experts read from the SSD): GPU dense 4.79 -> 4.40 s,
   209.5 -> 210.2 tok/s.
+- `pf_sbyte` (the routed experts' compact scales in `deq_fp4`) without integer division, as linear.metal's `fp4_sbyte`
+  (docs/mac/linear.md): kb / P and nblk / P as mulhi by ceil(2^32 / P), exact below 2^24; the same byte, so the same
+  bits. Compact experts, 90 GiB cap, three pairs back to back (ABBA), GPU experts s (mean): lbv2-66f39aa7 8.32 -> 8.15
+  (-2%), tau-airline-113 2.633 -> 2.572 (-2.3%, every run within 0.01 s); wall tok/s within noise (509 -> 510, 215.0 ->
+  215.2): the experts' tensor GEMM decodes each scale once per tile, so the division was a small part of it.
 
 Tried, bit for bit, not kept:
 - Committing the experts' command buffer and encoding the next pass's dense one before waiting for it (the host's

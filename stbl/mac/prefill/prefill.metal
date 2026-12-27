@@ -171,8 +171,11 @@ struct ExpP {
 // A scale byte of an FP4 table: raw, or compact (experts/cscale.h; linear.metal fp4_sbyte, the same arithmetic).
 inline uint pf_sbyte(device const uchar *s, uint row, uint kb, uint stride) {
     if (!(stride & 0x80000000u)) return s[(size_t)row * stride + kb];
-    const uint nblk = stride & 0xffffu, P = (stride >> 16) & 0xffu, part = kb / P, kp = kb - part * P, pb = 1u + P / 4u;
-    device const uchar *rp = s + (size_t)(row * (nblk / P) + part) * pb;
+    // kb / P and nblk / P as mulhi by ceil(2^32 / P) (P > 1), as fp4_sbyte: exact below 2^24 (P < 256), the division that
+    // makes M depends on the stride only, so it leaves deq_fp4's loop
+    const uint nblk = stride & 0xffffu, P = (stride >> 16) & 0xffu, M = 0xffffffffu / P + 1u;
+    const uint part = P > 1u ? mulhi(kb, M) : kb, kp = kb - part * P, pb = 1u + P / 4u;
+    device const uchar *rp = s + (size_t)(row * (P > 1u ? mulhi(nblk, M) : nblk) + part) * pb;
     const uint base = rp[0];
     if (base < 0xfeu) return base + ((uint(rp[1u + kp / 4u]) >> (2u * (kp & 3u))) & 3u);
     device const uchar *q = rp + (uint(rp[1]) | (uint(rp[2]) << 8) | (uint(rp[3]) << 16));
