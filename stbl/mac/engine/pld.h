@@ -183,17 +183,17 @@ struct Stats {
 // The choice between a copy and the DSpark round, and what each source's rounds showed.
 //
 // How far a copy holds depends mostly on how long its match is (the bench's outputs, every position: P(first draft
-// right) 0.68 at matches of 6-7 tokens, 0.77 at 8-9, 0.89 at 10-15, 0.95 at 16 or more; drafts kept of 7: 2.6, 3.5,
-// 4.3, 5.8). So the copies' rounds are kept apart by match length (three classes), each class's P(drafts 1..j right)
+// right) 0.54 at matches of 4-5 tokens, 0.68 at 6-7, 0.77 at 8-9, 0.89 at 10-15, 0.95 at 16 or more; drafts kept of
+// 7: 1.7, 2.6, 3.5, 4.3, 5.8). So the copies' rounds are kept apart by match length (four classes), each class's P(drafts 1..j right)
 // from its last rounds blended with its prior. A class whose estimate keeps it out is tried again after 16 such hits,
 // so that a few bad rounds do not shut it out for good.
 class Chooser {
 public:
-    static constexpr int kClasses = 3, kRetry = 16;
+    static constexpr int kClasses = 4, kRetry = 16;
     Switches sw;
     Stats st;
 
-    static int cls(int match_len) { return match_len >= 16 ? 2 : match_len >= 10 ? 1 : 0; }
+    static int cls(int match_len) { return match_len >= 16 ? 3 : match_len >= 10 ? 2 : match_len >= 6 ? 1 : 0; }
 
     void reset() {
         for (auto &c : pld) c = Survival();
@@ -213,7 +213,7 @@ public:
         if (cooldown > 0 && p.match_len < sw.strong) return 0;
         if (!(a > 0) || !(s > 0)) a = 0.10, s = 0.025;  // run.py's prior
         const int c = cls(p.match_len);
-        static constexpr double kPrior[kClasses] = {0.75, 0.85, 0.93};
+        static constexpr double kPrior[kClasses] = {0.6, 0.75, 0.85, 0.93};
         double tokens = 1, best_rate = 0;
         int best = 0;
         for (int j = 1; j <= p.count; j++) {

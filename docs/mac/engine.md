@@ -388,7 +388,9 @@ routed or not, and what of each was read when its layer resolved; and per index 
 `STBL_VISION` (unset: the vision tower loaded on the first image; 1: at `stbl_open`; 0: off, its memory back to the
 expert cache), `STBL_VISION_VERBOSE` (1: one line per encoded image with its time),
 `STBL_MAC_GUESS_LOG` (a path: every guess list, "<forward> <group> <source> <ids>", source 1 the router guess, 2 the
-stall-time guess; read with `STBL_MAC_ROUTE_LOG` for offline study).
+stall-time guess; read with `STBL_MAC_ROUTE_LOG` for offline study), `STBL_PLD` (prompt lookup drafting in
+`stbl_draft_auto`, 1; 0 off; docs/mac/dspark.md), `STBL_PLD_MIN_MATCH` (the shortest match copied, 6; 4 to 64),
+`STBL_PLD_MARGIN` (the copy's expected rate is scaled by this before it is compared with DSpark's, 1.0).
 
 **The stall-time guess and the layer's reads** (`STBL_MAC_PROF_OVERLAP`, 512 tokens, drafting on, 2026-12-20). The guess
 of layer il + 1 starts on the GPU only after layer il's shared and cached experts (P(il)), on average 0.5 ms after the

@@ -116,6 +116,35 @@ use the expert store.
     timings), so `dc_m` measures that.
 - **State.** `save` / `restore` hold the 3 windows (after a flush) and the rule's 5 doubles: 786,496 bytes.
 
+## Prompt lookup drafting (engine/pld.h, `STBL_PLD`)
+
+`stbl_draft_auto` first asks whether a copy from the context beats a DSpark round; if it does, it returns the copied
+tokens as the drafts (no drafter forward that round) and the verify, accept and rollback are as above. Greedy or
+sampled, the output is the same whatever the drafts are, so it changes only the speed. Ported from ds41-fast (MIT).
+
+- **History** (`pld::History`): every token the engine has taken (prefill, verify forwards, `stbl_step`), truncated on
+  rollback, cleared on reset; image positions and a loaded state's positions are unknown until serve re-seeds them
+  (`stbl_mac_pld_seed`, from the session's history after `switch_to` and prefix-snapshot loads). A hash of the last 4
+  tokens indexes it (chains of 16 candidates, back to 64 tokens compared).
+- **Proposal**: the longest earlier match of the context's suffix (at least `STBL_PLD_MIN_MATCH`, 6) and the up to 7
+  tokens that followed it.
+- **Choice** (`pld::Chooser`): the expected kept drafts of a copy of j tokens (the product of per-position survival, by
+  match-length class 6-9, 10-15, 16+, with priors 0.75/0.85/0.93, and 4-5 at 0.6 when the minimum is below 6; each with ds41-fast's 16-round window) against the cost
+  a + s (j + 1) of the verify (the caller's `VerifyCost` fit, as the DSpark rule uses), compared with the DSpark rounds'
+  measured rate: kept / (draft seconds + a + s (nv + 1)), both moving averages (weight 0.2). `STBL_PLD_MARGIN` (1.0)
+  scales the copy's side. After 2 copy rounds that kept fewer than 2 drafts, copies wait 2 rounds unless the match is
+  16+; after 16 rejected hits in a class a copy is forced, so a class that was unlucky early comes back.
+- **The drafter's windows**: a copy round skips the drafter, whose windows flush lazily (`ds_pos = max(ds_pos, pos -
+  window)`; ring 136 rows against a window of 128), so the next DSpark round sees the same inputs as without the copy.
+- **Stats**: `stbl_mac_pld_stats(m, out[6])` (lookups, hits, copy rounds, drafted, kept, DSpark rounds);
+  `bench_suite.py` records them as `pld` in each sample's JSON.
+
+Measured (90 GiB cap, drafting on, M3 Ultra, 2026-12-27; output identical with and without in every sample): tool-call
+transcripts with long repeated spans gain (tau-airline-113: 19.49 -> 20.45 tok/s, tokens per pass 2.81 -> 3.07, 99 copy
+rounds keeping 491 of 585 drafts). Code and BFCL samples change by less than the noise: DSpark already keeps 4-6 tokens
+a pass there, and a copy rarely beats it. Prose has almost no matches of 6+ tokens. Offline, on the bench outputs: of 7
+copied tokens, 1.65 survive at match length 4-5, 2.63 at 6-7, 3.52 at 8-9, about 4.3 at 10-15, 5.84 at 16+.
+
 ## The engine's interface (dspark.h)
 
 ```
