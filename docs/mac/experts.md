@@ -211,6 +211,51 @@ held, random layers; the `ref` module was running):
   8 x 2.4 MiB, 6 x 3.25 MiB, 4 x 4.75 MiB and 2 x 9 MiB all gave 1.95 to 2.08 ms. That looks like the SSD's own latency
   for a burst after idle, not the cache.
 
+### Compact slots (`cscale.h`, `pack --compact-from`)
+
+The UE8M0 scales carry under one bit of information per byte (0.92 bits of entropy; the FP4 codes 3.90 of 4), so a
+second packed copy keeps the codes as they are and packs the scales losslessly, after ds41-fast's compact slot (MIT):
+
+```
+0            w1, w2, w3 codes   17,694,720 B   as in the raw slot
+17,694,720   c1   94,464 B      s1 packed: 2304 rows x 1 part of 160 blocks x 41 B
+17,789,184   c2   102,400 B     s2 packed: 5120 rows x 2 parts of 36 blocks x 10 B
+17,891,584   c3   94,464 B      s3 packed
+17,986,048   pool (up to 196,608 B), zeros to the page: slot 18,186,240 B (1,110 pages; raw 1,149)
+```
+
+- A part is its smallest scale and a 2-bit delta per block. A part that spans more than 3 (or whose base is 0xFE or
+  above) is marked 0xFE or 0xFF with a 24-bit byte offset to its copy in the pool: 0xFE a base and 4-bit deltas
+  (spans up to 15), 0xFF the raw bytes. In the main layers about 1 part in 7,000 is wide (group 7: 3 in 16 experts);
+  the drafter's mtp.0 has up to 2,490 wide parts in an expert, mtp.1 up to 2,206, mtp.2 up to all 10,240 of its s2
+  parts (spans up to 11), which sets the pool's size.
+- `pack --compact-from ~/models/DeepSeek-V4.1-Flash-1214.mac-experts --out ~/models/DeepSeek-V4.1-Flash-1214.mac-experts-c`
+  writes version 2 group files (`pack.h`); each expert's source CRC is checked, every scale is decoded back with the
+  kernels' arithmetic and compared, the codes compared, and the slot read back after the write. 15,744 experts, 286.3
+  GB, in 62.8 s; 467,479 pool parts.
+- The store takes the slot size from the packed copy (`ExpertSource::slot_bytes`; every group file must be of the one
+  kind), so `expert_bytes()` is 18,186,240 and the same memory holds 3.5% more experts. The engine picks the layout from
+  that stride (`linear::ExpertLayout::store`, `engine/routed.mm`, prefill's `PfSlotLayout`), and the kernels take a
+  scale row stride with bit 31 set, P in bits 16-23 and the blocks per row below: `fp4_sbyte` (linear.metal) and
+  `pf_sbyte` (prefill.metal) decode it to the same byte, so every product is the same bits.
+- Use it with `STBL_MAC_EXPERTS_DIR=~/models/DeepSeek-V4.1-Flash-1214.mac-experts-c`. The raw copy stays the default.
+- Simulator (13 bench route logs, 58 / 73 / 75 GiB): 3.7 / 3.8 / 3.8% fewer misses per token from the extra slots;
+  each miss also reads 3.4% fewer bytes.
+- Measured (90 GiB cap, drafting on, prompt lookup on, 2026-12-28; raw and compact back to back, in both orders; ids
+  and top logits identical in every run, and the nospec gates bfcl-multiple_0 and lbv2-66f39aa7 equal the references):
+
+| Sample | Raw tok/s | Compact tok/s | Misses per token |
+|---|---|---|---|
+| c-hashtable (code) | 29.38 | 31.26 / 30.97 | 18.0 -> 17.0 |
+| py-lru (code) | 25.36 | 26.83 / 27.03 | 21.1 -> 20.0 |
+| bfcl-parallel_0 (tool calls) | 21.20 / 21.12 | 22.62 / 22.50 | 27.1 -> 25.9 |
+| tau-airline-113 (tool calls) | 20.69 / 20.99 | 22.10 / 22.10 | 25.3 -> 24.3 |
+| chat (prose) | 22.98 | 23.70 / 23.68 | 16.6 -> 15.7 |
+| lbv2-66fcf2f2 (long prose) | 19.63 | 20.79 | 26.3 -> 25.0 |
+
+  (The raw runs of c-hashtable at 25.48, py-lru at 22.56 and chat at 19.65 were outliers of the machine's noise and
+  are left out.) About 3 to 7% faster: fewer misses, and fewer bytes per miss.
+
 ### Dropping the expert tensors from the checkpoint later (described, not run)
 
 Once the `ref` module no longer needs them, the routed experts can leave the checkpoint and save 296.0 GB. Shards 3 to
@@ -465,6 +510,7 @@ experts, so this case is pessimistic and the least certain of all.
 | `test_layout` | A synthetic shard in the checkpoint's order: 2 extents per expert, bytes equal the named tensors. The real checkpoint: 48 shards complete, 43 expert groups, 15,744 experts as 2 extents, 0 split, 0 problems. 10 experts read through the map equal their named tensors byte for byte. |
 | `test_cache` | Run plain and under ThreadSanitizer. On a synthetic shard-like file, misaligned by 8 bytes like the checkpoint: contents of every slot after aligned reads and moves; duplicates; hits and misses; three buffers; all slots pinned leading to a refused acquire; a failed read leading to `wait` false and the slot reusable; the eviction order (count versus recency); guesses landed, demoted, cancelled, abandoned, promoted and late; `hold`; 300 random steps with 8 readers and guesses with every slot's content checked; the simulator's policy agreeing with the cache on every acquire; a Metal kernel summing each slot through `slot_refs` matching the CPU. On the real checkpoint: 6 experts read by the cache equal their 36 named tensors. |
 | `test_pack` | On a synthetic two-layer checkpoint laid out like the real one (misaligned extents): pack, then the packed bytes equal each named tensor at its slot offset with zero gaps; header and deep checks pass; no `.tmp` left; `PackedSource` gives one aligned extent per expert; the cache serves all 6 experts with one aligned read each, no move, CRCs checked. A flipped byte in an expert passes the header check but fails the deep check and the cache's CRC check (`wait` false, not cached). A damaged header, a short file, a missing group and a wrong expert count are refused. |
+| `test_cscale` | Compact slots: synthetic slots with 2-bit, 4-bit and raw pool parts decode to the raw scales; a slot whose pool overflows is refused; with the packed copy present, 16 experts of layer 7 and all 384 drafter experts packed and decoded back equal. (`test_routed` and `test_prefill` run the kernels on compact and raw slots and compare the outputs bit for bit.) |
 | `test_sim` | Trace save and load; one miss per distinct expert with a cache holding all; LRU against count-kept behaviour; zero stall when warm; cold stall equal to 40 x read_ms(6); a step's union looked up once; guesses shortening the wait and not the SSD time. |
 | `test_store` | Run twice: with the packed copy (`experts from packed ...`) and with `STBL_MAC_EXPERTS_PACK=0` (`experts from shards ...`). On the real checkpoint with core's context and reader: the GPU lookup's miss list (12 entries, 10 distinct, in order); `resolve` / `wait` giving slots whose bytes at `slot * expert_bytes` in `pool()` equal the named tensors; the same route giving all hits with the same slots and nothing to wait for; guesses for layer 4 landing and then hitting on the GPU (`prefetch_stats` 3 issued, 3 hit); a pinned layer surviving 210 further reads into a 160-slot cache; evicted experts being -1 in the device table; the drafter's group 41 (mtp.1, top 3 of 128); `keys`; `warm` into a new store followed by a GPU hit. |
 
@@ -477,7 +523,8 @@ Tools:
 
 - `stbl/build/mac/experts/ssd_bench run FILE`: the matrix above. Also `make FILE GiB` and `one ...`.
 - `expert_sim [--trace F] --gib ...`, and `--calibrate`.
-- `pack [--out DIR] [--groups A-B] [--threads N] [--rev R]`, and `pack --check [--deep]`.
+- `pack [--out DIR] [--groups A-B] [--threads N] [--rev R]`, `pack --check [--deep]`, and
+  `pack --compact-from SRC --out DIR`.
 - `cache_replay --slots N --readers R --piece MiB [--packed] [--latency REPS] [--guess-oracle P] [--gpu-ms-layer MS]`. It uses N x 18.8 MB of
   memory, so keep N at or below 1,000 for under 20 GB.
 
