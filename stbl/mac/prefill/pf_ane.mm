@@ -11,6 +11,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <dlfcn.h>
+#include "ane/ane_private.h"
 #include "ane/ane_proc.h"
 
 extern char **environ;
@@ -28,6 +29,7 @@ PfAne::~PfAne() {
         for (ane::Fn *f : *v) ane::free_fn(f);
     pf_ane_stop(this);
     ch.clear();
+    for (IOSurfaceRef s : surf) CFRelease(s);
     if (shm_base) munmap(shm_base, shm_len);
     if (shm >= 0) close(shm);
 }
@@ -112,21 +114,51 @@ std::string helper_path() {
 }
 }  // namespace
 
-PfAne *pf_ane_open_helper(const std::string &dir, int layers, int rows, int max_rows, id<MTLDevice> dev, std::string &err) {
+PfAne *pf_ane_open_helper(const std::string &dir, int layers, int rows, int max_rows, id<MTLDevice> dev, std::string &err,
+                          bool priv) {
     auto a = std::make_unique<PfAne>();
-    a->S = rows, a->layers = layers, a->helper = true, a->dir = dir;
+    a->S = rows, a->layers = layers, a->helper = true, a->dir = dir, a->priv = priv;
     a->max_chunks = (max_rows + rows - 1) / rows;
     for (int il = 0; il < layers; il++)
         for (const char *k : {"attn_in", "attn_out", "shared"})
-            if (access((dir + "/L" + std::to_string(il) + "_" + k + ".aimodel").c_str(), R_OK) != 0) {
-                err = "ane: " + dir + "/L" + std::to_string(il) + "_" + k + ".aimodel missing";
-                return nullptr;
-            }
+            for (const char *ext : priv ? std::initializer_list<const char *>{"/model.mil", "/weights/weight.bin"}
+                                        : std::initializer_list<const char *>{".aimodel"})
+                if (access((dir + "/L" + std::to_string(il) + "_" + k + ext).c_str(), R_OK) != 0) {
+                    err = "ane: " + dir + "/L" + std::to_string(il) + "_" + k + ext + " missing" +
+                          (priv ? " (scripts/ane/convert_dsv41_mil.py)" : "");
+                    return nullptr;
+                }
     if (access(helper_path().c_str(), X_OK) != 0) {
         err = "ane: no helper at " + helper_path() + " (make -C stbl/mac; STBL_MAC_ANE_HELPER=0: the models in this process)";
         return nullptr;
     }
     const ane::proc::Layout L = ane::proc::layout(rows);
+    if (priv) {  // one global IOSurface per piece: the helper finds them by ID (ane_private.h)
+        for (int c = 0; c < a->max_chunks; c++) {
+            id<MTLBuffer> b[8];
+            const size_t n[8] = {L.nXH, L.nQA, L.nKV, L.nQ, L.nOH, L.nYH, L.nFH, L.nSH};
+            for (int k = 0; k < 8; k++) {
+                IOSurfaceRef s = ane::priv::surface(n[k], true);
+                if (!s) {
+                    err = "ane: IOSurfaceCreate failed (private route)";
+                    return nullptr;
+                }
+                a->surf.push_back(s);
+                b[k] = [dev newBufferWithBytesNoCopy:IOSurfaceGetBaseAddress(s) length:n[k] options:MTLResourceStorageModeShared
+                                         deallocator:nil];
+                if (!b[k]) {
+                    err = "ane: no-copy Metal buffers on IOSurfaces failed";
+                    return nullptr;
+                }
+            }
+            PfAne::Chunk k;
+            k.XH = b[0], k.QA = b[1], k.KV = b[2], k.Q = b[3], k.OH = b[4], k.YH = b[5], k.FH = b[6], k.SH = b[7];
+            a->ch.push_back(k);
+        }
+        a->rows_cap = a->max_chunks * rows;
+        start_worker(a.get());
+        return a.release();
+    }
     char name[64];
     snprintf(name, sizeof name, "/stbl-ane-%d-%p", (int)getpid(), (void *)a.get());
     name[31] = 0;  // shm names: 31 characters at most
@@ -171,8 +203,13 @@ bool pf_ane_start(PfAne *a, std::string &err) {
     }
     const auto t0 = std::chrono::steady_clock::now();
     const std::string bin = helper_path();
+    std::string sf = std::to_string(a->shm);
+    if (a->priv) {  // the private route: "ios:" and the pieces' IOSurface IDs instead of the region's descriptor
+        sf = "ios:";
+        for (size_t i = 0; i < a->surf.size(); i++) sf += (i ? "," : "") + std::to_string(IOSurfaceGetID(a->surf[i]));
+    }
     const std::string sl = std::to_string(a->layers), sr = std::to_string(a->S), sc = std::to_string(a->max_chunks),
-                      sf = std::to_string(a->shm), ss = std::to_string(sv[1]);
+                      ss = std::to_string(sv[1]);
     char *argv[] = {(char *)bin.c_str(), (char *)a->dir.c_str(), (char *)sl.c_str(), (char *)sr.c_str(), (char *)sc.c_str(),
                     (char *)sf.c_str(), (char *)ss.c_str(), nullptr};
     posix_spawnattr_t at;
@@ -180,7 +217,7 @@ bool pf_ane_start(PfAne *a, std::string &err) {
     posix_spawnattr_init(&at);
     posix_spawnattr_setflags(&at, POSIX_SPAWN_CLOEXEC_DEFAULT);  // only the two descriptors below go to the helper
     posix_spawn_file_actions_init(&fa);
-    posix_spawn_file_actions_addinherit_np(&fa, a->shm);
+    if (a->shm >= 0) posix_spawn_file_actions_addinherit_np(&fa, a->shm);
     posix_spawn_file_actions_addinherit_np(&fa, sv[1]);
     posix_spawn_file_actions_addinherit_np(&fa, 2);  // its stderr: the engine's
     pid_t pid = -1;
@@ -201,7 +238,7 @@ bool pf_ane_start(PfAne *a, std::string &err) {
         return false;
     }
     a->load_s = rep.secs;
-    fprintf(stderr, "stbl: ane: helper %d ready in %.2f s (models %.2f s)\n", (int)pid,
+    fprintf(stderr, "stbl: ane: helper %d%s ready in %.2f s (models %.2f s)\n", (int)pid, a->priv ? " (private route)" : "",
             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), rep.secs);
     return true;
 }

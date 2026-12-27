@@ -76,8 +76,8 @@ ane: $(ANE_OUT)
 $(STBL)/libstbl_ane.dylib: $(MAC)/ane/ane_bridge.swift
 	xcrun swiftc -O -emit-library -parse-as-library -module-name stbl_ane -Xlinker -install_name -Xlinker @rpath/libstbl_ane.dylib $< -o $@
 # the process that holds the ANE models during an ANE prefill (ane_proc.h): its exit frees their memory
-$(STBL)/stbl_ane_helper: $(MAC)/ane/ane_helper.mm $(MAC)/ane/ane.mm $(MAC)/ane/ane.h $(MAC)/ane/ane_proc.h
-	$(CXX) -O2 -std=c++20 -fobjc-arc -Wall -o $@ $(MAC)/ane/ane_helper.mm $(MAC)/ane/ane.mm -framework Metal -framework Foundation
+$(STBL)/stbl_ane_helper: $(MAC)/ane/ane_helper.mm $(MAC)/ane/ane.mm $(MAC)/ane/ane.h $(MAC)/ane/ane_proc.h $(MAC)/ane/ane_private.mm $(MAC)/ane/ane_private.h
+	$(CXX) -O2 -std=c++20 -fobjc-arc -Wall -o $@ $(MAC)/ane/ane_helper.mm $(MAC)/ane/ane.mm $(MAC)/ane/ane_private.mm -framework Metal -framework Foundation -framework IOSurface
 
 $(OUT): $(OBJS)
 	$(CXX) $(LDFLAGS) -o $@ $^

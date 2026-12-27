@@ -196,9 +196,16 @@ PfExpertBatch batch_subset(const PfExpertBatch &b, const std::vector<uint8_t> &o
 }  // namespace
 
 namespace {
+// STBL_MAC_ANE_BACKEND=private: the helper runs MIL programs through the private _ANEInMemoryModel (ane_private.h)
+// instead of Core AI models (the default, "coreai")
+bool ane_private() {
+    const char *b = getenv("STBL_MAC_ANE_BACKEND");
+    return b && !strcmp(b, "private");
+}
 std::string ane_dir() {
     const char *d = getenv("STBL_MAC_ANE_DIR");
-    return d && *d ? std::string(d) : std::string(getenv("HOME") ? getenv("HOME") : "") + "/models-ane/dsv41/S512-fp16";
+    return d && *d ? std::string(d)
+                   : std::string(getenv("HOME") ? getenv("HOME") : "") + "/models-ane/dsv41/S512-fp16" + (ane_private() ? "-mil" : "");
 }
 bool ane_wob_gpu() {
     const char *wob = getenv("STBL_MAC_ANE_WOB");
@@ -221,6 +228,12 @@ double ane_model_bytes(int layers) {
     const std::string dir = ane_dir();
     for (int il = 0; il < layers; il++)
         for (const char *k : {"attn_in", ane_wob_gpu() ? "attn_oa" : "attn_out", "shared"}) {
+            if (ane_private()) {  // the weight blob (the program text is a few KB)
+                NSDictionary *at = [[NSFileManager defaultManager]
+                    attributesOfItemAtPath:@((dir + "/L" + std::to_string(il) + "_" + k + "/weights/weight.bin").c_str()) error:nil];
+                files += (double)[at fileSize];
+                continue;
+            }
             const std::string m = dir + "/L" + std::to_string(il) + "_" + k + ".aimodel";
             NSArray<NSString *> *names = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:@(m.c_str()) error:nil];
             for (NSString *f : names) {
@@ -282,8 +295,12 @@ Prefill *open(const Modules &m, int ctx, std::string &err) {
         if (env_long("STBL_MAC_ANE", 0) != 0) {  // opt in: other arithmetic (FP16 on the ANE), docs/mac/ane.md
             const int rows = (int)env_long("STBL_MAC_ANE_ROWS", 512);
             std::string ae;
+            if (ane_private() && !ane_helper())
+                throw std::runtime_error("prefill: STBL_MAC_ANE_BACKEND=private runs only in the helper (not with STBL_MAC_ANE_HELPER=0 or _WOB=gpu)");
+            if (const char *b = getenv("STBL_MAC_ANE_BACKEND"); b && *b && strcmp(b, "private") && strcmp(b, "coreai"))
+                throw std::runtime_error(std::string("prefill: STBL_MAC_ANE_BACKEND=") + b + ": coreai or private");
             if (ane_helper()) {
-                p->ane.reset(pf_ane_open_helper(ane_dir(), c.layers, rows, p->pass_max, m.ctx->dev, ae));
+                p->ane.reset(pf_ane_open_helper(ane_dir(), c.layers, rows, p->pass_max, m.ctx->dev, ae, ane_private()));
                 // below this, the GPU path: starting the helper (its models' load, 0.4-2.3 s) and the expert cache's tail
                 // (refilled from the SSD in decode) cost more than the ANE saves (about 1 ms a token)
                 p->ane_min = (int)std::max(1L, env_long("STBL_MAC_ANE_MIN", 4096));

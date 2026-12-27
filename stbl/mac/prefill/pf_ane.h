@@ -15,6 +15,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 
 #include "ane/ane.h"
@@ -48,6 +49,9 @@ struct PfAne {
     std::atomic<int> n_in{0}, n_out{0}, n_sh{0};
     // the helper process (pf_ane_open_helper; ane_proc.h): the models live there, the chunks in a shared region
     bool helper = false;
+    bool priv = false;         // STBL_MAC_ANE_BACKEND=private: the helper runs MIL programs through _ANEInMemoryModel
+                               // (ane_private.h); the chunks are global IOSurfaces (one per piece) instead of the region
+    std::vector<IOSurfaceRef> surf;  // priv: chunk c's piece k at [c * 8 + k] (XH QA KV Q OH YH FH SH)
     std::string dir;           // the models
     int max_chunks = 0;        // chunks in the shared region
     int shm = -1, sock = -1;   // the region's descriptor, the engine's end of the socket
@@ -75,7 +79,9 @@ struct PfAne {
 PfAne *pf_ane_open(const std::string &dir, int layers, int rows, bool wob_gpu, std::string &err);
 // The helper mode: no model loaded here; the chunks for up to max_rows rows in a shared region. pf_ane_start runs the
 // helper (loads the models there: 0.4-2.3 s once compiled), pf_ane_stop ends it (its exit frees the models' memory).
-PfAne *pf_ane_open_helper(const std::string &dir, int layers, int rows, int max_rows, id<MTLDevice> dev, std::string &err);
+// priv: the private route (MIL programs L<il>_<kind>/ in dir; the chunks in IOSurfaces the helper looks up).
+PfAne *pf_ane_open_helper(const std::string &dir, int layers, int rows, int max_rows, id<MTLDevice> dev, std::string &err,
+                          bool priv = false);
 bool pf_ane_start(PfAne *a, std::string &err);
 void pf_ane_stop(PfAne *a);  // waits for the helper's exit
 inline bool pf_ane_running(const PfAne *a) { return a && a->pid > 0; }
