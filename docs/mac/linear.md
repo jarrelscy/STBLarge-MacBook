@@ -334,15 +334,34 @@ Decode's routed experts take about 0.27 ms per layer, 10.8 ms per token over 40 
 1. The shared expert and the cached routed experts (pass 0) in one concurrent encoder (`engine/step.mm`,
    `STBL_MAC_ROUTED_CONC`): shared gate/up beside the job tables, shared w2 beside the routed gate/up of the three
    tables, then the three down projections. `block::shared_part` and `routed_stages` encode the parts. The miss pass
-   stays serial: with it concurrent too (`STBL_MAC_ROUTED_CONC=3`), the first wide forward after a draft took 0.5 s
-   more GPU time (seen in `bfcl-parallel_0`, where it then threw the verify cost fit off: 15 against 22.7 tok/s); not
-   understood.
+   stays serial by default; `STBL_MAC_ROUTED_CONC=3` makes it concurrent too (see "The miss pass in a concurrent
+   encoder" below: exact, no faster).
 2. `fp4_sbyte` (compact scales) divides by mulhi with ceil(2^32 / P) instead: exact below 2^24, the one division left
    is a loop invariant. 3+ kernel at 6 positions 349 -> 299 (gate/up) and 164.5 -> 142.5 (down); gate/up + down
    215 -> 207 at 1 position, 948 -> 863 at 6.
 3. In the concurrent encoder the 3+ table goes first, then 2, then 1 (ds41-fast's longest-first order): 4-7% at 4-8
    positions.
 4. The miss pass reuses the hit pass's FP8 inputs (one threadgroup instead of n x 20).
+
+**The miss pass in a concurrent encoder** (`STBL_MAC_ROUTED_CONC=3`). It used to make the first wide forward of a
+process (the first verify after the prompt) about 0.45 s or 0.9 s slower: in `bfcl-parallel_0` 1.21 s instead of 0.27 s,
+which threw the verify cost fit off (1.75 instead of 5.8 tokens a pass, 15.2 against 22.7 tok/s). Per-layer host waits
+(`tests/mac/engine/step_time.py`, a debug print of each layer's wait for R(il)) showed the time as one to three stalls
+of 440-475 ms each, at fixed layers of the prompt (7, 16, 27 for step_time's prompt), in 8 of 9 step_time runs, never
+with the miss pass serial (0 of 6 runs), and not after the first forward. Not a pipeline compile (every pipeline came
+from the cache in 0.1 ms), not a pool buffer boundary (one slot buffer at 90 GiB); one run with
+`STBL_MAC_POOL_RESIDENT_MS=100` had no stall, as had one without it. It went away (0 of 3 runs each) with the
+job-table kernel in a serial encoder before the concurrent one, and
+with the miss pass exactly as before but without the memory barrier the code put first in the concurrent encoder.
+That encoder is always new there (it opens right after `encodeWaitForEvent` S(il)), so the barrier ordered nothing:
+Metal orders tracked buffers between encoders. `step_conc_encoder` (core) now puts the barrier only into an open
+concurrent encoder; the hit pass's encoder in `engine/step.mm` uses it too.
+
+With that, `STBL_MAC_ROUTED_CONC=3` is exact and no longer slow, but no faster. Drafting on, compact experts, 90 GiB cap,
+c65c698b + 8ce51444 (A), this change at the default 1 (B) and at 3 (C), A B C C B A, tok/s (mean), the same gen_ids
+and top in all six runs of each sample: c-hashtable 31.39 / 31.20 / 30.85; bfcl-parallel_0 22.71 / 22.72 / 22.64 (it
+was 15 at 3); chat 23.65 / 23.51 / 23.32. Decode here is mostly 1-3 rows a forward and the miss pass runs only from 2,
+right after the host's reads, so there is little to overlap. The default stays 1.
 
 **Result**, the forward with every expert cached (`step_time.py`, compact, a20bcb71 against these changes, two
 alternating runs each, medians of 10): 1 row 29.35 -> 28.6 ms (-2.5%), 2 rows 38.7 -> 36.6 (-5.5%), 4 rows 55.4 -> 50.3

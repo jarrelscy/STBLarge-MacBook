@@ -130,8 +130,10 @@ void routed(Step &s, const ModelCfg &cfg, id<MTLBuffer> pool, size_t expert_byte
             const Route &r, int pass) {
     if (n < 1) return;
     if (n >= 2 && (routed_conc_mask() & 2)) {
-        id<MTLComputeCommandEncoder> e = step_encoder(s, MTLDispatchTypeConcurrent);
-        [e memoryBarrierWithScope:MTLBarrierScopeBuffers];  // after whatever this encoder already holds
+        // after whatever this encoder already holds; none when the encoder is new (step_conc_encoder): a barrier as the
+        // first command of a concurrent encoder right after an event wait (the miss pass after S(il)) held the GPU about
+        // 0.45 s now and then
+        id<MTLComputeCommandEncoder> e = step_conc_encoder(s);
         routed_stages(e, cfg, pool, expert_bytes, topk, acts, n, r, pass, 1);
         [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
         routed_stages(e, cfg, pool, expert_bytes, topk, acts, n, r, pass, 2);

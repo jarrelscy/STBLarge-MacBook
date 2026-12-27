@@ -392,8 +392,9 @@ stall-time guess; read with `STBL_MAC_ROUTE_LOG` for offline study), `STBL_PLD` 
 `stbl_draft_auto`, 1; 0 off; docs/mac/dspark.md), `STBL_PLD_MIN_MATCH` (the shortest match copied, 6; 4 to 64),
 `STBL_PLD_MARGIN` (the copy's expected rate is scaled by this before it is compared with DSpark's, 1.0),
 `STBL_MAC_ROUTED_CONC` (1: the shared expert and the cached routed experts of a layer in one concurrent encoder, the
-default; 3: the miss pass's job tables in a concurrent encoder too; 0: serial encoders as before. The same kernels and
-values either way; docs/mac/linear.md, "The routed path at decode and verify sizes").
+default; 3: the miss pass's job tables in a concurrent encoder too, exact and no faster; 0: serial encoders as before.
+The same kernels and values either way; docs/mac/linear.md, "The routed path at decode and verify sizes" and "The miss
+pass in a concurrent encoder").
 
 **The stall-time guess and the layer's reads** (`STBL_MAC_PROF_OVERLAP`, 512 tokens, drafting on, 2026-12-20). The guess
 of layer il + 1 starts on the GPU only after layer il's shared and cached experts (P(il)), on average 0.5 ms after the

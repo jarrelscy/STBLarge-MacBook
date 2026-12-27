@@ -144,6 +144,10 @@ Step step_begin(Ctx *c, bool unretained = true, id<MTLCommandQueue> q = nil);
 // The open compute encoder, opening one if needed. Serial by default: each dispatch sees the previous one's writes
 // (Metal inserts the barriers for tracked resources; for untracked ones and in concurrent mode, call step_barrier).
 id<MTLComputeCommandEncoder> step_encoder(Step &s, MTLDispatchType type = MTLDispatchTypeSerial);
+// A concurrent encoder whose dispatches start after everything encoded before: the open one after a buffer barrier, or a
+// new one with no barrier (tracked resources are ordered between encoders; a barrier as a new concurrent encoder's first
+// command right after an encodeWaitForEvent held the GPU about 0.45 s now and then: docs/mac/linear.md).
+id<MTLComputeCommandEncoder> step_conc_encoder(Step &s);
 // A buffer-scope memory barrier in the open encoder (needed between dependent dispatches in a concurrent encoder).
 void step_barrier(Step &s);
 // Ends the open compute encoder (if any) and returns the command buffer, for a module that wants its own blit pass,

@@ -330,6 +330,13 @@ id<MTLComputeCommandEncoder> step_encoder(Step &s, MTLDispatchType type) {
     return s.enc;
 }
 
+id<MTLComputeCommandEncoder> step_conc_encoder(Step &s) {
+    const bool open = s.enc && s.dispatch == MTLDispatchTypeConcurrent;
+    id<MTLComputeCommandEncoder> e = step_encoder(s, MTLDispatchTypeConcurrent);
+    if (open) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    return e;
+}
+
 void step_barrier(Step &s) {
     if (s.enc) [s.enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }

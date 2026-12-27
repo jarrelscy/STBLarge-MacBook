@@ -110,8 +110,7 @@ struct Forward {
         // kernels and values as one after the other
         bool done = false;
         if (routed_concurrent()) {
-            id<MTLComputeCommandEncoder> e = step_encoder(k, MTLDispatchTypeConcurrent);
-            [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            id<MTLComputeCommandEncoder> e = step_conc_encoder(k);
             if (block::shared_part(md.block, e, il, a, n, 0)) {
                 routed_stages(e, c, pool, eb, c.topk, a, n, r, 0, 1);
                 [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
