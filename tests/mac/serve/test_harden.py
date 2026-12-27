@@ -100,8 +100,12 @@ def check_prefill_cancel(ckpt, test_serve, serve):
     say("prefill_cancel.stopped", eng.fake.cancels == 1 and dt < full, f"stopped {dt:.2f}s after the client left (the whole prefill {full:.2f}s); "
         f"{[x for x in lines if 'prefill' in x][:1]}")
     sess = eng.store.get("pc")
-    say("prefill_cancel.session", eng.cur is None and sess is not None and not sess.pending and list(sess.hist) == list(sess.ckpt_ids)
-        and eng.fake.flag == 0, f"cur {eng.cur}, hist = checkpoint {sess is not None and list(sess.hist) == list(sess.ckpt_ids)}, flag {eng.fake.flag}")
+    # back to the longest of its checkpoints: the message checkpoint, its last mark, or the prompt-end checkpoint (sess.top)
+    backs = ([list(sess.ckpt_ids)] + [list(m[0]) for m in sess.marks[-1:]]
+             + ([list(sess.top.ids)] if sess.top is not None else [])) if sess is not None else []
+    at_ckpt = bool(backs) and list(sess.hist) == max(backs, key=len)
+    say("prefill_cancel.session", eng.cur is None and sess is not None and not sess.pending and at_ckpt
+        and eng.fake.flag == 0, f"cur {eng.cur}, hist = longest checkpoint {at_ckpt}, flag {eng.fake.flag}")
     c, r2 = h.post("/v1/chat/completions", {"messages": m2, "max_tokens": 8, "conversation_id": "pc", "stbl_ids": True})
     ref = test_serve.make_engine(ckpt, ctx=16384)
     ref.chat({"messages": m1, "max_tokens": 8}, "r", None)
