@@ -381,6 +381,8 @@ struct Bufs {
     size_t Hoff = 0;  // H's first byte in its buffer (the expert pool's borrowed slots, or its own)
     id<MTLBuffer> H, RES, XN, XQ, XQB, SUB, SHARED, GU, MIDQ, EO, RT, IDS, W, PRE, APRE, APOST, ACOMB, FPOST, FCOMB, PICKS, front_scr,
         scores, dead, ekv, ex, exb;
+    size_t front_stride = 0;  // front_scr: one blk_hc_front scratch per 16-row chunk
+    int nchunk = 0;
     // experts' batch scratch
     int qcap = 0;
     id<MTLBuffer> xg, gu, midq, q0, cnt, off, yi, wt, items;
@@ -405,8 +407,12 @@ Bufs make_bufs(Prefill *p, int P, int N, int qcap, bool engram, id<MTLBuffer> hb
     b.PRE = A((size_t)N * c.hc * 4), b.APRE = A(P * c.hc * 4), b.APOST = A(P * c.hc * 4), b.ACOMB = A(P * c.hc * c.hc * 4);
     b.FPOST = A(P * c.hc * 4), b.FCOMB = A(P * c.hc * c.hc * 4);
     b.PICKS = A((size_t)N * c.index_topk * 4);
-    b.front_scr = A(blk_hc_front_scratch_bytes(p->bk, kRows));
-    b.scores = A((size_t)kRows * c.experts * 4);
+    // one scratch per 16-row chunk of the pass (the staged mHC fronts and routers: each chunk's dispatches run concurrently
+    // with the other chunks'); scores: the router's, then the guess router's
+    b.front_stride = (blk_hc_front_scratch_bytes(p->bk, kRows) + 255) / 256 * 256;
+    b.nchunk = (P + kRows - 1) / kRows;
+    b.front_scr = A(b.front_stride * b.nchunk);
+    b.scores = A((size_t)2 * b.nchunk * kRows * c.experts * 4);
     b.qcap = qcap;
     b.xg = A(((size_t)qcap + 256) * D * 2), b.gu = A((size_t)qcap * 2 * I * 2), b.midq = A(((size_t)qcap + 256) * I * 2);
     b.q0 = A(c.experts * 4), b.cnt = A(c.experts * 4), b.off = A(c.experts * 8), b.yi = A((size_t)qcap * 4), b.wt = A((size_t)qcap * 4);
@@ -738,6 +744,7 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
         int greedy = -1;
         std::vector<double> lv(7, 0.0);  // verbose 2: the totals at the previous layer's end
         static const bool prof = env_long("STBL_MAC_PREFILL_PROF", 0) != 0;
+        static const bool staged = env_long("STBL_MAC_PREFILL_STAGED", 1) != 0;
         double prof_part[5] = {0, 0, 0, 0, 0};
         std::vector<double> prof_attn(c.layers, 0.0);
         for (int il = 0; il < c.layers; il++) {
@@ -808,16 +815,28 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                 if (!ane) {
                 // attention half in position order: calls of up to arows rows (whole 16s; a last part under 16 rows on its
                 // own), each row computed as in calls of 16 (attn_set_rows); mHC front 16 rows at a time
+                // STBL_MAC_PREFILL_STAGED (default on): the pass's mHC fronts (attention half) first, in a concurrent
+                // encoder, each stage of every 16-row chunk at once (the same dispatches on the same rows: the same bits;
+                // the attention half's front reads only the layer's input, as on the ANE path)
+                auto att_front = [&](int k0, int rk, int stage) {
+                    blk_hc_front(p->bk, e, BB(b.H, oH + (size_t)k0 * HS * 4), BB(b.PRE, oPRE + (size_t)k0 * c.hc * 4), BB(l.afn),
+                                 BB(l.asc), BB(l.abase), BB(l.anorm), BB(b.APRE, (size_t)k0 * c.hc * 4), BB(b.APOST, (size_t)k0 * c.hc * 4),
+                                 BB(b.ACOMB, (size_t)k0 * c.hc * c.hc * 4), BB(b.XN, (size_t)k0 * D * 4), BlkBuf{}, BlkBuf{},
+                                 BB(b.front_scr, staged ? (size_t)(k0 / kRows) * b.front_stride : 0), rk, stage);
+                };
+                if (staged && ja < P) {
+                    e = step_encoder(s, MTLDispatchTypeConcurrent);
+                    for (int st = 1; st <= 2; st++) {
+                        for (int k0 = ja; k0 < P; k0 += kRows) att_front(k0, std::min(kRows, P - k0), st);
+                        barrier(e);
+                    }
+                    e = step_encoder(s);
+                }
                 for (int j0 = ja; j0 < P;) {
                     int r = std::min(arows, P - j0);
                     if (r > kRows) r = r / kRows * kRows;
-                    for (int k0 = j0; k0 < j0 + r; k0 += kRows) {
-                        const int rk = std::min(kRows, j0 + r - k0);
-                        blk_hc_front(p->bk, e, BB(b.H, oH + (size_t)k0 * HS * 4), BB(b.PRE, oPRE + (size_t)k0 * c.hc * 4), BB(l.afn),
-                                     BB(l.asc), BB(l.abase), BB(l.anorm), BB(b.APRE, (size_t)k0 * c.hc * 4), BB(b.APOST, (size_t)k0 * c.hc * 4),
-                                     BB(b.ACOMB, (size_t)k0 * c.hc * c.hc * 4), BB(b.XN, (size_t)k0 * D * 4), BlkBuf{}, BlkBuf{},
-                                     BB(b.front_scr), rk);
-                    }
+                    if (!staged)
+                        for (int k0 = j0; k0 < j0 + r; k0 += kRows) att_front(k0, std::min(kRows, j0 + r - k0), 0);
                     if (ratio && !idx_src)  // this layer reads the last index source's picks of these positions
                         copy_u32(p, e, b.PICKS, oPK + (size_t)j0 * ac.index_topk * 4, attn_picks(am), 0, (uint32_t)(r * ac.index_topk));
                     if (masks && idx_src && il > ac.cand_layer)
@@ -831,8 +850,39 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                         copy_u32(p, e, attn_picks(am), 0, b.PICKS, oPK + (size_t)j0 * ac.index_topk * 4, (uint32_t)(r * ac.index_topk));
                     j0 += r;
                 }
-                // FFN half's front and the router, 16 rows at a time
-                for (int j0 = jf; j0 < P; j0 += kRows) {
+                // FFN half's front and the router, 16 rows at a time; staged (no image rows): each of hc_post, the front's
+                // two dispatches and the routers' two for every chunk at once in a concurrent encoder (the same bits)
+                if (staged && !vis && jf < P) {
+                    e = step_encoder(s, MTLDispatchTypeConcurrent);
+                    for (int j0 = jf; j0 < P; j0 += kRows)
+                        blk_hc_post(p->bk, e, BB(b.SUB, (size_t)j0 * D * 4), BB(b.H, oH + (size_t)j0 * HS * 4), BB(b.APOST, (size_t)j0 * c.hc * 4),
+                                    BB(b.ACOMB, (size_t)j0 * c.hc * c.hc * 4), BB(b.RES, (size_t)j0 * HS * 4), std::min(kRows, P - j0));
+                    barrier(e);
+                    for (int st = 1; st <= 2; st++) {
+                        for (int j0 = jf; j0 < P; j0 += kRows)
+                            blk_hc_front(p->bk, e, BB(b.RES, (size_t)j0 * HS * 4), BB(b.APRE, (size_t)j0 * c.hc * 4), BB(l.ffn), BB(l.fsc),
+                                         BB(l.fbase), BB(l.fnorm), BB(b.PRE, oPRE + (size_t)j0 * c.hc * 4), BB(b.FPOST, (size_t)j0 * c.hc * 4),
+                                         BB(b.FCOMB, (size_t)j0 * c.hc * c.hc * 4), BB(b.XN, (size_t)j0 * D * 4), BlkBuf{},
+                                         BB(b.XQ, (size_t)j0 * D * 4), BB(b.front_scr, (size_t)(j0 / kRows) * b.front_stride),
+                                         std::min(kRows, P - j0), st);
+                        barrier(e);
+                    }
+                    const size_t sc_chunk = (size_t)kRows * E * 4, sc_guess = (size_t)b.nchunk * sc_chunk;
+                    for (int st = 1; st <= 2; st++) {
+                        for (int j0 = jf; j0 < P; j0 += kRows) {
+                            const int r = std::min(kRows, P - j0);
+                            blk_router(p->bk, e, BB(b.XN, (size_t)j0 * D * 4), BB(l.gate), BB(l.bias), BB(b.scores, (size_t)(j0 / kRows) * sc_chunk),
+                                       BB(b.IDS, (size_t)j0 * K * 4), BB(b.W, (size_t)j0 * K * 4), r, K, st);
+                            if (guess_ahead && il + 1 < c.layers)
+                                blk_router(p->bk, e, BB(b.XN, (size_t)j0 * D * 4), BB(p->L[il + 1].gate), BB(p->L[il + 1].bias),
+                                           BB(b.scores, sc_guess + (size_t)(j0 / kRows) * sc_chunk), BB(gids, (size_t)j0 * K * 4),
+                                           BB(gw, (size_t)j0 * K * 4), r, K, st);
+                        }
+                        barrier(e);
+                    }
+                    e = step_encoder(s);
+                }
+                for (int j0 = jf; j0 < P && !(staged && !vis); j0 += kRows) {
                     const int r = std::min(kRows, P - j0);
                     blk_hc_post(p->bk, e, BB(b.SUB, (size_t)j0 * D * 4), BB(b.H, oH + (size_t)j0 * HS * 4), BB(b.APOST, (size_t)j0 * c.hc * 4),
                                 BB(b.ACOMB, (size_t)j0 * c.hc * c.hc * 4), BB(b.RES, (size_t)j0 * HS * 4), r);

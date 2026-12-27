@@ -182,7 +182,8 @@ size_t blk_hc_front_scratch_bytes(const BlkKernels *k, int n) {
     return blk_hc_scratch_bytes(n) + up((size_t)n * 8 * 4) + up((size_t)n * k->c.dim * 4);
 }
 void blk_hc_front(BlkKernels *k, id<MTLComputeCommandEncoder> enc, BlkBuf x, BlkBuf pre_in, BlkBuf fn, BlkBuf scale, BlkBuf base,
-                  BlkBuf norm_w, BlkBuf pre_out, BlkBuf post, BlkBuf comb, BlkBuf xn, BlkBuf t0, BlkBuf xq, BlkBuf scratch, int n) {
+                  BlkBuf norm_w, BlkBuf pre_out, BlkBuf post, BlkBuf comb, BlkBuf xn, BlkBuf t0, BlkBuf xq, BlkBuf scratch, int n,
+                  int stage) {
     check_n(n);
     const BlkCfg &c = k->c;
     if (c.dim % 1024 || c.dim / 1024 > 8) {
@@ -191,11 +192,14 @@ void blk_hc_front(BlkKernels *k, id<MTLComputeCommandEncoder> enc, BlkBuf x, Blk
     }
     const int len = c.hc * c.dim, nch = (len + kHcChunk - 1) / kHcChunk, mix = (2 + c.hc) * c.hc, flags = xq.b ? 1 : 0;
     const BlkBuf part = scratch, part2 = at(scratch, blk_hc_scratch_bytes(n)), tb = t0.b ? t0 : at(part2, up((size_t)n * 8 * 4));
-    begin(k, enc, P_HC_DOT, n);
-    buf(enc, x, 0), buf(enc, fn, 1), buf(enc, part, 2), val(enc, len, 3), val(enc, n, 4);
-    buf(enc, pre_in, 5), buf(enc, tb, 6), buf(enc, part2, 7), val(enc, c.dim, 8);
-    tgs(enc, nch, mix + 2, 256);
-    begin(k, enc, P_HC_FINISH, 16, true);
+    if (stage != 2) {
+        begin(k, enc, P_HC_DOT, n);
+        buf(enc, x, 0), buf(enc, fn, 1), buf(enc, part, 2), val(enc, len, 3), val(enc, n, 4);
+        buf(enc, pre_in, 5), buf(enc, tb, 6), buf(enc, part2, 7), val(enc, c.dim, 8);
+        tgs(enc, nch, mix + 2, 256);
+    }
+    if (stage == 1) return;
+    begin(k, enc, P_HC_FINISH, 16, stage == 0);
     buf(enc, part, 0), buf(enc, scale, 1), buf(enc, base, 2), buf(enc, pre_out, 3), buf(enc, post, 4), buf(enc, comb, 5);
     val(enc, len, 6), val(enc, nch, 7), val(enc, c.sinkhorn_iters, 8), val(enc, c.norm_eps, 9), val(enc, c.hc_eps, 10);
     buf(enc, tb, 11), buf(enc, part2, 12), buf(enc, norm_w, 13), buf(enc, xn, 14), buf(enc, or_any(xq, xn), 15), val(enc, c.dim, 16);
@@ -274,10 +278,12 @@ void blk_router_scores(BlkKernels *k, id<MTLComputeCommandEncoder> enc, BlkBuf x
     tgs(enc, (rows + 1) / 2, 1, 256);
 }
 void blk_router(BlkKernels *k, id<MTLComputeCommandEncoder> enc, BlkBuf xn, BlkBuf gate_w, BlkBuf bias, BlkBuf scores, BlkBuf ids,
-                BlkBuf weights, int n, int ld) {
+                BlkBuf weights, int n, int ld, int stage) {
     if (ld == 0) ld = k->c.topk;
-    blk_router_scores(k, enc, xn, gate_w, scores, n);
-    begin(k, enc, P_ROUTER_TOPK, 16, true);
+    if (stage != 2) blk_router_scores(k, enc, xn, gate_w, scores, n);
+    if (stage == 1) return;
+    check_n(n);
+    begin(k, enc, P_ROUTER_TOPK, 16, stage == 0);
     buf(enc, scores, 0), buf(enc, bias, 1), buf(enc, ids, 2), buf(enc, weights, 3);
     val(enc, k->c.experts, 4), val(enc, k->c.topk, 5), val(enc, k->c.route_scale, 6), val(enc, ld, 7);
     tgs(enc, n, 1, 32);

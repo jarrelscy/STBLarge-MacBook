@@ -78,8 +78,12 @@ void blk_hc_pre_norm(BlkKernels *k, id<MTLComputeCommandEncoder> enc, BlkBuf x, 
 // and act_quant(xn) per 32 (the FP8 input of the shared expert and of the routed experts' gate/up: the ffn side's xq can
 // go to blk_linear_fp8 and the experts module directly). dim % 1024 == 0. scratch: blk_hc_front_scratch_bytes(n).
 size_t blk_hc_front_scratch_bytes(const BlkKernels *k, int n);
+// stage: 0 both dispatches; 1 the first alone, 2 the second alone (no barrier before it: the caller orders it after stage 1).
+// With a concurrent encoder a caller can run stage 1 of many row chunks, one barrier, then stage 2 of them all (each chunk
+// its own scratch): the same dispatches, without a wait between every two.
 void blk_hc_front(BlkKernels *k, id<MTLComputeCommandEncoder> enc, BlkBuf x, BlkBuf pre_in, BlkBuf fn, BlkBuf scale, BlkBuf base,
-                  BlkBuf norm_w, BlkBuf pre_out, BlkBuf post, BlkBuf comb, BlkBuf xn, BlkBuf t0, BlkBuf xq, BlkBuf scratch, int n);
+                  BlkBuf norm_w, BlkBuf pre_out, BlkBuf post, BlkBuf comb, BlkBuf xn, BlkBuf t0, BlkBuf xq, BlkBuf scratch, int n,
+                  int stage = 0);
 // Block.hc_pre alone: t0 [n][dim].
 void blk_hc_pre(BlkKernels *k, id<MTLComputeCommandEncoder> enc, BlkBuf x, BlkBuf pre, BlkBuf t0, int n);
 // Block.hc_post: out [n][hc][dim] from the sublayer output sub [n][dim] and the stream before it res [n][hc][dim].
@@ -95,8 +99,9 @@ void blk_rms_norm(BlkKernels *k, id<MTLComputeCommandEncoder> enc, BlkBuf x, Blk
 // = s / (sum of the topk scores in rank order + 1e-20) * route_scale. All three buffers are readable by the host after
 // the command buffer completes (the experts module streams ids).
 // ld: the ids / weights row stride in elements (0: topk; the engine's Route rows are kMaxTopk long).
+// stage: 0 both dispatches, 1 the scores alone, 2 the top-k alone (no barrier before it; as blk_hc_front's stage).
 void blk_router(BlkKernels *k, id<MTLComputeCommandEncoder> enc, BlkBuf xn, BlkBuf gate_w, BlkBuf bias, BlkBuf scores,
-                BlkBuf ids, BlkBuf weights, int n, int ld = 0);
+                BlkBuf ids, BlkBuf weights, int n, int ld = 0, int stage = 0);
 // The next layer's router on this xn (gate_w, bias: layer il + 1's) for prefetching: each row's top `top` (<= 16) of
 // score + bias, then interleaved by rank without repeats (the CUDA engine's interleave_topk): guess int32 [1 + maxg],
 // the count first. scores: [n][E] scratch.
