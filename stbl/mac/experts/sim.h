@@ -63,6 +63,16 @@ struct SimConfig {
   // belady: evict the expert whose next use is furthest away (the optimum for these demand reads).
   int oracle_fwd = 0;
   bool belady = false;
+  // Co-routed-next eviction (ds41-fast's CoRoutingStats, EvictionPolicy::CoRoutedNext), per group: a 384 x 384 count of
+  // expert f in a resolve followed by expert e in the next resolve of the group; keep(e) = log2(recent + topic uses) +
+  // co_w * sum over the present resolve's experts f of log2(P(e | f) / P(e)) (smoothed). corouted: 0 off; 1 the lowest
+  // keep over every evictable slot (one pool across groups); 2 the lowest keep within the LRU tail (tail_frac); 3 the lowest
+  // keep within the group most over its budget (budgets: the slots each group held under the default policy, measured
+  // by a first replay); 4 as 1 with the context term averaged over the present experts (x 6), so a wide verify does not
+  // weigh more.
+  int corouted = 0;
+  double co_w = 0.25;
+  std::vector<double> budgets;  // corouted 3: slots per group (filled by simulate_log's first pass when empty)
 };
 
 struct SimResult {

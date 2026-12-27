@@ -128,6 +128,58 @@ std::string SimResult::str() const {
 namespace {
 
 // Mirror of ExpertCache's policy without I/O (no prefetch): see ExpertCache::acquire and take_slot_locked.
+// ds41-fast include/ds41_tp2_expert_cache.hpp CoRoutingStats (CoRoutedNext), its integer counts, log2 in double.
+struct CoStats {
+  static constexpr uint32_t kRecentUnit = 1u << 12, kRecentLoss = 85, kTopicUnit = 1u << 16, kTopicLoss = 6,
+                            kTopicShift = 8, kMaxSteps = 8192, kRatioUnit = 16, kSmooth = 64;
+  static constexpr int N = 384;
+  std::vector<uint16_t> pairs = std::vector<uint16_t>((size_t)N * N, 0);
+  uint32_t uses[N] = {}, recent[N] = {}, topic[N] = {};
+  std::vector<int> prev, act;
+  uint32_t steps = 0;
+  std::vector<double> keep = std::vector<double>(N, 0);
+  bool dirty = true;
+  void seed(const std::vector<int>& ids) {
+    for (int e : ids) recent[e] = std::max(recent[e], kRecentUnit);
+    dirty = true;
+  }
+  void record(const std::vector<int>& active) {  // distinct ids
+    bool now[N] = {};
+    for (int e : active) now[e] = true;
+    for (int e = 0; e < N; ++e) {
+      const uint32_t n = now[e];
+      recent[e] += n * kRecentUnit - ((recent[e] * kRecentLoss) >> 10);
+      topic[e] += n * kTopicUnit - ((topic[e] * kTopicLoss) >> 10);
+      uses[e] += n;
+    }
+    // next: row f of the last step gets the experts of this step (and this step's rows the same step's)
+    for (int f : active)
+      for (int e : active) pairs[(size_t)f * N + e]++;
+    for (int f : prev)
+      for (int e : active) pairs[(size_t)f * N + e]++;
+    prev = active;
+    act = active;
+    if (++steps >= kMaxSteps) {
+      for (auto& c : pairs) c >>= 1;
+      for (auto& u : uses) u = (u + 1) >> 1;
+      steps >>= 1;
+    }
+    dirty = true;
+  }
+  void scores(double co_w, bool avg) {
+    if (!dirty) return;
+    double lift[N];
+    for (int e = 0; e < N; ++e) lift[e] = std::min<double>(65535, (double)((uint64_t)(steps + 1) * kRatioUnit / (uses[e] + 1)));
+    for (int e = 0; e < N; ++e) {
+      double c = 0;
+      for (int f : act) c += std::log2(pairs[(size_t)f * N + e] * lift[e] + kSmooth) - std::log2((double)kRatioUnit + kSmooth);
+      if (avg && !act.empty()) c = c * 6.0 / act.size();
+      keep[e] = std::log2(recent[e] + (topic[e] >> kTopicShift) + 1.0) + co_w * c;
+    }
+    dirty = false;
+  }
+};
+
 struct Policy {
   int n_slots;
   double half_life, tail_frac;
@@ -149,9 +201,58 @@ struct Policy {
     return it == u.end() ? INT64_MAX : *it;
   }
 
+  // co-routed (SimConfig::corouted)
+  int co_mode = 0;
+  double co_w = 0.25;
+  int cur_n = 1;
+  std::vector<CoStats> co;
+  std::vector<double> budget;  // co_mode 3
+  std::vector<int> held;       // slots per group now
+  int groups = 0;
+
   Policy(int slots, int layers, int ex, double hl, double tf)
       : n_slots(slots), half_life(hl), tail_frac(tf), experts(ex), where((size_t)layers * ex, -1), key(slots, -1),
-        last_use(slots, 0), pins(slots, 0), heat(where.size(), 0) {}
+        last_use(slots, 0), pins(slots, 0), heat(where.size(), 0), held(layers, 0), groups(layers) {}
+  void enable_co(int mode, double w) {
+    co_mode = mode, co_w = w;
+    co.resize(groups);
+  }
+  double keep_of(int k) {
+    CoStats& c = co[k / experts];
+    c.scores(co_w, co_mode == 4);
+    if (co_mode >= 5) {  // the default policy's decayed count (relative to now) in place of recent + topic
+      const double rel = heat[k] * std::exp(-(double)(position - pos0) / half_life);
+      const double base = std::log2(std::max(rel, 1e-6) * CoStats::kRecentUnit + 1.0);
+      return c.keep[k % experts] - std::log2(c.recent[k % experts] + (c.topic[k % experts] >> CoStats::kTopicShift) + 1.0) + base;
+    }
+    return c.keep[k % experts];
+  }
+  int take_co(std::vector<std::pair<uint64_t, int>>& ev) {
+    int best = -1;
+    double bk = 0;
+    if (co_mode == 2 || co_mode == 6) {
+      size_t tail = std::max<size_t>(1, (size_t)(tail_frac * ev.size()));
+      if (tail < ev.size()) std::nth_element(ev.begin(), ev.begin() + tail, ev.end());
+      ev.resize(tail);
+    }
+    int over_g = -1;
+    if (co_mode == 3 || co_mode == 7) {  // the group most over its budget among those with an evictable slot
+      std::vector<char> has(groups, 0);
+      for (auto& e : ev)
+        if (key[e.second] >= 0) has[key[e.second] / experts] = 1;
+      double most = -1e18;
+      for (int g = 0; g < groups; ++g)
+        if (has[g] && held[g] - budget[g] > most) most = held[g] - budget[g], over_g = g;
+    }
+    for (auto& e : ev) {
+      const int s = e.second;
+      if (key[s] < 0) return s;
+      if (over_g >= 0 && key[s] / experts != over_g) continue;
+      const double kv = keep_of(key[s]);
+      if (best < 0 || kv < bk || (kv == bk && last_use[s] < last_use[best])) best = s, bk = kv;
+    }
+    return best;
+  }
 
   void note(int k) {
     double x = (double)(position - pos0) / half_life;
@@ -178,7 +279,13 @@ struct Policy {
         int64_t nu = key[s] >= 0 ? next_use(key[s]) : INT64_MAX;
         if (nu > far) far = nu, best = s;
       }
-      if (key[best] >= 0) where[key[best]] = -1;
+      if (key[best] >= 0) held[key[best] / experts]--, where[key[best]] = -1;
+      key[best] = -1;
+      return best;
+    }
+    if (co_mode) {
+      const int best = take_co(ev);
+      if (key[best] >= 0) held[key[best] / experts]--, where[key[best]] = -1;
       key[best] = -1;
       return best;
     }
@@ -200,7 +307,7 @@ struct Policy {
         best_h = h;
       }
     }
-    if (key[best] >= 0) where[key[best]] = -1;
+    if (key[best] >= 0) held[key[best] / experts]--, where[key[best]] = -1;
     key[best] = -1;
     return best;
   }
@@ -209,6 +316,13 @@ struct Policy {
     ++tick;
     std::vector<int> pinned;
     int misses = 0;
+    if (co_mode) {  // the present resolve is part of the counts its evictions use (ds41-fast's settled_stats)
+      std::vector<int> d;
+      for (int e : ids)
+        if (std::find(d.begin(), d.end(), e) == d.end()) d.push_back(e);
+      if (cur_n > 8) co[layer].seed(d);  // a prompt pass: used just now, not a step
+      else co[layer].record(d);
+    }
     // as ExpertCache::acquire: the lease's present experts are pinned before any miss evicts
     for (int e : ids) {
       const int s0 = where[layer * experts + e];
@@ -228,6 +342,7 @@ struct Policy {
         if (s < 0) break;  // cannot happen with slots >= ids
         key[s] = k;
         where[k] = s;
+        held[layer]++;
       }
       pins[s]++;
       last_use[s] = tick;
@@ -316,6 +431,28 @@ std::vector<bool> replay_policy(const Trace& tr, int slots, double half_life, do
 SimResult simulate_log(const RouteLog& log, const SimConfig& cfg, const SsdModel& ssd, int64_t warm_positions,
                        double tokens, double gpu_ms_token) {
   Policy p(cfg.slots, log.groups, 384, cfg.half_life, cfg.tail_frac);
+  if (cfg.corouted) {
+    p.enable_co(cfg.corouted, cfg.co_w);
+    if (cfg.corouted == 3 || cfg.corouted == 7) {
+      p.budget = cfg.budgets;
+      if ((int)p.budget.size() != log.groups) {  // the default policy's mean slots per group over the replay
+        Policy q(cfg.slots, log.groups, 384, cfg.half_life, cfg.tail_frac);
+        std::vector<double> sum(log.groups, 0);
+        int64_t nrec = 0, pos = 0, last = -1;
+        for (auto& rec : log.recs) {
+          if (rec.group == 0 && rec.fwd != last) last = rec.fwd, q.position = pos, pos += rec.n;
+          std::vector<int> ids(rec.ids.begin(), rec.ids.end());
+          q.acquire(rec.group, ids, nullptr);
+          if (pos >= warm_positions) {
+            for (int g = 0; g < log.groups; ++g) sum[g] += q.held[g];
+            ++nrec;
+          }
+        }
+        p.budget.assign(log.groups, 0);
+        for (int g = 0; g < log.groups; ++g) p.budget[g] = nrec ? sum[g] / nrec : (double)cfg.slots / log.groups;
+      }
+    }
+  }
   std::vector<std::vector<int64_t>> uses;
   if (cfg.oracle_fwd > 0 || cfg.belady) {
     uses.resize((size_t)log.groups * 384);
@@ -352,6 +489,7 @@ SimResult simulate_log(const RouteLog& log, const SimConfig& cfg, const SsdModel
     }
     std::vector<int> ids(rec.ids.begin(), rec.ids.end());
     std::vector<bool> h;
+    p.cur_n = rec.n;
     int m = p.acquire(rec.group, ids, &h);
     if (!count) continue;
     lookups += h.size();
