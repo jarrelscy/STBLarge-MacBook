@@ -388,6 +388,29 @@ the GPU's, and the result is already ahead.
   parts are FP8 GEMMs already at the call grid exactness needs; the core keeps the official kernel's sum order, which a
   fused attention kernel has to keep too to stay exact.
 
+## Prompt-pass speed work (2026-12-28, all bit for bit)
+
+GPU time at 15,834 positions (`STBL_MAC_PREFILL_PROF=1`, a20bcb71): attention calls 15.7 s (of which the projections
+about 2/3 and the attention core about 1/3), mHC fronts and routers 2.6 s, Engram 0.4 s, shared expert 0.8 s; routed
+experts 8.3 s; the host's encoding about 1.5 s, the GPU idle meanwhile.
+
+- The wide FP8 GEMMs on bfloat operands (docs/mac/linear.md): about 4% on each projection, GPU dense 20.3 -> 18.5 s.
+- `STBL_MAC_PREFILL_STAGED` (default on): the mHC fronts of the attention half for all the pass's rows before its
+  attention calls, and the FFN half's hc_post / mHC front / routers, as one stage of every 16-row chunk per concurrent
+  encoder step (`blk_hc_front` / `blk_router` take a stage). Fronts and routers 2.6 -> 1.5 s.
+- lbv2-66f39aa7 (15,834): 471 -> 509-527 tok/s; tau-airline-113 (3,823, experts read from the SSD): no change (209).
+
+Tried, bit for bit, not kept:
+- Committing the experts' command buffer and encoding the next pass's dense one before waiting for it (the host's
+  1.5 s behind the GPU): 509 / 490 tok/s against 527 / 520 without; the queue still runs them in order, and the time saved
+  did not show.
+- The MoE combine and hc_post of all the pass's rows in one dispatch reading the BF16 expert outputs as stored (no
+  16-row conversion loop): no measurable change.
+- Attention core at 128 rows (`test_attn pieces`, 1,303 µs; with each kernel skipped: scores about 380, softmax about
+  300, PV about 480, combine about 340): the softmax kept in registers (one read, one write instead of three and two)
+  1,325 µs; PV summed over the chunks in one threadgroup so the ten partial sums never go to memory 3,581 µs (fewer
+  threadgroups, a serial loop over the chunks).
+
 ## Not done
 
 - (Done since: `prefill::run` runs layers outer and passes inner. Each layer's experts are read once per prompt, the

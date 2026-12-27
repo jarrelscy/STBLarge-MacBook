@@ -105,6 +105,23 @@ the thread holding B elements needs S contiguous inputs. Each input fragment the
 row-dot kernel's input re-reads: that kernel is load-bound beyond 1-2 rows. The sum over k does not depend on the
 permutation.
 
+**Wide (`lin_gemv_wide`)** takes more than 16 columns (the prompt pass's 128-row attention calls) with each output's
+bits from the 16-column call (`rows_mma` at that call's NSG): 4 row tiles x 2 column tiles per simdgroup, NSG simdgroups
+splitting the chunks of k. For FP8 weights it runs on bfloat operands (`rows_mma_bf`, `STBL_LIN_WIDEB=0`: FP32 operands):
+a decoded FP8 weight (4 significant bits times a power of two) and an FP8-quantized input are BF16 values exactly, and
+`simdgroup_multiply_accumulate` of bfloat operands into an FP32 accumulator gives the FP32 kernel's bits (measured on 0.26
+M chains of 512, and FP16 operands alike). The operands take half the registers. At 128 columns (`test_wide`, TFLOPS of
+2 x rows x k x columns): wq_a + wkv 6.7 -> 8.4, wq_b 10.9 -> 11.2, wo_a 10.0 -> 10.5, wo_b 10.7 -> 11.1, index wq_b 8.4 ->
+10.1. A register-only loop of FP32 `simdgroup_multiply_accumulate` reaches 15.7 TFLOPS on this GPU (FP16 / BF16 operands:
+16.2), so the wide kernel runs at about 70% of what these units give; the matrix units of `matmul2d` (63 TFLOPS BF16) add
+in another order (docs/mac/prefill.md), which the prompt pass's bits do not allow.
+
+Tried for the wide calls, all bit for bit, none faster (2026-12-28): the weight and input tiles staged in threadgroup
+memory for 64 x 64 outputs, each simdgroup walking all NSG chains in turn (1.1-6.8 TFLOPS: the barriers and the
+threadgroup loads cost more than the register reads they save); the NSG chains split across threadgroups and added by a
+second kernel (2-4 TFLOPS); simdgroups over columns instead of k with the running sum in registers (spilled: 3x slower),
+or in threadgroup memory (equal to the kernel above).
+
 **Exact simdgroup-matrix (`lin_gemv_xmma`, `lin_gate_up_xmma`)** handles 3-8 rows of forwards (`kExactCols`). It gives
 each column the bits of the row-dot kernel at one column, at the simdgroup-matrix kernel's work per weight. FP32
 `simdgroup_multiply_accumulate` is a sequential FMA chain over its 8 k steps, starting from C: on the M5 Max it matched
