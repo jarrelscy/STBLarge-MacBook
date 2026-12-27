@@ -115,8 +115,8 @@ command buffer (4 layers each; two committed ahead of the layer the host serves)
     block::guess (il+1's router on this xn)    -> Route[il].guess   (prefetch candidates)
     experts::lookup                            -> Route[il].slot, hit, miss list (device slot table)
     signal ev = R(il)
-    block::shared                              (shared expert)
-    linear::routed pass 0                      (the experts that were cached)
+    block::shared | linear::routed pass 0      (shared expert and the experts that were cached, interleaved in one
+                                                concurrent encoder: STBL_MAC_ROUTED_CONC)
     wait ev >= S(il)
     linear::routed pass 1                      (the experts that were missing, now in their slots)
     block::combine                             (shared + routed in ascending expert id, hc_post -> h)
@@ -390,7 +390,10 @@ expert cache), `STBL_VISION_VERBOSE` (1: one line per encoded image with its tim
 `STBL_MAC_GUESS_LOG` (a path: every guess list, "<forward> <group> <source> <ids>", source 1 the router guess, 2 the
 stall-time guess; read with `STBL_MAC_ROUTE_LOG` for offline study), `STBL_PLD` (prompt lookup drafting in
 `stbl_draft_auto`, 1; 0 off; docs/mac/dspark.md), `STBL_PLD_MIN_MATCH` (the shortest match copied, 6; 4 to 64),
-`STBL_PLD_MARGIN` (the copy's expected rate is scaled by this before it is compared with DSpark's, 1.0).
+`STBL_PLD_MARGIN` (the copy's expected rate is scaled by this before it is compared with DSpark's, 1.0),
+`STBL_MAC_ROUTED_CONC` (1: the shared expert and the cached routed experts of a layer in one concurrent encoder, the
+default; 3: the miss pass's job tables in a concurrent encoder too; 0: serial encoders as before. The same kernels and
+values either way; docs/mac/linear.md, "The routed path at decode and verify sizes").
 
 **The stall-time guess and the layer's reads** (`STBL_MAC_PROF_OVERLAP`, 512 tokens, drafting on, 2026-12-20). The guess
 of layer il + 1 starts on the GPU only after layer il's shared and cached experts (P(il)), on average 0.5 ms after the

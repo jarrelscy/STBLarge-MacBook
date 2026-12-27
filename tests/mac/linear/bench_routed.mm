@@ -86,8 +86,8 @@ int main(int argc, char **argv) {
                 }
             }
             for (int e = 0; e < 40; e++) {
-                if (cnt[e] >= 3) c.jobs3++;
-                else if (cnt[e] == 2) c.jobs2++;
+                if (cnt[e] >= (getenv("BR_BIGMIN") ? atoi(getenv("BR_BIGMIN")) : 3)) c.jobs3++;
+                else if (cnt[e] >= 2) c.jobs2++;
                 else if (cnt[e] == 1) c.jobs1++;
             }
             c.distinct = (int)uniq.size();
@@ -103,7 +103,9 @@ int main(int argc, char **argv) {
         auto stages = [&](id<MTLComputeCommandEncoder> e, const RCase &c, int r, int pass, int mask) {
             const int n = c.n;
             const bool three = !Linear::fast_mode() && n >= 2;
-            const int small = three ? 1 : std::min(n, 2), big_min = n >= 3 ? 3 : 0, mid_min = three ? 2 : 0;
+            static const int bm = getenv("BR_BIGMIN") ? atoi(getenv("BR_BIGMIN")) : 3;  // 4: the mid table takes 2-3 columns
+            const int small = three ? 1 : std::min(n, 2), big_min = n >= bm ? bm : 0, mid_min = three ? 2 : 0;
+            const int midc = std::min(n, bm - 1);
             const int njobs = n * kTopk;
             auto env = [](const char *v, Cfg dflt) {
                 const char *s = getenv(v);
@@ -115,9 +117,9 @@ int main(int argc, char **argv) {
             const Cfg gs = env("BR_GS", Linear::pick_gate_up(Fmt::FP4, small));
             const Cfg ds = Linear::resolve(Fmt::FP4, kDim, kInter, small, njobs, env("BR_DS", Cfg{0, 0, 0, 0}));
             const Cfg gm = env("BR_GM", Linear::pick_gate_up(Fmt::FP4, 2));
-            const Cfg dm = Linear::resolve(Fmt::FP4, kDim, kInter, 2, njobs, env("BR_DM", Cfg{0, 0, 0, 0}));
-            const Cfg gb = env("BR_GB", Linear::pick_gate_up(Fmt::FP4, std::max(n, 3)));
-            const Cfg db = Linear::resolve(Fmt::FP4, kDim, kInter, std::max(n, 3), njobs, env("BR_DB", Cfg{}));
+            const Cfg dm = Linear::resolve(Fmt::FP4, kDim, kInter, midc, njobs, env("BR_DM", Cfg{0, 0, 0, 0}));
+            const Cfg gb = env("BR_GB", Linear::pick_gate_up(Fmt::FP4, std::max(n, bm)));
+            const Cfg db = Linear::resolve(Fmt::FP4, kDim, kInter, std::max(n, bm), njobs, env("BR_DB", Cfg{}));
             const int dn_small = (kDim + Linear::rows_per_threadgroup(ds) - 1) / Linear::rows_per_threadgroup(ds);
             const int dn_mid = (kDim + Linear::rows_per_threadgroup(dm) - 1) / Linear::rows_per_threadgroup(dm);
             const int dn_big = (kDim + Linear::rows_per_threadgroup(db) - 1) / Linear::rows_per_threadgroup(db);
@@ -133,22 +135,22 @@ int main(int argc, char **argv) {
             static const bool lpt = getenv("BR_LPT") && atoi(getenv("BR_LPT"));
             if ((mask & 2) && lpt) {
                 if (big_min && (tsel & 2)) L.expert_gate_up(e, lay, pb, t.jb, njobs, n, t.xq, t.mid, 10.f, {}, gb, Buf{t.ind.buf, 24});
-                if (mid_min && (tsel & 4)) L.expert_gate_up(e, lay, pb, t.jm, njobs, 2, t.xq, t.mid, 10.f, {}, gm, Buf{t.ind.buf, 48});
+                if (mid_min && (tsel & 4)) L.expert_gate_up(e, lay, pb, t.jm, njobs, midc, t.xq, t.mid, 10.f, {}, gm, Buf{t.ind.buf, 48});
                 if (tsel & 1) L.expert_gate_up(e, lay, pb, t.js, njobs, small, t.xq, t.mid, 10.f, {}, gs, Buf{t.ind.buf, 0});
             } else if (mask & 2) {
                 if (tsel & 1) L.expert_gate_up(e, lay, pb, t.js, njobs, small, t.xq, t.mid, 10.f, {}, gs, Buf{t.ind.buf, 0});
                 if (big_min && (tsel & 2)) L.expert_gate_up(e, lay, pb, t.jb, njobs, n, t.xq, t.mid, 10.f, {}, gb, Buf{t.ind.buf, 24});
-                if (mid_min && (tsel & 4)) L.expert_gate_up(e, lay, pb, t.jm, njobs, 2, t.xq, t.mid, 10.f, {}, gm, Buf{t.ind.buf, 48});
+                if (mid_min && (tsel & 4)) L.expert_gate_up(e, lay, pb, t.jm, njobs, midc, t.xq, t.mid, 10.f, {}, gm, Buf{t.ind.buf, 48});
             }
             if (conc && (mask & 2) && (mask & 4)) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
             if ((mask & 4) && lpt) {
                 if (big_min && (tsel & 2)) L.expert_down(e, lay, pb, t.jb, njobs, n, t.mid, Buf{out.buf, 0}, db, Buf{t.ind.buf, 36});
-                if (mid_min && (tsel & 4)) L.expert_down(e, lay, pb, t.jm, njobs, 2, t.mid, Buf{out.buf, 0}, dm, Buf{t.ind.buf, 60});
+                if (mid_min && (tsel & 4)) L.expert_down(e, lay, pb, t.jm, njobs, midc, t.mid, Buf{out.buf, 0}, dm, Buf{t.ind.buf, 60});
                 if (tsel & 1) L.expert_down(e, lay, pb, t.js, njobs, small, t.mid, Buf{out.buf, 0}, ds, Buf{t.ind.buf, 12});
             } else if (mask & 4) {
                 if (tsel & 1) L.expert_down(e, lay, pb, t.js, njobs, small, t.mid, Buf{out.buf, 0}, ds, Buf{t.ind.buf, 12});
                 if (big_min && (tsel & 2)) L.expert_down(e, lay, pb, t.jb, njobs, n, t.mid, Buf{out.buf, 0}, db, Buf{t.ind.buf, 36});
-                if (mid_min && (tsel & 4)) L.expert_down(e, lay, pb, t.jm, njobs, 2, t.mid, Buf{out.buf, 0}, dm, Buf{t.ind.buf, 60});
+                if (mid_min && (tsel & 4)) L.expert_down(e, lay, pb, t.jm, njobs, midc, t.mid, Buf{out.buf, 0}, dm, Buf{t.ind.buf, 60});
             }
             if (conc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
         };
@@ -198,6 +200,16 @@ int main(int argc, char **argv) {
                 routed_encode(e, kDim, kInter, 10.f, kKt, pool.buf, eb, kTopk, xn.buf, out.buf, c.n, c.w.buf, c.hit.buf,
                               c.slot[r].buf, 1);
             });
+            if (const char *dp = getenv("BR_DUMP")) {  // pass 0 on rotation 0, its output rows to DUMP.n<n> (bit comparisons)
+                memset(d.ptr<float>(out), 0, (size_t)16 * kKt * kDim * 4);
+                d.run([&](id<MTLComputeCommandEncoder> e) { stages(e, c, 0, 0, 1); });
+                d.run([&](id<MTLComputeCommandEncoder> e) { stages(e, c, 0, 0, 6); });
+                char fn[512];
+                snprintf(fn, sizeof fn, "%s.n%d", dp, c.n);
+                FILE *f = fopen(fn, "wb");
+                fwrite(d.ptr<float>(out), 4, (size_t)c.n * kKt * kDim, f);
+                fclose(f);
+            }
             if (getenv("BR_TABLES") && c.n >= 2) {
                 for (int tb = 1; tb <= 4; tb <<= 1) {
                     const double a = timeit([&](id<MTLComputeCommandEncoder> e, int r) { stages(e, c, r, 0, 2 | tb << 3); });
@@ -245,7 +257,16 @@ int main(int argc, char **argv) {
                     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
                     stages(e, c, r, 0, 4);
                 });
-                printf("    shared alone %.1f; shared + pass 0: serial %.1f, concurrent interleaved %.1f us\n", ts, tser, tconc);
+                const double tconc2 = timeit_c(true, [&](id<MTLComputeCommandEncoder> e, int r) {
+                    sh_gu(e, r);
+                    stages(e, c, r, 0, 1);
+                    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    stages(e, c, r, 0, 2);
+                    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    sh_dn(e, r);
+                    stages(e, c, r, 0, 4);
+                });
+                printf("    shared alone %.1f; shared + pass 0: serial %.1f, concurrent interleaved %.1f (w2 beside down: %.1f) us\n", ts, tser, tconc, tconc2);
             }
             const double bytes = c.distinct * read_bytes;
             const double gb = 2.0 / 3.0 * bytes, db = 1.0 / 3.0 * bytes;  // gate+up vs down (scales likewise, roughly)

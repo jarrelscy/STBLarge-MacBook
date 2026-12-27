@@ -303,6 +303,86 @@ the distinct experts read x 18.8 MB, positions overlapping as drafts do:
 Decode's routed experts take about 0.27 ms per layer, 10.8 ms per token over 40 layers, of a 45 ms budget at
 22.2 tok/s. A 6-position verify takes about 1.0-1.2 ms per layer.
 
+## The routed path at decode and verify sizes (branch `decode-fused`, 2026-12-28)
+
+**Profile** (`tests/mac/linear/bench_routed`, compact slots, us per layer, each figure the best of 7 command buffers of
+20 layers with the slots rotated over 1.2 GB; the routing synthetic, drafts sharing experts as in `bench_linear`):
+
+| Positions | Experts | Jobs of 1 / 2 / 3+ | prep alone | gate/up | down | pass 0 | + empty pass 1 | % of 577 GB/s |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 6 | 6 / 0 / 0 | 13 | 141 | 67 | 218 | 222 | 84% |
+| 2 | 10 | 8 / 2 / 0 | 4 | 280 | 124 | 413 | 417 | 75% |
+| 4 | 19 | 15 / 3 / 1 | 7 | 525 | 234 | 773 | 779 | 76% |
+| 6 | 22 | 14 / 5 / 3 | 9 | 671 | 294 | 978 | 984 | 70% |
+| 8 | 24 | 11 / 8 / 5 | 10 | 797 | 343 | 1,156 | 1,162 | 64% |
+
+- Each job type alone (us per job, gate/up + down, floor 21 + 10 at 577 GB/s): 1 position 22 + 10.6 (about 95%); 2
+  positions (the row-dot kernel for 2) 35-43 + 13-15; 3+ positions (the exact simdgroup-matrix kernel) 50-56 + 23-25.
+  The 3+ kernel is compute-bound: about 190 M FP32 MACs a job on the 7.5 TMAC/s simdgroup MMA, plus the FP4 decode.
+- The three tables (1, 2, 3+ positions) ran one after another in a serial encoder, each draining the GPU at its end
+  (a table of 1-8 jobs is a small grid), and the shared expert (74-100 us) ran before them, alone.
+- prep costs 13 us alone but 3-5 us in sequence; an empty pass 1 3.4 us. The gap between gate/up and down is under
+  5 us at one position (gate/up + down 215 against 141 + 67): a persistent gate/up -> down kernel would save little.
+- Compact slots cost the most in the 3+ kernel: 349 / 164.5 us (gate/up / down, 7 jobs of 3+ at 6 positions) against
+  273 / 123 with raw slots, though they read fewer bytes. `fp4_sbyte` divided by the part size twice per scale.
+- The whole forward with every expert cached (`tests/mac/engine/step_time.py`, compact, drafter off): 29.4 ms at 1 row,
+  38.7 at 2, 55.4 at 4, 66.5 at 6, 76.1 at 8. Shared + routed (serial, as above) are about 12 ms of the 29.4 at 1 row
+  (40%) and 44 of the 66.5 at 6 (65%); the rest is attention, the router, mHC, the norms and the head.
+
+**Changes** (all the same kernels and the same values; gates below):
+
+1. The shared expert and the cached routed experts (pass 0) in one concurrent encoder (`engine/step.mm`,
+   `STBL_MAC_ROUTED_CONC`): shared gate/up beside the job tables, shared w2 beside the routed gate/up of the three
+   tables, then the three down projections. `block::shared_part` and `routed_stages` encode the parts. The miss pass
+   stays serial: with it concurrent too (`STBL_MAC_ROUTED_CONC=3`), the first wide forward after a draft took 0.5 s
+   more GPU time (seen in `bfcl-parallel_0`, where it then threw the verify cost fit off: 15 against 22.7 tok/s); not
+   understood.
+2. `fp4_sbyte` (compact scales) divides by mulhi with ceil(2^32 / P) instead: exact below 2^24, the one division left
+   is a loop invariant. 3+ kernel at 6 positions 349 -> 299 (gate/up) and 164.5 -> 142.5 (down); gate/up + down
+   215 -> 207 at 1 position, 948 -> 863 at 6.
+3. In the concurrent encoder the 3+ table goes first, then 2, then 1 (ds41-fast's longest-first order): 4-7% at 4-8
+   positions.
+4. The miss pass reuses the hit pass's FP8 inputs (one threadgroup instead of n x 20).
+
+**Result**, the forward with every expert cached (`step_time.py`, compact, a20bcb71 against these changes, two
+alternating runs each, medians of 10): 1 row 29.35 -> 28.6 ms (-2.5%), 2 rows 38.7 -> 36.6 (-5.5%), 4 rows 55.4 -> 50.3
+(-9.2%), 6 rows 66.5 -> 60.0 (-9.8%), 8 rows 76.1 -> 68.95 (-9.4%).
+
+The bench suite (90 GiB cap, compact experts, drafter on; a20bcb71 and these changes alternated A B B A; tok/s; the same
+tokens and top-k in every pair):
+
+| Sample | a20bcb71 | this branch | change |
+|---|---|---|---|
+| c-hashtable | 29.14, 30.04 (29.59) | 29.57, 31.15 (30.36) | +2.6% |
+| bfcl-parallel_0 | 22.64, 22.62 (22.63) | 22.68, 22.73 (22.70) | +0.3% |
+| chat | 23.17, 22.96 (23.07) | 23.67, 23.59 (23.63) | +2.4% |
+
+Decode in these samples is mostly 1-3 rows a forward and many experts miss (pass 1 is serial and read from the SSD), so
+the 9-10% at 4-8 rows shows little; a forward at one row gains 2.5%.
+
+The kernels by themselves, compact slots, us per layer (pass 0 and the shared expert; two alternating runs, the
+quieter shown; 8-position figures varied 10% between runs):
+
+| Positions | gate/up + down, a20bcb71 | this branch | shared + pass 0, serial (a20bcb71) | concurrent (this branch) |
+|---|---|---|---|---|
+| 1 | 214.6 (84% of 577 GB/s) | 207.7 (87%) | 296.7 | 276.1 (-7%) |
+| 2 | 408.2 | 402.6 | 512.5 | 430.9 (-16%) |
+| 4 | 766.7 | 748.6 | 876.7 | 759.9 (-13%) |
+| 6 | 975.9 (71%) | 925.6 (75%) | 1,089.8 | 930.5 (-15%) |
+| 8 | 1,149.6 | 1,081.5 | 1,263.5 | 1,093.6 (-13%) |
+
+**What did not help** (measured, not kept):
+
+- Loading all of a lane's scales first and unrolling its blocks (the routed shapes, nblk = NB L), in the row-dot kernel:
+  1-position gate/up 141 -> 174 us, down 67 -> 96; in the 3+ kernel slower too. More registers live, fewer threads.
+- The row-dot kernel with the job's inputs staged in threadgroup memory as BF16 (swizzled, conflict-free; exact, the
+  same bits): no faster at 1, 2 or 3 positions, so the strided input reads are not what bounds the 2-position kernel.
+  Through it, jobs of 3 positions were slower than the 3+ kernel.
+- Other RS / NSG for the 1- and 2-position kernels (G kept, so exact): the built-in ones were the fastest (2-position
+  gate/up with NSG 4 instead of the default: +25%; down with RS 2 or NSG 4/8: +5-40%).
+- The shared expert's w2 beside the routed down projections instead of beside the routed gate/up: 10-25 us slower.
+- Simdgroup-matrix steps unrolled in the 3+ kernel: slower.
+
 ## Resident bytes
 
 None of the weights (they belong to the callers). `routed` keeps about 2.8 MB of scratch: FP8 inputs 16 x 5,120, mid 256 x
