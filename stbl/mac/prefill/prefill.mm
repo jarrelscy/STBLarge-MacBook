@@ -34,7 +34,8 @@
 // so layer il runs its attention only for rows aw[il] .. n - 1 and its FFN only for rows af[il] .. n - 1 (the next layer's
 // aw; the last layer's, the last row's call), about 127 rows fewer per layer: at 15.8K positions layer 21 starts at row
 // about 13.3K and layer 39 at about 15.6K. The rows it still computes go through the same calls as without it, so the
-// tokens, the logits and the state are bit for bit the same (prefill_bits.py `tail`). See run() at aw / af.
+// tokens, the logits and the state are bit for bit the same (prefill_bits.py `tail`). See run() at aw / af. The ANE path too:
+// its 512-row calls from the chunk holding aw / af (the rows before go through the ANE unread).
 #include "prefill.h"
 
 #include <fcntl.h>
@@ -556,7 +557,8 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
             const bool tail_env = env_long("STBL_MAC_PREFILL_TAIL", 1) != 0;  // read each run (prefill_bits.py turns it off and on)
             int last_src = -1;
             for (int s : ac.kv_source) last_src = std::max(last_src, s);
-            bool ok = tail_env && !ane && last_src >= 0 && last_src + 1 < c.layers && ac.window == 128 && ac.cand_layer <= last_src;
+            // the ANE path too (not with STBL_MAC_ANE_WOB=gpu): its 512-row calls start at the chunk that holds the first row
+            bool ok = tail_env && !(ane && ane->wob_gpu) && last_src >= 0 && last_src + 1 < c.layers && ac.window == 128 && ac.cand_layer <= last_src;
             if (const char *dp = getenv("STBL_MAC_PREFILL_DUMP"); dp && *dp) ok = false;  // the dump reads every position's H
             for (int il = last_src + 1; ok && il < c.layers; il++)
                 if (eng && p->eng_layer[il] >= 0) ok = false;
@@ -892,14 +894,18 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                         [e2 dispatchThreads:MTLSizeMake((size_t)rows * cols, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                         barrier(e2);
                     };
-                    for (int k0 = 0; k0 < P; k0 += kRows) {
+                    // the tail: the chunks from the one that holds row ja (ch0) run the attention, from the one that holds jf
+                    // (cf0) the shared expert. Rows of those chunks before ja / jf go through the ANE too (its call is 512
+                    // rows; each row's result depends on that row alone) and are not read.
+                    const int ch0 = ja / S, cf0 = std::min(jf, P - 1) / S;
+                    for (int k0 = ch0 * S; k0 < P; k0 += kRows) {
                         const int rk = std::min(kRows, P - k0);
                         blk_hc_front(p->bk, e, BB(b.H, oH + (size_t)k0 * HS * 4), BB(b.PRE, oPRE + (size_t)k0 * c.hc * 4), BB(l.afn),
                                      BB(l.asc), BB(l.abase), BB(l.anorm), BB(b.APRE, (size_t)k0 * c.hc * 4), BB(b.APOST, (size_t)k0 * c.hc * 4),
                                      BB(b.ACOMB, (size_t)k0 * c.hc * c.hc * 4), BB(b.XN, (size_t)k0 * D * 4), BlkBuf{}, BlkBuf{},
                                      BB(b.front_scr), rk);
                     }
-                    for (int ch = 0; ch < nch; ch++)
+                    for (int ch = ch0; ch < nch; ch++)
                         rows_conv(e, "pf_rows_f32_to_f16", b.XN, (size_t)ch * S * D * 4, ane->ch[ch].XH, 0, (uint32_t)std::min(S, P - ch * S), (uint32_t)D);
                     step_wait(s);
                     const auto tw1 = clk::now();
@@ -922,13 +928,13 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                         barrier(e3);
                     };
                     constexpr int kWobLag = 2;
-                    A->submit([A, lay] { pf_ane_attn_in(A, lay, 0); A->n_in++; });  // chunk 0
-                    for (int ch = 0; ch < nch; ch++) {
+                    A->submit([A, lay, ch0] { pf_ane_attn_in(A, lay, ch0); A->n_in++; });  // the first chunk
+                    for (int ch = ch0; ch < nch; ch++) {
                         if (ch + 1 < nch) A->submit([A, lay, ch] { pf_ane_attn_in(A, lay, ch + 1); A->n_in++; });
-                        A->wait(A->n_in, ch + 1);
+                        A->wait(A->n_in, ch - ch0 + 1);
                         Step sc = step_begin(cx);
                         id<MTLComputeCommandEncoder> e2 = step_encoder(sc);
-                        const int c0 = ch * S, c1 = std::min(P, c0 + S);
+                        const int c0 = std::max(ch * S, ja), c1 = std::min(P, ch * S + S);  // (ja: whole attention calls from the pass's start)
                         for (int j0 = c0; j0 < c1;) {
                             int r = std::min(arows, c1 - j0);
                             if (r > kRows) r = r / kRows * kRows;
@@ -957,7 +963,7 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                             A->n_out++;
                         });
                     }
-                    A->wait(A->n_out, nch);
+                    A->wait(A->n_out, nch - ch0);
                     const auto tw2 = clk::now();
                     A->w_att += std::chrono::duration<double>(tw2 - tw1).count();
                     p->g_a += A->g_att, A->g_att = 0;
@@ -965,7 +971,7 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                     e = step_encoder(s);
                     const int orows = std::min(A->ocap, P);
                     if (!A->wob_gpu) {
-                        for (int ch = 0; ch * S < orows; ch++)
+                        for (int ch = ch0; ch * S < orows; ch++)
                             rows_conv(e, "pf_rows_f16_to_f32", A->ch[ch].YH, 0, b.SUB, (size_t)ch * S * D * 4, (uint32_t)std::min(S, orows - ch * S), (uint32_t)D);
                     } else {  // wo_b on the GPU: the last chunks (the others went with the attention)
                         // rows past ocap: the attention's last call had at most 16 rows, so it ran its own projections
@@ -985,12 +991,13 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                         blk_router(p->bk, e, BB(b.XN, (size_t)j0 * D * 4), BB(p->L[il + 1].gate), BB(p->L[il + 1].bias), BB(b.scores),
                                    BB(gids, (size_t)j0 * K * 4), BB(gw, (size_t)j0 * K * 4), r, K);
                 }
-                    convert(p, e, "pf_f32_to_bf16", b.XQ, 0, b.XQB, 0, (uint32_t)((size_t)P * D));  // the routed experts' input
-                    for (int ch = 0; ch < nch; ch++)
+                    if (ffn)  // the routed experts' input (the tail: the rows from jf, all they read)
+                        convert(p, e, "pf_f32_to_bf16", b.XQ, (size_t)jf * D * 4, b.XQB, (size_t)jf * D * 2, (uint32_t)((size_t)(P - jf) * D));
+                    for (int ch = cf0; ffn && ch < nch; ch++)
                         rows_conv(e, "pf_rows_f32_to_f16", b.XN, (size_t)ch * S * D * 4, A->ch[ch].FH, 0, (uint32_t)std::min(S, P - ch * S), (uint32_t)D);
                     step_wait(s);
                     A->w_ffn += since(tw2);
-                    for (int ch = 0; ch < nch; ch++) A->submit([A, lay, ch] { pf_ane_shared(A, lay, ch); A->n_sh++; });
+                    for (int ch = cf0; ffn && ch < nch; ch++) A->submit([A, lay, ch] { pf_ane_shared(A, lay, ch); A->n_sh++; });
                 }
                 p->t_a += since(ta);
                 p->g_a += s.cb.GPUEndTime - s.cb.GPUStartTime, p->e_a += s.cpu_commit - s.cpu_t0;
@@ -1138,12 +1145,13 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                 if (ane) {
                     step_commit(sb);
                     const auto tw3 = clk::now();
-                    ane->wait(ane->n_sh, (P + ane->S - 1) / ane->S);
+                    const int cf0 = std::min(jf, P - 1) / ane->S;  // the tail: the shared expert's chunks from the one holding jf
+                    ane->wait(ane->n_sh, (P + ane->S - 1) / ane->S - cf0);
                     ane->w_shwait += since(tw3);
                     sb2 = step_begin(cx);
                     sbs = &sb2;
                     id<MTLComputeCommandEncoder> ee = step_encoder(sb2);
-                    for (int ch = 0; ch * ane->S < P; ch++) {
+                    for (int ch = cf0; ch * ane->S < P; ch++) {
                         const uint32_t rws = (uint32_t)std::min(ane->S, P - ch * ane->S);
                         [ee setComputePipelineState:pf_pipe(p->k, "pf_rows_f16_to_f32")];
                         [ee setBuffer:ane->ch[ch].SH offset:0 atIndex:0];

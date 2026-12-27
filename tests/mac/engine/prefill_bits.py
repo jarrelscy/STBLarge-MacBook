@@ -11,7 +11,8 @@ Checks, each by the last position's logits (bit for bit) and the greedy tokens o
   split      a prefix then the rest, against the whole prompt in one call                          (not guaranteed: reported)
   exact      the prompt pass against stbl_step_n in chunks of 8                                     (not guaranteed: reported)
   short      a prompt under the pass's minimum (forwards of 8 in fast mode) against stbl_step_n chunks (reported)
-and the cost of the alternative: the prompt pass's rate against stbl_step_n in chunks of 8 (tok/s).
+--only tail: just the tail check (tail on, off, on: the rates of each pass; with STBL_MAC_ANE=1 the ANE path's tail).
+And the cost of the alternative: the prompt pass's rate against stbl_step_n in chunks of 8 (tok/s).
 Exit status 0 when the guaranteed ones hold."""
 
 import argparse
@@ -36,6 +37,7 @@ def main():
     ap.add_argument("--sample", default="c-hashtable")
     ap.add_argument("--n", type=int, default=4500, help="prompt tokens (the sample's ids repeated as needed)")
     ap.add_argument("--rate-tokens", type=int, default=512, help="tokens timed through stbl_step_n chunks of 8")
+    ap.add_argument("--only", choices=["tail"], help="run just this check")
     args = ap.parse_args()
     os.environ.setdefault("STBL_DSPARK", "0")
     os.environ.setdefault("STBL_MEM_CAP_GIB", "90")
@@ -93,6 +95,7 @@ def main():
 
     def seq(*parts, fn=prefill, save_at=None):
         lib.stbl_reset(m)
+        t0 = time.time()
         for i, part in enumerate(parts):
             if save_at is not None and i == save_at:
                 buf = ctypes.create_string_buffer(lib.stbl_state_size(m))
@@ -100,6 +103,7 @@ def main():
                 lib.stbl_reset(m)
                 check(lib.stbl_state_load(m, buf, ln))
             tok, lg = fn(part)
+        seq.secs = time.time() - t0
         return lg, decode(tok)
 
     def compare(name, a, b, must):
@@ -114,6 +118,23 @@ def main():
             FAILS.append(name)
 
     n = len(ids)
+    if args.only == "tail":
+        rates = []
+        os.environ["STBL_MAC_PREFILL_TAIL"] = "1"
+        on = seq(ids)
+        rates.append(n / seq.secs)
+        os.environ["STBL_MAC_PREFILL_TAIL"] = "0"
+        off = seq(ids)
+        rates.append(n / seq.secs)
+        os.environ["STBL_MAC_PREFILL_TAIL"] = "1"
+        on2 = seq(ids)
+        rates.append(n / seq.secs)
+        compare("tail", on, off, True)
+        compare("tail (again)", on2, off, True)
+        print(f"rate: tail on {rates[0]:.0f}, off {rates[1]:.0f}, on {rates[2]:.0f} tok/s on {n} tokens (one process: warm cache)")
+        lib.stbl_close(m)
+        print(f"prefill_bits: {len(FAILS)} failed {FAILS}")
+        sys.exit(1 if FAILS else 0)
     whole = seq(ids)
     compare("same", whole, seq(ids), True)
     tail_env = os.environ.get("STBL_MAC_PREFILL_TAIL")

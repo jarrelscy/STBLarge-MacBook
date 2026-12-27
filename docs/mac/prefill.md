@@ -342,9 +342,29 @@ the tail skipped for a whole pass get that pass's share of the age the counts ar
 `scale` and `add`): decode after the same prompt is back to 11.5 to 11.8 tok/s (tail off: 12.5, within run to run noise
 of the misses per token, 39 to 44 against 41).
 
-`STBL_MAC_PREFILL_TAIL=0` turns it off. It is off on the ANE path (`STBL_MAC_ANE=1`, whose attention runs in fixed
-512-row shapes; ane.md), with `STBL_MAC_PREFILL_DUMP`, and for a model whose window is not 128 or whose candidate or Engram
-layers come after its last kv source.
+`STBL_MAC_PREFILL_TAIL=0` turns it off. It is off with `STBL_MAC_PREFILL_DUMP`, with `STBL_MAC_ANE_WOB=gpu`, and for a
+model whose window is not 128 or whose candidate or Engram layers come after its last kv source.
+
+**On the ANE path** (`STBL_MAC_ANE=1`, ane.md) the ANE's calls are 512 rows, so a layer's ANE chunks start at the chunk
+that holds its first row: attn_in and attn_out from the chunk of aw[il], the shared expert from the chunk of af[il]
+(layer 21: chunks 26 .. 30 of 31; layer 39: chunk 30 only). The mHC front runs from that chunk's first row; the GPU's
+attention calls start at aw[il] as on the GPU path (128-row calls, inside the chunk), and the FFN front and the routed
+experts at af[il]. The chunk's rows before aw / af go through the ANE (each row's result depends on that row alone) and
+are not read. Checked bit for bit against the ANE path with the tail off, both backends (Core AI and private), last
+position's logits and 16 greedy decode tokens: 4,500, 15,834 and 22,435 positions (`prefill_bits.py --only tail` with
+`STBL_MAC_ANE=1`, tail on twice against off).
+
+| prompt (lbv2-66f39aa7, `SUITE_NOSPEC=1`, 90 GiB) | GPU (default, tail) | ANE Core AI, tail | ANE private, tail | ANE, tail off (before) |
+|---|---|---|---|---|
+| 15,834, fresh process | 476, 495 tok/s | 577, 580 | 546, 593 | 350-400 |
+| 15,834, one process (warm cache), tail on / off / on | | 544 / 390 / 557 | 546 / 397 / 569 | |
+| 22,435, one process, tail on / off / on | | 591 / 393 / 608 | 622 / 415 / 640 | |
+| 4,500, one process, tail on / off / on | 224 / 213 / 234 | 209 / 202 / 222 | 216 / 164 / 227 | |
+
+So at 15.8K the ANE path is now about 18% faster than the GPU default (it was 20-25% slower with the tail off). At 4.5K
+both are limited by the SSD reads of the experts and are within run-to-run noise of each other. Running the short tail
+layers on the GPU instead was not tried: with 512-row rounding the tail's ANE work is 1-5 chunks a layer and overlaps
+the GPU's, and the result is already ahead.
 
 ## Read-ahead depth and landed-first experts
 
