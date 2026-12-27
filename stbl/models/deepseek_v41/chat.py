@@ -3,8 +3,8 @@
 thinking_mode: "chat"; "thinking" (the encoder's default reasoning effort, high); "thinking:<effort>" that reasoning_effort, as
 encode_messages takes it: low, high, max, or an integer from 1 to 100 (written in digits)."""
 
+import importlib.util
 import os
-import sys
 import types
 
 
@@ -75,10 +75,63 @@ def mode_of(thinking_mode):
     return mode, None if not eff else int(eff) if eff.isascii() and eff.isdigit() else eff
 
 
+REMINDER_OPEN, REMINDER_CLOSE = "<system-reminder>", "</system-reminder>"
+
+
+def reminder_only(text):
+    """Whether text is one or more <system-reminder>...</system-reminder> blocks (as Claude Code adds them after tool results)
+    and white space between them, and not blank: an unclosed or nested reminder, or any other text, is not."""
+    rest = text.strip()
+    if not rest:
+        return False
+    while rest:
+        if not rest.startswith(REMINDER_OPEN):
+            return False
+        body, sep, rest = rest[len(REMINDER_OPEN):].partition(REMINDER_CLOSE)
+        if not sep or REMINDER_OPEN in body:
+            return False
+        rest = rest.lstrip()
+    return True
+
+
+def tool_loop_turns(find_last_user_index):
+    """encoding.find_last_user_index with one more message that starts no turn: a user message of tool results whose other
+    blocks are text made of <system-reminder> blocks only (Claude Code's after a tool result; an OpenAI client's user message of
+    them right after tool messages, which merge_tool_messages puts in the same message). The official rule counts such a message
+    as the user's turn, so in the thinking mode without tools the reasoning of the tool calls before it is dropped and the prompt
+    no longer starts with the one before (whose cached state then cannot be reused). The text still renders where it stands, in
+    the same <｜User｜> block after the results (ds41-fast's encoding1214 last_user_index, the same rule). Real text, an image
+    (by then a text block of the image placeholder) or a blank text block next to the results still starts a turn."""
+    def continuation(m):
+        blocks = m.get("content_blocks") if m.get("role") == "user" else None
+        if not blocks or not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks):
+            return False
+        others = [b for b in blocks if not (isinstance(b, dict) and b.get("type") == "tool_result")]
+        return bool(others) and all(isinstance(b, dict) and b.get("type") == "text" and reminder_only(b.get("text") or "")
+                                    for b in others)
+
+    def last_user_index(messages):
+        return find_last_user_index([{**m, "content_blocks": [b for b in m["content_blocks"] if b.get("type") == "tool_result"]}
+                                     if continuation(m) else m for m in messages])
+    last_user_index.tool_loop = True
+    return last_user_index
+
+
+def load_encoding(ckpt):
+    """The checkpoint's encoding/encoding.py as a module of this Chat's own (the file read, never changed), its turn rule
+    tool_loop_turns' when it has find_last_user_index; the module named encoding stays the official one."""
+    path = os.path.join(ckpt, "encoding", "encoding.py")
+    spec = importlib.util.spec_from_file_location(f"stbl_dsv41_encoding_{abs(hash(os.path.abspath(path))):x}", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    if hasattr(mod, "find_last_user_index"):
+        mod.find_last_user_index = tool_loop_turns(mod.find_last_user_index)
+    return mod
+
+
 class Chat:
     def __init__(self, ckpt):
-        sys.path.insert(0, os.path.join(ckpt, "encoding"))
-        import encoding
+        encoding = load_encoding(ckpt)
         self.E = encoding
         self.eos_token, self.thinking_end_token = encoding.eos_token, encoding.thinking_end_token
         self.ckpt, self._fast = ckpt, None

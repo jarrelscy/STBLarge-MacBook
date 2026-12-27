@@ -166,6 +166,76 @@ def check_history():
            "the answer's reasoning is dropped later")
 
 
+# ---- a tool loop is one turn: tool results and the <system-reminder> text after them (Claude Code's)
+def check_tool_loop():
+    import serve
+    ids = ids_of()
+    say("loop.reminder_only", all(C.reminder_only(t) for t in ("<system-reminder>Keep going.</system-reminder>",
+                                                               "  <system-reminder>\nŁódź\n</system-reminder>\n\n<system-reminder>b</system-reminder> "))
+        and not any(C.reminder_only(t) for t in ("", "  \n", "What does it return?", "x <system-reminder>a</system-reminder>",
+                                                 "<system-reminder>a</system-reminder> tail", "<system-reminder>unclosed",
+                                                 "<system-reminder>a <system-reminder>b</system-reminder>", "</system-reminder>")),
+        "reminder blocks and white space only; not blank, unclosed, nested or with other text")
+    th = {"type": "enabled", "budget_tokens": 1000}
+    base = [u("old question"), {"role": "assistant", "content": [{"type": "thinking", "thinking": "r0"}, {"type": "text", "text": "old answer"}]},
+            u("list and read files")]
+    t2 = base + [{"role": "assistant", "content": [{"type": "thinking", "thinking": "r1 call ls"}, {"type": "tool_use", "id": "toolu_1", "name": "ls", "input": {}}]},
+                 {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "a.py\nb.py"},
+                                              {"type": "text", "text": "<system-reminder>Keep going.</system-reminder>"}]}]
+    t3 = t2 + [{"role": "assistant", "content": [{"type": "thinking", "thinking": "r2 inspect a.py"},
+                                                 {"type": "tool_use", "id": "toolu_2", "name": "read", "input": {"path": "a.py"}}]},
+               {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_2", "content": "print(1)"},
+                                            {"type": "text", "text": "x-anthropic-billing-header: cc=1\n\n"},
+                                            {"type": "text", "text": "<system-reminder>R1</system-reminder>\n\n<system-reminder>R2</system-reminder>"}]}]
+
+    def enc(msgs, ch=chat, system=None):
+        m, tl = serve.anthropic_messages({"messages": msgs, "thinking": th, **({"system": system} if system else {})})
+        return ch.encode(m, "thinking")
+    p1, p2, p3 = enc(base), enc(t2), enc(t3)
+    U, A = E.USER_SP_TOKEN, E.ASSISTANT_SP_TOKEN
+    cont = p2.startswith(p1) and p3.startswith(p2)
+    cont_ids = ids is None or (lambda a, b, c: b[:len(a)] == a and c[:len(b)] == b)(*[chat.prompt_ids(p) for p in (p1, p2, p3)])
+    say("loop.prefix_kept", cont and cont_ids and "r0" not in p3 and f"{A}<think>r1 call ls</think>" in p3 and f"{A}<think>r2 inspect a.py</think>" in p3,
+        f"each prompt starts the next one (text {cont}, ids {cont_ids}); the tool calls' reasoning kept, the earlier turn's dropped")
+    say("loop.one_user_block", f"{U}<tool_result>a.py\nb.py</tool_result>\n\n<system-reminder>Keep going.</system-reminder>{A}<think>" in p2
+        and p2.count(U) == 3 and "billing" not in p3, "the results and the reminder in one <｜User｜> block, outside </tool_result>")
+    # real text with the results (or a reminder alone, no results) starts a turn as the official encoder has it
+    real = t2[:-1] + [{"role": "user", "content": t2[-1]["content"] + [{"type": "text", "text": "and what is in b.py?"}]}]
+    alone = t2 + [{"role": "assistant", "content": [{"type": "thinking", "thinking": "r2"}, {"type": "text", "text": "done"}]},
+                  u("<system-reminder>standalone</system-reminder>")]
+    sp = sys.modules.pop("encoding", None)
+    sys.path.insert(0, os.path.join(CKPT, "encoding"))
+    try:
+        import encoding as official_E  # the checkpoint's encoder as it is
+    finally:
+        sys.path.pop(0)
+        if sp is not None:
+            sys.modules["encoding"] = sp
+    official_chat = type("OfficialChat", (), {"encode": lambda self, m, mode: official_E.encode_messages(m, thinking_mode=mode)})()
+    same = [enc(x) == enc(x, official_chat) for x in (base, real, alone)]
+    say("loop.real_text_new_turn", all(same) and "r1 call ls" not in enc(real), f"as the official encoder: {same}")
+    # OpenAI form: tool messages, then a user message of reminders
+    oai = [u("list files"), a("", "r1 openai", [("ls", {})]), tool(0, "a.py"), u("<system-reminder>Continue.</system-reminder>")]
+    po = chat.encode(oai, "thinking")
+    say("loop.openai_form", f"{A}<think>r1 openai</think>" in po and po.count(U) == 2, "the reminder joins the tool result's <｜User｜> block")
+    # the billing header line is not in the prompt: two requests with another cch share their prompt
+    sysb = lambda cch: [{"type": "text", "text": f"x-anthropic-billing-header: cc_version=2.1.0; cch={cch};"},  # noqa: E731
+                        {"type": "text", "text": "You are Claude Code."}, {"type": "text", "text": "\nMore rules.\nx-anthropic-billing-header: k=v\nEnd."}]
+    pa, pb = enc(base, system=sysb("aaaa")), enc(base, system=sysb("bbbb"))
+    say("loop.billing_header", pa == pb and "billing" not in pa and "You are Claude Code.\nMore rules.\nEnd." in pa
+        and serve.strip_billing("a\r\nb\r\n") == "a\r\nb\r\n" and serve.strip_billing("x-anthropic-billing-header: k\nReal") == "Real",
+        "stripped from the system prompt; other lines as they are")
+    # counter-examples: the official turn rule drops r1 (the prompt no longer starts with the one before)
+    o1, o2 = enc(base, official_chat), enc(t2, official_chat)
+    caught("loop.official_rule_breaks_prefix", not o2.startswith(o1) and "r1 call ls" not in o2, "the reminder counted as the user's turn")
+    keep = serve.without_billing
+    serve.without_billing = lambda c: c
+    try:
+        caught("loop.billing_kept_differs", enc(base, system=sysb("aaaa")) != enc(base, system=sysb("bbbb")), "the cch value in the prompt")
+    finally:
+        serve.without_billing = keep
+
+
 # ---- a growing completion's tool calls: what serve.Streamer sends of them is the start of the final message's arguments
 def targets(calls):
     """serve.Streamer.tool_deltas's text of each call so far."""
@@ -390,7 +460,7 @@ def main():
     if not os.path.isfile(os.path.join(CKPT, "encoding", "encoding.py")):
         sys.exit(f"{CKPT}: no encoding/encoding.py (the DeepSeek-V4.1 checkpoint directory)")
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
-        for fn in (check_efforts, check_parse, check_history, check_stream, check_serve):
+        for fn in (check_efforts, check_parse, check_history, check_tool_loop, check_stream, check_serve):
             r = T.run(fn)
             if isinstance(r, str):  # a check that could not run
                 say(fn.__name__, False, r)

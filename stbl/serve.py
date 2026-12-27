@@ -2181,6 +2181,37 @@ def tool_results(blocks, calls, images=False):
     return out + ([{"role": "user", "content": rest}] if rest else [])
 
 
+BILLING_HEADER = "x-anthropic-billing-header"
+
+
+def strip_billing(text):
+    """text without its x-anthropic-billing-header lines: Claude Code starts its system prompt with one (cc_version, cch: a
+    value that changes between requests), which would leave nothing after it to reuse from a cached prompt (ds41-fast's
+    strip_claude_billing_header). Other lines, their line ends included, as they are."""
+    if BILLING_HEADER not in text:
+        return text
+    return "".join(ln for ln in text.splitlines(keepends=True) if not ln.lstrip().startswith(BILLING_HEADER))
+
+
+def without_billing(c):
+    """An Anthropic system prompt or a system / user message's content (a string or blocks) with strip_billing on its text; a
+    text block that was only such lines is left out (a string that was: "")."""
+    if isinstance(c, str):
+        return strip_billing(c)
+    if not isinstance(c, list) or not any(isinstance(b, dict) and b.get("type") == "text" and BILLING_HEADER in str(b.get("text"))
+                                          for b in c):
+        return c
+    out = []
+    for b in c:
+        if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str) and BILLING_HEADER in b["text"]:
+            t = strip_billing(b["text"])
+            if not t.strip():
+                continue
+            b = {**b, "text": t}
+        out.append(b)
+    return out
+
+
 def from_anthropic(req, images=False):
     """anthropic_messages(req, images); a value of a type it does not take: a ValueError (400)."""
     try:
@@ -2198,9 +2229,12 @@ def anthropic_messages(req, images=False):
         return c if isinstance(c, str) else "".join(b.get("text", "") for b in c or [] if b.get("type") == "text")
     if isinstance(req.get("system"), list) and any(isinstance(b, dict) and b.get("type") == "image" for b in req["system"]):
         raise ValueError("System message cannot contain images.")  # the chat template's own refusal (render_content)
-    msgs = [{"role": "system", "content": text(req["system"])}] if req.get("system") else []
+    system = without_billing(req.get("system"))
+    msgs = [{"role": "system", "content": text(system)}] if system else []
     for i, m in enumerate(req["messages"]):
         c = m.get("content")
+        if m.get("role") in ("system", "user"):
+            c = without_billing(c)
         if m.get("role") == "system":  # a mid-conversation system message (placed by place_system)
             if m.get("clear_at") not in (None, "next_user_message"):
                 raise ValueError(f"clear_at {json.dumps(m.get('clear_at'))}: \"next_user_message\" is the one taken")
