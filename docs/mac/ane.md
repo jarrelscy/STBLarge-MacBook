@@ -32,6 +32,9 @@ Chip = CPU + GPU + ANE + DRAM power from IOReport. The ANE itself draws only 2.6
 make -C stbl/mac                       # also builds stbl/libstbl_ane.dylib (the Swift bridge) when the SDK has CoreAI
 ~/venvs/coreai/bin/python scripts/ane/convert_dsv41.py --layers 0-39      # ~45 s, ~12.4 GB, ~/models-ane/dsv41/S512-fp16
 STBL_MAC_ANE=1 <engine...>
+# the private route (round 4): MIL programs for AppleNeuralEngine's private API instead of Core AI models
+~/venvs/coreai/bin/python scripts/ane/convert_dsv41_mil.py --layout rm       # ~15 s, ~12.6 GB, ~/models-ane/dsv41/S512-fp16-mil
+STBL_MAC_ANE=1 STBL_MAC_ANE_BACKEND=private <engine...>
 ```
 
 | Env | Meaning |
@@ -44,7 +47,9 @@ STBL_MAC_ANE=1 <engine...>
 | `STBL_MAC_ANE_GIB` | Memory the ANE models count for under `STBL_MEM_CAP_GIB` (default: 1.25 x their files). Helper mode: the size of the expert cache's tail that makes room for them while the helper runs. In-process mode: taken off the cache for good (0: not counted). |
 | `STBL_MAC_ANE_HELPER=0` | The models in the engine's process, loaded at start and kept (rounds 1-2). Default 1: in `stbl_ane_helper` (round 3). |
 | `STBL_MAC_ANE_MIN` | Helper mode: a prompt pass (one `stbl_prefill` call) of at least this many tokens starts the helper (default 4096); shorter ones run the default GPU path. A helper already running (a prompt in pieces) serves every later piece until the next decode forward. |
+| `STBL_MAC_ANE_BACKEND` | `coreai` (default) or `private`: the helper runs the MIL programs of `convert_dsv41_mil.py` through `_ANEModel` / `_ANEClient` (section Round 4). Helper mode only. `STBL_MAC_ANE_DIR` then defaults to `~/models-ane/dsv41/S512-fp16-mil`. |
 | `STBL_MAC_ANE_HELPER_BIN` | Path of `stbl_ane_helper` (default: next to `libstbl.dylib`). |
+| `STBL_MAC_ANE_SAVE=dir` | Measuring: the helper (both routes) writes the input and outputs of the first call of each kind for the layers in `STBL_MAC_ANE_SAVE_LAYERS` (default `0,20,39`), chunks 0 and 7, to `dir/L<layer>_<kind>_c<chunk>_<piece>.bin`. `test_private` replays them (`INPUT=dir/L39_`). |
 | `STBL_MAC_PREFILL_DUMP=f` | Measuring: append the logits of every 32nd prompt position (`_STRIDE` to change) to `f`, for `scripts/ane/compare_logits.py`. |
 
 The first load of a new model set compiles it (~130 s for 120 programs). Core AI caches the result; later loads take
@@ -113,7 +118,9 @@ wording after a few dozen tokens, as the MM trial does.
   macmon instead.
 - **Concurrency.** ANE work and a bandwidth-bound GPU kernel run side by side with no slowdown.
 - **Memory.** The 120 models (12.4 GB FP16) wire about 15 GB while loaded. Loading them logs two "no ANE resources
-  (transient; retry)" errors. All programs still run on the ANE (power traces and timings). Loading all 120 again takes
+  (transient; retry)" errors. Not all programs run on the ANE, as thought then: round 4 found that the last two (L39 attn_out and
+  shared) run on the GPU: a process gets at most about 119 ANE programs, and Core AI places a model whose unit is only
+  preferred on the GPU when the ANE has no room (their outputs match the GPU-loaded models bit for bit; section Round 4). Loading all 120 again takes
   0.42 s once compiled, but a freed model's memory stays wired until the process exits (section Memory). A sliding
   window of 2 layers loaded without running them (`test_window.mm`) took 1.6 s a layer; why it differs is not known.
 - **Compile.** First load of a model about 1 s each, then cached (0.1-0.45 s).
@@ -302,6 +309,90 @@ memory during the prompt only; with the helper the models cost nothing in decode
 tail after the prompt (reading the hottest uncached experts into it) was not needed: the misses after an ANE prompt
 were already those of the full cache.
 
+## Round 4: the private ANE route (`STBL_MAC_ANE_BACKEND=private`)
+
+Goal: the same 120 FP16 programs without Core AI's per-call cost. A probe (`~/src/ane-mx-probe`) measured
+AppleNeuralEngine.framework's private API at 0.06-0.11 ms per call against Core AI's 0.23-0.35 ms, and a 512 x 4096 x
+4096 FP16 matmul (K in two pieces, one weight constant per piece) at 1.155 ms against 1.566 ms. Opt-in, helper mode
+only; Core AI stays the default, and with `STBL_MAC_ANE` unset nothing changes.
+
+**Design.**
+- `scripts/ane/convert_dsv41_mil.py` writes MIL text and a weight blob per layer (`~/models-ane/dsv41/S512-fp16-mil/L<il>/`,
+  `model.mil` and `weights/weight.bin`, 12.6 GB in all, about 15 s) with the arithmetic of `convert_dsv41.py`: the same
+  FP16 weights, K in pieces of at most 2,048 summed in the same order, the hand-written q_norm, the shared expert's clamps.
+  Each K piece is its own constant (slicing one big constant made the probe's program 1 GB and 336 ms a call).
+- One program per layer, with attn_in, attn_out and shared as three functions (procedures). A process can load at most
+  119 ANE programs: the 120th failed with "no ANE resources" every time (one program per kind and layer, 120, was the
+  first design). Core AI's 120 models load in one process, so it must share something per model that this route does not.
+- I/O are the engine's row-major [S, C] chunk pieces. `--layout rm` (used): declared [1, 1, S, C], transposed in the
+  program to the ANE's [1, C, 1, S] for conv ops and back. `--layout lin` (rank-2 tensors and `linear` ops) compiles too
+  and is within 1-5% per call (attn_out 5.60 vs 5.31 ms on layer 0); channel-major [1, C, 1, S] I/O would save the
+  transposes (1.157 vs 1.295 ms on the probe's matmul) but would need the GPU kernels to write and read that layout.
+- `stbl/mac/ane/ane_private.{h,mm}`: `_ANEModel modelAtURL:key:` on the program's directory, `_ANEClient compileModel` /
+  `loadModel` / `evaluateWithModel` with `_ANERequest`s on `_ANEIOSurfaceObject`s; dlopen at run time. The ANE daemon
+  caches compiled programs across processes, keyed by the directory and a key made of the files' sizes and times.
+  (`_ANEInMemoryModel`, the probe's route, compiled again in every process, 0.4-0.6 s a program, and wrote a copy of its
+  weights to the temporary directory each time; its compiler also does not follow a symbolic link to the blob.)
+- The engine's chunk pieces are global IOSurfaces (one per piece, wrapped as no-copy Metal buffers) instead of the
+  shared-memory region; the helper finds them with `IOSurfaceLookup` (IDs on its command line). One request per (kind,
+  chunk), reused by every layer's program; inputs and outputs are bound by name and symbol index from the loaded
+  program's attributes (the daemon orders outputs by name: kv, q, qa, not the program's return order).
+
+**Same numbers.** Per call, on the same input: every output of every layer (40 x 5) is bit-identical to the Core AI
+models' (`tests/mac/ane/test_private.mm`, seeded normal inputs; with `DIST=heavy` on layers 0, 1, 2, 20, 39:
+1% FP16 subnormals, values to 2,000, outputs to 3,500; and on the engine's real inputs of layers 20 and 39, `INPUT=`). In the engine (lbv2-66f39aa7, 15,834 tokens, logits of every 32nd
+position, 64 tokens without the drafter, `compare_logits.py`):
+
+| | top-1 agree | median max\|dlogit\| | max | KL median | KL p99 | 64 tokens and top |
+|---|---|---|---|---|---|---|
+| Core AI run vs Core AI run | 100% | 0 | 0 | 0 | 0 | equal |
+| private run vs private run | 100% | 0 | 0 | 0 | 0 | equal |
+| private vs Core AI | 99.80% (1 of 495, an exact tie: margin 0.000) | 0.059 | 0.545 | 1.8e-5 | 4.7e-4 | equal |
+| (for scale: ANE vs the default GPU path, section Quality) | 93.1% | 2.37 | | 7.8e-3 | 0.50 | |
+
+Both routes are deterministic, and the private route is 40x closer to Core AI than the ANE path is to the GPU path, but not
+bit-identical in the engine. The reason is on the Core AI side: with `STBL_MAC_ANE_SAVE` both helpers wrote the first
+calls of layers 0, 1, 20 and 39 (chunks 0 and 7) to files. Layers 0, 1 and 20 are bit-identical, inputs and outputs. At
+layer 39 the attn_out input is identical but the output is not (25% of values equal, 1-2 ulp apart), and so on from
+there. Replayed in one process, the private function and the Core AI model give the same bits for that input, and
+neither matches the engine's Core AI output; the Core AI model loaded with `preferredComputeUnitKind: .gpu` matches it
+100%, for attn_out and shared. So **in the Core AI helper, the last two of the 120 models (L39 attn_out and shared) run
+on the GPU**: the ANE's limit of about 119 programs a process (a process that loads all 120 with `ane::load` gets "no
+ANE resources" at the 120th; the helper's loads succeed because the unit is only preferred, and Core AI places the model
+on the GPU instead). The private route, one program per layer, runs all 40 layers on the ANE, so its result is the
+ANE-only one, and the Core AI path has had two GPU-run models since round 3 (they share the GPU with the attention; the
+models in-process, rounds 1-2, likewise).
+
+**Speed** (same build, rebased on mac-dsv41 a20bcb71, same experts folder, 90 GiB cap, `SUITE_NOSPEC=1`, lbv2-66f39aa7,
+runs alternating private / Core AI, the production server stopped):
+
+| | prefill tok/s | ANE busy s (attn_in, attn_out, shared) | attention phase wall s |
+|---|---|---|---|
+| Core AI (5 runs) | 346, 358, 369, 374, 383 | 16.2-18.2 (4.7-5.3, 7.7-8.7, 3.7-4.2) | 14.8-15.9 |
+| private (5 runs) | 351, 374, 380, 390, 404 | 14.1-15.9 (4.1-4.5, 6.9-7.8, 3.1-3.5) | 13.7-14.6 |
+
+Pairwise (each private run against the Core AI run after it) the private route was faster every time: +1.2% to +1.9% in
+four pairs, +13% in one (a slow Core AI run). The ANE's busy time falls 13-15%, the attention phase about 1 s, but the
+prefill only about 2% (roughly 380 against 373 tok/s): the GPU is the limit for most of the pass now (routed experts,
+the mHC front, the FFN front), so the ANE's saving mostly turns into waiting. (Part of the gain may be that the Core AI path runs L39's attn_out and
+shared on the GPU, see Same numbers.) An earlier build (the branch base 765303d4)
+gave the same picture: 384 and 393 against 378 and 384 tok/s.
+
+**Helper start and memory.**
+
+| | first start (compiles) | later starts (models load) | wired by the models (one process, 40 / 120 loaded) | helper RSS |
+|---|---|---|---|---|
+| Core AI | 118-135 s (120 models) | 0.8-1.7 s | +12.9 GB | 0.26 GB |
+| private | 34 s (40 programs) | 0.36-1.4 s | +13.0 GB | 0.01 GB |
+
+(Wired: `vm_stat` before and after loading every model in one process with the server stopped. The compile cache of both
+survived rebuilding `stbl_ane_helper` this time.) So the private route does not save memory: the expert cache's tail
+(`STBL_MAC_ANE_GIB`, 1.25 x the weight files) stays as it is.
+
+**Verdict.** It works, it matches Core AI to within ties, it is about 2% faster in prefill and starts faster, but the GPU
+is the limit, so most of the ANE's 26% per-call gain is not visible. It relies on private API (dlopen, nothing linked)
+and on global IOSurfaces, so it stays opt-in; Core AI stays the default.
+
 ## Tools
 
 - `scripts/ane/convert_dsv41.py` (converter), `check_layer.py` (layer vs FP32/exact references), `compare_logits.py`,
@@ -310,6 +401,9 @@ were already those of the full cache.
   load; `BIG=k` for the buffer-size effect), `test_mem.mm`, `test_window.mm`, `test_reload.mm`, `test_purge.mm`
   (purgeable-empty against releasing a Metal buffer), `test_helper.mm` (a helper on shared memory: round trip against the in-process call; written for round 3, the engine runs above are what was measured).
 - `scripts/ane/serve_mem.py` (serve's memory lines, speed and chip energy per turn).
+- Round 4: `scripts/ane/convert_dsv41_mil.py` (MIL programs for the private route), `tests/mac/ane/test_private.mm` (one
+  layer's three functions against the Core AI models on the same input, `DIST=heavy` for wide-range inputs; per-call
+  times of both routes).
 
 ## Next
 

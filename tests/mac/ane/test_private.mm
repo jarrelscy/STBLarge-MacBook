@@ -80,6 +80,16 @@ int main(int argc, char **argv) {
                 }
                 x.p[i] = (__fp16)v;
             }
+            // INPUT=prefix: the input from a file the helper saved (STBL_MAC_ANE_SAVE), prefix + "<kind>_c<chunk>_<piece>.bin"
+            // up to the kind, e.g. INPUT=dir/L39_ with CHUNK=0 (default): real activations instead of random ones
+            if (const char *in = getenv("INPUT")) {
+                static const char *piece[3] = {"x", "o", "xs"};
+                const std::string fn = std::string(in) + k.name + "_c" + (getenv("CHUNK") ? getenv("CHUNK") : "0") + "_" +
+                                       piece[&k - kinds] + ".bin";
+                FILE *fi = fopen(fn.c_str(), "rb");
+                if (!fi || fread(x.p, 2, (size_t)S * k.cin, fi) != (size_t)S * k.cin) return fprintf(stderr, "cannot read %s\n", fn.c_str()), 1;
+                fclose(fi);
+            }
             std::vector<T> oc, op;
             for (auto &o : k.outs) oc.push_back(tensor(dev, o.second)), op.push_back(tensor(dev, o.second));
             // Core AI
@@ -121,6 +131,11 @@ int main(int argc, char **argv) {
                 if (i >= 3) tp.push_back(ms_since(t));
             }
             printf("%s L%d: load coreai %.0f ms; call coreai %.3f ms, private %.3f ms (function %d)\n", k.name, L, lc, med(tc), med(tp), pr.id);
+            if (const char *dd = getenv("DUMP"))  // DUMP=dir: both routes' outputs, dir/{coreai,private}_<kind>_<output>.bin
+                for (size_t w = 0; w < k.outs.size(); w++)
+                    for (int r2 = 0; r2 < 2; r2++)
+                        if (FILE *fo = fopen((std::string(dd) + (r2 ? "/private_" : "/coreai_") + k.name + "_" + k.outs[w].first + ".bin").c_str(), "wb"))
+                            fwrite((r2 ? op : oc)[w].p, 2, (size_t)S * k.outs[w].second, fo), fclose(fo);
             for (size_t w = 0; w < k.outs.size(); w++) {
                 const size_t n = (size_t)S * k.outs[w].second;
                 double md = 0, mx = 0, s2 = 0, d2 = 0;

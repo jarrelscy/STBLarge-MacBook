@@ -11,6 +11,8 @@
 #include <string>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <algorithm>
+#include <tuple>
 #include <vector>
 #include "ane.h"
 #include "ane_private.h"
@@ -44,6 +46,34 @@ static void fail(int sock, const std::string &e) {
     snprintf(r.err, sizeof r.err, "%s", e.c_str());
     put(sock, &r, sizeof r);
 }
+
+// Measuring (STBL_MAC_ANE_SAVE=DIR): the first call of each (kind, layer, chunk) for the layers in
+// STBL_MAC_ANE_SAVE_LAYERS (default 0,20,39) and chunks 0 and 7 writes its input and outputs to
+// DIR/L<layer>_<kind>_c<chunk>_<piece>.bin (pieces x qa kv q o ao xs sy), for comparing the routes on real activations.
+struct Saver {
+    std::string dir;
+    std::vector<int> layers;
+    std::vector<std::string> done;
+    Saver() {
+        if (const char *d = getenv("STBL_MAC_ANE_SAVE"); d && *d) dir = d;
+        const char *l = getenv("STBL_MAC_ANE_SAVE_LAYERS");
+        for (const char *p = l && *l ? l : "0,20,39"; *p;) {
+            char *e = nullptr;
+            layers.push_back((int)strtol(p, &e, 10));
+            p = *e == ',' ? e + 1 : e;
+        }
+    }
+    // pieces: (name, address, bytes)
+    void save(int kind, int layer, int chunk, std::initializer_list<std::tuple<const char *, const void *, size_t>> pieces) {
+        static const char *kinds[3] = {"attn_in", "attn_out", "shared"};
+        if (dir.empty() || (chunk != 0 && chunk != 7) || std::find(layers.begin(), layers.end(), layer) == layers.end()) return;
+        const std::string key = "L" + std::to_string(layer) + "_" + kinds[kind] + "_c" + std::to_string(chunk);
+        if (std::find(done.begin(), done.end(), key) != done.end()) return;
+        done.push_back(key);
+        for (const auto &[n, p, b] : pieces)
+            if (FILE *f = fopen((dir + "/" + key + "_" + n + ".bin").c_str(), "wb")) fwrite(p, 1, b, f), fclose(f);
+    }
+};
 
 // The private route: one program per layer (functions attn_in, attn_out, shared), one request per (kind, chunk) on the
 // engine's IOSurfaces, bound by name; a request serves every layer's program.
@@ -109,6 +139,7 @@ static int run_private(const std::string &dir, int layers, int S, int nch, const
         Rep ready{};
         ready.secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         if (!put(sock, &ready, sizeof ready)) return 1;
+        Saver sv;
         Req q;
         while (get(sock, &q, sizeof q) && q.kind != QUIT) {
             Rep r{};
@@ -119,6 +150,14 @@ static int run_private(const std::string &dir, int layers, int S, int nch, const
                 const auto t = std::chrono::steady_clock::now();
                 const bool ok = ane::priv::run(fn[q.layer], rq[q.kind][q.chunk], &err);
                 r.secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+                if (!sv.dir.empty()) {
+                    IOSurfaceRef *p = &surf[(size_t)q.chunk * 8];
+                    auto B = [&](int k) { return IOSurfaceGetBaseAddress(p[k]); };
+                    const size_t s = (size_t)S * 2;
+                    if (q.kind == ATTN_IN) sv.save(0, q.layer, q.chunk, {{"x", B(0), s * 5120}, {"qa", B(1), s * 1280}, {"kv", B(2), s * 512}, {"q", B(3), s * 32768}});
+                    else if (q.kind == ATTN_OUT) sv.save(1, q.layer, q.chunk, {{"o", B(4), s * 32768}, {"ao", B(5), s * 5120}});
+                    else sv.save(2, q.layer, q.chunk, {{"xs", B(6), s * 5120}, {"sy", B(7), s * 5120}});
+                }
                 if (!ok) r.status = 2, snprintf(r.err, sizeof r.err, "%s", err.c_str());
             }
             if (!put(sock, &r, sizeof r)) return 1;
@@ -173,6 +212,7 @@ int main(int argc, char **argv) {
         Rep ready{};
         ready.secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         if (!put(sock, &ready, sizeof ready)) return 1;
+        Saver sv;
         Req q;
         while (get(sock, &q, sizeof q) && q.kind != QUIT) {
             Rep r{};
@@ -200,6 +240,13 @@ int main(int argc, char **argv) {
                     }
                     r.secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
                     if (!ok) r.status = 2, snprintf(r.err, sizeof r.err, "%s", err.c_str());
+                    if (!sv.dir.empty()) {
+                        const size_t s = (size_t)S * 2;
+                        auto B = [&](id<MTLBuffer> b) { return (const void *)b.contents; };
+                        if (q.kind == ATTN_IN) sv.save(0, q.layer, q.chunk, {{"x", B(c.XH), s * 5120}, {"qa", B(c.QA), s * 1280}, {"kv", B(c.KV), s * 512}, {"q", B(c.Q), s * 32768}});
+                        else if (q.kind == ATTN_OUT) sv.save(1, q.layer, q.chunk, {{"o", B(c.OH), s * 32768}, {"ao", B(c.YH), s * 5120}});
+                        else sv.save(2, q.layer, q.chunk, {{"xs", B(c.FH), s * 5120}, {"sy", B(c.SH), s * 5120}});
+                    }
                 }
             }
             if (!put(sock, &r, sizeof r)) return 1;
