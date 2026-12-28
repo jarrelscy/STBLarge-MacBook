@@ -138,6 +138,7 @@ class ExpertCache {
   // The same with a timeout (0: none); false with *err on a failed read or a timeout.
   bool wait_for(const Lease& l, uint64_t timeout_ns, std::string* err, const std::atomic<int64_t>* stop = nullptr);
   int pending(const Lease& l) const;  // distinct slots of the lease still reading
+  double last_land() const { std::lock_guard<std::mutex> g(mu_); return last_land_; }  // STBL_MAC_PROF_MISS only
   // out[i] = 1 when expert experts[i] of layer is in a slot whose read has landed; returns how many
   int landed(int layer, const int* experts, int n, uint8_t* out) const;
   void slot_refs(const Lease& l, SlotRef* out) const;  // one per expert of the lease
@@ -224,6 +225,7 @@ class ExpertCache {
     std::atomic<bool> failed{false};
     double t_demand = 0;  // STBL_MAC_GUESS_STATS: when it became a demand read (started or promoted)
     int lat_bin = -1;     // its latency bin (guess pieces in flight, demand pieces queued ahead), -1 none
+    double t_claim = 0, t_read = 0;  // STBL_MAC_PROF_MISS: first piece taken by a reader, last piece's pread done
   };
   struct Job {
     int slot;
@@ -290,6 +292,11 @@ class ExpertCache {
   uint64_t lat_n_[4][3] = {};
   double lat_s_[4][3] = {};
   void lat_start_locked(int s);
+  // STBL_MAC_PROF_MISS (printed at exit): lone demand reads (nothing else in flight or queued): queue -> first claim,
+  // -> last pread done, -> landed; and blocked waits: last landing -> the waiter back.
+  bool pmiss_on_ = false;
+  uint64_t pm_n_ = 0, pm_wn_ = 0;
+  double pm_claim_ = 0, pm_read_ = 0, pm_land_ = 0, pm_wake_ = 0, last_land_ = 0;
   std::deque<Job> demand_q_, guess_q_;
   bool stop_ = false;
   bool hold_ = false;

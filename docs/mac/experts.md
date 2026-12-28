@@ -14,6 +14,7 @@ the decode speed the I/O allows.
 | `sim.h`, `sim.cpp`, `sim_main.cpp` | Route traces, synthetic routes, the cache policy without I/O, the timing model, `expert_sim` |
 | `replay_main.mm` | `cache_replay`: the real cache on the shards or the packed copy, driven by a trace (compared with the simulator) or timing misses (`--latency`) |
 | `ssd_bench.mm` | The SSD benchmark |
+| `tools/miss_lat.cpp` | One slot read alone from the packed copy, split into k concurrent pieces, after an idle gap (section 2) |
 | `module.mk` | Adds `layout.cpp cache.mm pack.cpp store.mm` to the engine's library |
 | `tests/mac/experts/` | `test_layout`, `test_cache` (also built with TSan), `test_sim`, `test_pack`, `test_store` (run twice: packed copy, then `STBL_MAC_EXPERTS_PACK=0` for the shards) |
 
@@ -65,7 +66,9 @@ What the table shows:
 - The SSD saturates at **13.7 to 13.9 GB/s** once about 4 reads of 2 MiB or more are in flight.
 - Sequential reads (`seq`, with `F_RDAHEAD`) are no faster: 10.8 to 13.6 GB/s.
 - One expert read alone takes **1.65 ms**. Split into 4 MiB pieces on 4 readers it would take about 1.37 ms at
-  13.7 GB/s, but measured inside the cache a lone miss takes 1.9 to 2.0 ms (section 2, "Miss latency").
+  13.7 GB/s, but measured inside the cache a lone miss took 1.9 to 2.0 ms (section 2, "Miss latency"). Splitting does
+  not help a lone read: 2 to 8 concurrent pieces of one compact slot take as long as one pread, 1.5 to 1.7 ms
+  (section 2, "A lone miss of a compact slot"), and that is what a lone miss takes in the engine.
 - For comparison, the DGX Spark's SSD gives 11.35 GiB/s (12.2 GB/s) to the CUDA engine's pattern (technical report).
   This Mac's is about 12% faster.
 
@@ -210,6 +213,36 @@ held, random layers; the `ref` module was running):
 - The lone miss is still 0.3 to 0.5 ms above one 18.8 MB read in `ssd_bench` (1.65 ms). Other splits change nothing:
   8 x 2.4 MiB, 6 x 3.25 MiB, 4 x 4.75 MiB and 2 x 9 MiB all gave 1.95 to 2.08 ms. That looks like the SSD's own latency
   for a burst after idle, not the cache.
+
+**A lone miss of a compact slot, on the bare SSD and in the engine** (2026-12-28, `tools/miss_lat.cpp`, the engine's
+`STBL_MAC_PROF_MISS=1`). `miss_lat <packed dir> [reps] [busy]` reads one random compact slot (18,186,240 B) of groups
+0..39, split into k equal page-multiple pieces on k reader threads that spin (no condvar), after an idle gap; it also
+times when the first two thirds of the slot (in slot order) had landed. p50 in ms, 80 reads a row, nothing else on the SSD:
+
+| Pieces at once | gap 0 | gap 0.5 ms | gap 2 ms | gap 5 ms | gap 0, one 4 MiB reader also busy |
+|---:|---:|---:|---:|---:|---:|
+| 1 (17.3 MiB) | 1.50 | 1.56 | 1.67 | 1.69 | 1.86 |
+| 2 | 1.49 | 1.68 | 1.68 | 1.68 | 1.63 |
+| 3 | 1.51 | 1.69 | 1.69 | 1.70 | 1.77 |
+| 4 | 1.51 | 1.70 | 1.71 | 1.70 | 1.70 |
+| 6 | 1.53 | 1.73 | 1.75 | 1.73 | 1.70 |
+| 8 | 1.56 | 1.62 | 1.79 | 1.77 | 1.80 |
+
+- **Splitting one read across readers does not lower its latency.** One 17.3 MiB pread already runs at the SSD's rate
+  for a single request (11.5 to 12 GB/s back to back, about 10.5 after an idle gap); 2 to 8 concurrent pieces take the
+  same time or a little more.
+- **The pieces of a split read all land together.** The first two thirds of the slot landed at the same moment as the
+  whole (within 0.01 to 0.07 ms in every row): the SSD interleaves concurrent pieces rather than finishing them in
+  order. So reading w1 and w3 first, to start gate/up early, would need the pieces issued one after another, and the
+  compute it could overlap is about 24 us (two thirds of one expert's 36 us at one position) against a 1.65 ms read,
+  plus a second event wait on the GPU (about 120 us when it is already waiting). Not done.
+- **Inside the engine a lone miss is at the SSD's floor.** Demand reads started with nothing else in flight or queued
+  (chat and en-story, 384 tokens, drafting on): queued to the first piece taken by a reader 0.017 ms, to the last pread
+  done 1.63 to 1.69 ms, landed at the same time; a blocked `wait` wakes 0.001 to 0.003 ms after the landing. The 1.9 ms
+  above (measured with `cache_replay` on the raw copy, with the `ref` module loading the machine) no longer holds:
+  the reader threads, the condvars and the 4 MiB pieces add about 0.02 ms. Reader threads and `wait` that spin for up
+  to 3 ms instead of sleeping on their condvars changed nothing (chat 23.55 against 23.55 tok/s, en-story 18.64
+  against 18.70).
 
 ### Compact slots (`cscale.h`, `pack --compact-from`)
 
@@ -522,6 +555,8 @@ Times measured in the tests, on a machine loaded by other agents:
 Tools:
 
 - `stbl/build/mac/experts/ssd_bench run FILE`: the matrix above. Also `make FILE GiB` and `one ...`.
+- `clang++ -O2 -std=c++17 stbl/mac/experts/tools/miss_lat.cpp -o miss_lat; miss_lat <packed dir> [reps] [busy 0|1]`: a lone
+  slot read's latency by pieces at once and idle gap (read-only; take the engine lock, nothing else on the SSD).
 - `expert_sim [--trace F] --gib ...`, and `--calibrate`.
 - `pack [--out DIR] [--groups A-B] [--threads N] [--rev R]`, `pack --check [--deep]`, and
   `pack --compact-from SRC --out DIR`.
@@ -532,7 +567,8 @@ Tools:
 
 - **Real route traces.** Everything in section 4 rests on calibrated synthetic routes. When `ref` or `engine` writes
   traces, rerun `expert_sim --trace`.
-- **The lone miss's last 0.3 to 0.5 ms** (1.9 ms in the cache against 1.65 ms for one bare read): not found yet.
+- ~~The lone miss's last 0.3 to 0.5 ms~~: in the engine a lone miss now takes 1.63 to 1.69 ms, the bare SSD's own
+  time for one slot after an idle gap (section 2, "A lone miss of a compact slot").
 - **Dropping the experts from the checkpoint** (section 2): described, not run, as asked.
 - **The stall-time lookahead** (CUDA `STBL_SPEC`, `guess_front.cu`): running il + 1's front early on a second queue only
   to pick reads. That belongs to the engine and block; the store already settles such guesses.
