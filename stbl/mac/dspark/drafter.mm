@@ -16,6 +16,7 @@
 #include <thread>
 
 #include "formats.h"
+#include "core/mac_ctx.h"
 #include "linear/linear.h"
 #include "st_reader.h"
 
@@ -114,6 +115,19 @@ struct Drafter::Impl {
     Config c;
     id<MTLDevice> dev = nil;
     id<MTLCommandQueue> q = nil;
+    // STBL_DS_PROF=1 (measuring): draft_auto's parts summed, printed at close
+    bool prof = getenv("STBL_DS_PROF") && atoi(getenv("STBL_DS_PROF"));
+    double pr[12] = {};
+    ~Impl() {
+        if (prof && pr[0] > 0)
+            fprintf(stderr, "dspark prof: %.0f draft_auto: total %.3f ms, blocks until the last part's commit (with streamed experts: the "
+                    "earlier parts' GPU, waits and serves) %.3f, blocks in all %.3f, the last part's GPU %.3f, picks GPU %.3f, rule and picks %.3f, "
+                    "rounds with a head %.0f\n", pr[0], pr[1] / pr[0], pr[2] / pr[0], pr[3] / pr[0], pr[4] / pr[0],
+                    pr[5] / pr[0], pr[6] / pr[0], pr[7]);
+        if (prof && pr[0] > 0)
+            fprintf(stderr, "dspark prof: flush encode %.3f ms, embed rows %.3f, blocks after the flush to the last commit %.3f, last commit to its GPU start %.3f\n",
+                    pr[8] / pr[0], pr[9] / pr[0], pr[10] / pr[0], pr[11] / pr[0]);
+    }
     id<MTLLibrary> lib = nil;
     std::map<std::string, id<MTLComputePipelineState>> ps;
     size_t resident = 0;
@@ -411,6 +425,7 @@ struct Drafter::Impl {
             if (stream) {  // the routing on the host: end this command buffer, serve the ids, continue in a new one
                 if (!server || !cur_cb) throw std::runtime_error("dspark: streamed experts without a server or a command buffer");
                 [e endEncoding];
+                stbl::mac::tl_cb(*cur_cb, "ds_block_part");
                 [*cur_cb commit];
                 [*cur_cb waitUntilCompleted];
                 if ([*cur_cb status] == MTLCommandBufferStatusError) throw std::runtime_error("dspark: a block's command buffer failed");
@@ -520,7 +535,9 @@ struct Drafter::Impl {
         if (rows_mode) {
             if (!embed_rows) throw std::runtime_error("dspark: no embedding rows (set_embed_rows)");
             size_t off = 0;
+            const auto te = clk::now();
             id<MTLBuffer> rb = embed_rows(tk, n, &off);
+            if (prof) pr[9] += us_since(te) * 1e-3;
             [e setBuffer:rb offset:off atIndex:0];
             [e setBuffer:eidx offset:0 atIndex:1];
         } else {
@@ -608,6 +625,7 @@ struct Drafter::Impl {
             for (int k = k0; k < k1; k++) ((int *)[scount contents])[k] = 0;  // (no GPU work in flight: written before the commit)
         for (int k = k0; k < k1; k++) pick_dev(e, k);
         [e endEncoding];
+        stbl::mac::tl_cb(cb, k0 == 0 ? "ds_head" : "ds_picks");
         [cb commit];
         [cb waitUntilCompleted];
         tm.picks_gpu_us += ([cb GPUEndTime] - [cb GPUStartTime]) * 1e6;
@@ -716,6 +734,8 @@ struct Drafter::Impl {
         id<MTLCommandBuffer> cb = [q commandBuffer];
         id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
         tm.flushed = flush(e);
+        if (prof) pr[8] += us_since(t) * 1e-3;
+        const auto tb = clk::now();
         cur_cb = &cb;
         try {
             blocks(e, token, n, 0);
@@ -730,8 +750,12 @@ struct Drafter::Impl {
         cur_cb = nullptr;
         [e endEncoding];
         tm.encode_us = us_since(t);
+        if (prof) pr[10] += us_since(tb) * 1e-3;
+        stbl::mac::tl_cb(cb, "ds_blocks");
+        const double tc = stbl::mac::now_s();
         [cb commit];
         [cb waitUntilCompleted];
+        if (prof) pr[11] += ([cb GPUStartTime] - tc) * 1e3;
         if (stream && server) server->release();
         tm.blocks_us = us_since(t);
         tm.blocks_gpu_us = ([cb GPUEndTime] - [cb GPUStartTime]) * 1e6;
@@ -1290,6 +1314,10 @@ int Drafter::draft_auto(int token, int *ids, float *conf, const DraftRule &rule,
     I.tm.steps_us = us_since(ts);
     I.tm.total_us = us_since(t_start);
     I.rend.opened(t0s, r.nv);
+    if (I.prof) {
+        I.pr[0]++, I.pr[1] += I.tm.total_us * 1e-3, I.pr[2] += I.tm.encode_us * 1e-3, I.pr[3] += I.tm.blocks_us * 1e-3;
+        I.pr[4] += I.tm.blocks_gpu_us * 1e-3, I.pr[5] += I.tm.picks_gpu_us * 1e-3, I.pr[6] += I.tm.steps_us * 1e-3, I.pr[7] += r.steps > 0;
+    }
     return r.nv;
 }
 

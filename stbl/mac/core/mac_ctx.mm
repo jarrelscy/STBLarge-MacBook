@@ -12,7 +12,10 @@
 #include <fstream>
 #include <set>
 #include <sstream>
+#include <mutex>
 #include <stdexcept>
+#include <tuple>
+#include <vector>
 
 #if !__has_feature(objc_arc)
 #error "mac_ctx.mm must be compiled with -fobjc-arc"
@@ -31,6 +34,46 @@ double now_s() {
         return t;
     }();
     return (double)mach_absolute_time() * tb.numer / tb.denom * 1e-9;
+}
+
+namespace {
+struct Timeline {
+    std::string path;
+    std::mutex mu;
+    std::vector<std::tuple<std::string, double, double, bool>> ev;
+    Timeline() {
+        if (const char *p = getenv("STBL_MAC_TIMELINE"); p && *p) path = p;
+    }
+    ~Timeline() {
+        if (path.empty()) return;
+        if (FILE *f = fopen(path.c_str(), "w")) {
+            for (auto &[w, a, b, g] : ev)
+                if (g) fprintf(f, "G %s %.7f %.7f\n", w.c_str(), a, b);
+                else fprintf(f, "H %s %.7f\n", w.c_str(), a);
+            fclose(f);
+        }
+    }
+};
+Timeline &timeline() {
+    static Timeline t;
+    return t;
+}
+}  // namespace
+
+bool tl_on() { return !timeline().path.empty(); }
+void tl_mark(const char *what) {
+    if (!tl_on()) return;
+    const double t = now_s();
+    std::lock_guard<std::mutex> l(timeline().mu);
+    timeline().ev.emplace_back(what, t, 0.0, false);
+}
+void tl_cb(id<MTLCommandBuffer> cb, const char *what) {
+    if (!tl_on()) return;
+    std::string w = what;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
+        std::lock_guard<std::mutex> l(timeline().mu);
+        timeline().ev.emplace_back(w, b.GPUStartTime, b.GPUEndTime, true);
+    }];
 }
 
 size_t page_size() { return (size_t)getpagesize(); }
@@ -352,6 +395,12 @@ id<MTLCommandBuffer> step_cmdbuf(Step &s) {
 void step_commit(Step &s) {
     if (s.committed) return;
     step_cmdbuf(s);
+    if (tl_on()) {
+        NSString *l = s.cb.label;
+        std::string w = l ? std::string([l UTF8String]) : "step";
+        for (char &ch : w) if (ch == ' ') ch = '_';
+        tl_cb(s.cb, w.c_str());
+    }
     [s.cb commit];
     s.committed = true;
     s.cpu_commit = now_s();

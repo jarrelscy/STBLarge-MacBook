@@ -511,6 +511,7 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits, int *next) 
             }
         }
         t_loop_end = clk::now();
+        tl_mark("fw_loop_end");
         for (Step &k : f.cmds) step_wait(k);  // throws with the command buffer's error
         if (!f.stub.empty()) {
             if (f.signaled >= 0) experts::release(md.experts, f.signaled);
@@ -569,6 +570,7 @@ void rollback(stbl_model *m, int keep) {
     Modules &md = m->mods;
     if (keep < m->batch_n && m->batch_n > 1) {
         Step k = step_begin(md.ctx);
+        k.cb.label = @"rollback";
         attn::rollback(md.attn, k, keep);
         step_wait(k);
     }

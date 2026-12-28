@@ -400,6 +400,8 @@ int stbl_step(stbl_model *m, int token, float *logits) {
 }
 
 int stbl_step_n(stbl_model *m, const int *tokens, int n, float *logits, int *next) {
+    tl_mark("step_in");  // STBL_MAC_TIMELINE (measuring)
+    struct TlOut { ~TlOut() { tl_mark("step_out"); } } tl_out;
     return guarded(m, -1, [&] {
         seq_ready(m);
         seq_checks(m, tokens, n, kMaxPos);
@@ -487,6 +489,8 @@ int stbl_sample_gpu(stbl_model *m, int n, const int64_t *, uint64_t, uint64_t, d
 int stbl_sample_logits(stbl_model *m, int, float *) { return unsupported(m, "stbl_sample_logits", -2); }
 
 int stbl_rollback(stbl_model *m, int keep) {
+    tl_mark("rb_in");  // STBL_MAC_TIMELINE (measuring)
+    struct TlOut { ~TlOut() { tl_mark("rb_out"); } } tl_out;
     return guarded(m, -1, [&] {
         if (m->round_open && m->round_copy) {  // a prompt lookup round: its drafts' outcome, the drafter untouched
             m->pld.observe_copy(m->round_drafts, keep - 1);
@@ -650,6 +654,8 @@ int stbl_draft(stbl_model *m, int token, int *ids, float *conf) {
 int stbl_draft_lazy(const stbl_model *m) { return m && m->mods.dspark && m->draft_lazy; }
 
 int stbl_draft_auto(stbl_model *m, int token, int *ids, float *conf, double a, double s, double draft_s) {
+    tl_mark("da_in");  // STBL_MAC_TIMELINE (measuring)
+    struct TlOut { ~TlOut() { tl_mark("da_out"); } } tl_out;
     return guarded(m, -1, [&] {
         if (!m->mods.dspark) throw std::runtime_error("no draft head loaded (STBL_DSPARK)");
         if (m->pos < 2) throw std::runtime_error("draft needs at least two positions");

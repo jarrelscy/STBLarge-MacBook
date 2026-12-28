@@ -187,5 +187,10 @@ template <class T> inline void set_value(id<MTLComputeCommandEncoder> e, const T
 
 // Host seconds (monotonic).
 double now_s();
+// STBL_MAC_TIMELINE=path (measuring): host marks and command buffers' GPU spans, written to path at exit (lines
+// "H what t" and "G what start end", mach seconds). tl_cb before a commit registers the buffer's span.
+bool tl_on();
+void tl_mark(const char *what);
+void tl_cb(id<MTLCommandBuffer> cb, const char *what);
 
 }  // namespace stbl::mac

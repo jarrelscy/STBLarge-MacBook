@@ -506,6 +506,8 @@ def run(out_path, name, bench, lib_path, tokens=0):
                 t2 = time.time()
                 draft_avg = 0.9 * draft_avg + 0.1 * (t2 - t1)
                 n_d = drafts_to_verify(list(conf)[:nb], cost, draft_avg)
+                if os.environ.get("SUITE_ALL_DRAFTS"):  # measuring (with STBL_DRAFT_LAZY=0): every draft of the block verified
+                    n_d = nb
                 if force_nd is not None:  # SUITE_FORCE_ND (measuring): the verify counts of an earlier run's SUITE_PASSES rounds
                     n_d = min(force_nd[rnd] if rnd < len(force_nd) else n_d, nb)
             ld, lt = ctypes.c_int(0), ctypes.c_int(-1)  # 这一轮挂的叶子：验证 [token, 草稿, 叶子]

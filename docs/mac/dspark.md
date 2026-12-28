@@ -258,3 +258,81 @@ The CUDA engine on the Spark costs about 22 ms a round (run.py's `draft_avg` pri
 - **ref**: the golden files made the real-weight test possible. A note for other users: `run.npz`'s `streams` are each
   layer's *output*, so the input of layer l is entry l - 1. More spec calls with their stages (only the first two decode
   steps' are recorded) would let the test compare every stage of every block on real data.
+
+## Where a decode pass's time goes, and what overlapping its parts could save (branch `decode-early`, 2026-12-28)
+
+Question: can more of a pass be hidden by overlapping its serial parts (drafter -> verify forward -> head -> acceptance ->
+next drafter): an early drafter started at the target layers, reads for the next forward's first layers during the draft,
+or other gaps where the GPU waits for the host? Measured at the 90 GiB cap with compact experts, drafting on. Short
+answer: the drafter is 6-10% of decode time and is mostly GPU work; none of the overlaps reachable without a new forward
+structure saves more than the bench's 2% spread, so nothing in the engine's behaviour changed.
+
+Tools (off by default, no value changes): `STBL_MAC_TIMELINE=path` (core: every committed step's GPU span and the drafter's
+command buffers, plus host marks at `stbl_step_n`, `stbl_draft_auto`, `stbl_rollback`, written at exit), `STBL_DS_PROF=1`
+(the drafter's `draft_auto` split, printed at close), and `SUITE_ALL_DRAFTS=1` in bench_suite.py (with `STBL_DRAFT_LAZY=0`:
+every drafted position verified). Runs in `~/mk-runs/decode-early` (tl1: timelines and `SUITE_PASSES` logs; all5: all
+drafts verified; s3, s4: drafter profiles).
+
+**The pass** (full decodes, per pass):
+
+| sample | tok/s | pass ms | drafter ms (share of decode) | forward GPU span ms | host gaps outside them | rounds with every draft kept (nv = 0 / nv > 0) |
+|---|---:|---:|---:|---:|---:|---|
+| chat | 24.4 | 71.1 | 7.1 (9.9%) | 63.6 | 0.4 ms | 88% (44% / 79%) |
+| en-story | 19.5 | 58.3 | 5.3 (9.0%) | 52.7 | 0.3 ms | 99% (88% / 89%) |
+| c-hashtable | 33.0 | 160.5 | 9.8 (6.1%) | 149.9 | 0.7 ms | 79% (2% / 78%) |
+| tau-airline-113 | 22.3 | 144.0 | 8.9 (6.1%) | 134.6 | 0.6 ms | 78% (15% / 75%) |
+
+Between the forward's last GPU work and the next draft's first, and between the draft and the forward, the host takes
+0.2-0.5 ms in all (Python's accept loop, the rollback, entering the calls): there is no host gap worth closing there.
+
+**The drafter** (its experts are streamed through the expert store, `DSPARK_STREAM`'s default): each of the 3 blocks ends
+its command buffer at the routing, the host serves the experts (reading the missing ones), and a new buffer continues.
+On en-story a draft is 5.0 ms wall: 3.4 ms of GPU (four parts: 0.75, 1.06, 0.98, 0.40) and 1.6 ms between them. Expert
+reads in the drafter (`STBL_MAC_PROFILE`'s "drafter experts"): en-story 0.47 ms a draft, chat 0.97, c-hashtable 3.0 (203
+waits of 2.65 ms over 177 drafts). The head and picks: 0.1-1.7 ms of GPU (most rounds of en-story run no head).
+
+**1. Early drafting** (start the next round's drafter at layer 39's features, assuming the round keeps every draft). Layer
+39 is the model's last layer: its attention input is captured in the forward's last command buffer (layers 36-39 and the
+head), so the window between the features and the forward's end is layer 39's rest and the head, about a quarter of that
+buffer (6.1-6.5 ms on chat / en-story, 16-18 ms on c-hashtable / tau). The drafter's first row is the next token, which
+only the head gives. The one guess at hand is the drafter's own pick past the verified ones (it exists when the rule
+stopped at its score, not on a full block, and not in the no-head rounds that are 91% of en-story's); it is right less
+often than the verified drafts (the all-drafts run below: 32-62% a position). Hit rate about 0.35 on chat, near 0 on
+en-story and c-hashtable; saving at most min(window, drafter) a hit, less the GPU the two share: under 1% on chat, about
+0 elsewhere. Not built.
+
+**Drafting beside a one-row forward** (when the last rule round chose no drafts, run the next round's drafter on its own
+queue beside the forward of the token alone, and take its first drafts' remainder in the round after when its first draft
+is the forward's token): simulated on the `SUITE_PASSES` logs, a wrong guess (the rule would have verified drafts that are
+kept) costs a forward (45-57 ms) against the drafter's 5-7 ms saved, so it needs the guess right 92% of the time. Rounds
+after a no-draft round keep drafts in 8% (en-story) to 42% (chat) of cases, and the last round's draft-0 confidence does
+not separate them: en-story -0.3% to -2.8%, chat -11% to -16%. A prototype is kept as a patch
+(`~/mk-runs/decode-early/beside-prototype.patch`, resident drafter experts only); not in the tree.
+
+**2. Reads during the draft for the next forward's layers 0-3.** An exact guess is possible only for row 0 (the token is
+known before the draft): its layers 0-3 run during the draft on their own. Upper bound from decode-predict's step and
+route logs (`~/mk-runs/decode-predict/log1`): the waits at layers 0-3 that row 0's misses account for (a layer's wait
+less 1.2 ms for each miss of another row) are 1.7% of decode time on chat, 2.4% en-story, 1.1% py-lru, 1.3%
+tau-airline-113 (layer 0 alone 0.6-0.8%), before the cost of computing those layers beside the drafter. Guessed reads
+were measured slower in decode-small.md sections 9 and 10. Not built.
+
+**3. Other gaps.** The drafter's 3 host round trips per draft (commit, wait, serve, new buffer) and the picks' second
+buffer are its 1.6 ms of non-GPU time; a lookup on the GPU with an event handshake (as the main forward's) would remove
+most of it (about 1-2%: drafter cost, for decode-gpu). The only larger overlap found is structural: run row 0's first
+layers beside the drafter and let the draft rows catch up those layers (decode kernels are row-count independent, so the
+values would not change), saving about the drafter's wall on no-draft rounds; it needs a forward that takes rows part
+way through, not attempted here.
+
+**Drafts verified on prose** (does the rule verify too few?). Verifying all 5 drafts every pass (`SUITE_ALL_DRAFTS=1`):
+
+| sample | rule: tok/pass, tok/s | all 5: tok/pass, tok/s | acceptance of draft 0 / 1 / 2 / 3 / 4 (given the earlier ones right) |
+|---|---|---|---|
+| en-story | 1.14, 19.5 | 2.07, 16.6 | 62% / 45% / 43% / 37% / 32% |
+| chat | 1.76, 24.4 | 2.21, 18.2 | 57% / 56% / 55% / 48% / 75% |
+
+The rule's verified drafts are kept 82-89% of the time. What limits it is the verify's price per row on this engine: on
+prose each further row brings its own routed experts, mostly SSD misses, so a forward of 1 / 2 / 3 rows costs 47 / 87 /
+123 ms on en-story and 45 / 66 / 89 ms on chat (on c-hashtable, where rows share experts, 6 rows cost 151 ms against 95
+for 1). A draft kept 60% of the time adds 0.6 tokens for 20-40 ms, against 45-47 ms a token without it. Verifying more
+lowers tok/s by 15-25%, so the rule is right to verify few on prose; the CUDA engine's 2.7-3.2 tokens a pass come with
+rows that cost it little.
