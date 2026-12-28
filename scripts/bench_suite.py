@@ -435,6 +435,8 @@ def run(out_path, name, bench, lib_path, tokens=0):
     vocab = lib.stbl_vocab(m)
     lazy = hasattr(lib, "stbl_draft_lazy") and lib.stbl_draft_lazy(m)
     screen = hasattr(lib, "stbl_head_screen_mode") and lib.stbl_head_screen_mode(m) == 1  # STBL_HEAD_SCREEN：验证不取全量 logits
+    if os.environ.get("SUITE_FULL_LOGITS"):  # measuring: every forward asked for its full logits (as a sampling caller)
+        screen = False
     if screen:
         lib.stbl_top1.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
 

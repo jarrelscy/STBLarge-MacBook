@@ -127,7 +127,8 @@ test-model: $(OUT)
 	echo "== rowcount"; if [ -d $(STBL)/../bench/inputs ]; then $(PY) $(TESTS)/engine/rowcount.py; \
 	else echo "rowcount: skipped (no bench/inputs: copy it from another checkout)"; fi; \
 	echo "== faults"; $(PY) $(TESTS)/engine/faults.py; \
-	echo "== prefill_bits"; $(PY) $(TESTS)/engine/prefill_bits.py
+	echo "== prefill_bits"; $(PY) $(TESTS)/engine/prefill_bits.py; \
+	echo "== early"; $(PY) $(TESTS)/engine/early.py
 
 test-all: test test-model
 

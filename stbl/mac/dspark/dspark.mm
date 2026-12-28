@@ -144,7 +144,10 @@ Dspark *load(const Modules &m, std::string &err) {
             // in the engine (it gives its routes; the expert store opens after the drafter) the routed experts are streamed
             // through the store by default (DSPARK_STREAM=0: resident, 6.7 GiB more fixed and that much less cache)
             const bool rows = m.block && !block::embed_buffer(m.block) && !(getenv("DSPARK_OWN_EMBED") && atoi(getenv("DSPARK_OWN_EMBED")));
-            x->d = Drafter::open(src, c, ctx, m.ctx->dev, m.ctx->queue, embedded_source(), emb, 0, m.routes != nullptr, rows);
+            // STBL_MAC_EARLY: a queue of its own, so that its command buffers do not queue behind the early forward's, which
+            // wait for the host at every layer (engine/api.mm)
+            id<MTLCommandQueue> q = early_switch() ? [m.ctx->dev newCommandQueue] : m.ctx->queue;
+            x->d = Drafter::open(src, c, ctx, m.ctx->dev, q, embedded_source(), emb, 0, m.routes != nullptr, rows);
             if (rows) {
                 block::Block *bk = m.block;
                 x->d->set_embed_rows([bk](const int *t, int n, size_t *off) { return block::embed_rows(bk, t, n, off); });

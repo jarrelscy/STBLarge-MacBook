@@ -392,7 +392,11 @@ expert cache), `STBL_VISION_VERBOSE` (1: one line per encoded image with its tim
 stall-time guess; read with `STBL_MAC_ROUTE_LOG` for offline study), `STBL_MAC_STEP_LOG` (a path: per forward "F <pos0> <n> <tokens>", per layer that waits for reads "L <layer> <pending> <waited us> <experts missing at lookup>"; `STBL_MAC_DUMP_MIN=1` keeps `STBL_MAC_DUMP` to each layer's FFN input and routing; both for stbl/mac/experts/tools/guess_study.py, docs/mac/decode-small.md section 8), `STBL_PLD` (prompt lookup drafting in
 `stbl_draft_auto`, 1; 0 off; docs/mac/dspark.md), `STBL_PLD_MIN_MATCH` (the shortest match copied, 6; 4 to 64),
 `STBL_PLD_MARGIN` (the copy's expected rate is scaled by this before it is compared with DSpark's, 1.0),
-`STBL_MAC_ROUTED_CONC` (1: the shared expert and the cached routed experts of a layer in one concurrent encoder, the
+`STBL_MAC_EARLY` (0; 1: the verify forward's row 0 starts beside the drafter, docs/mac/dspark.md "Row 0's forward beside
+the drafter"), `STBL_MAC_EARLY_AHEAD` (layers an early forward not yet taken encodes ahead of the one its host serves, 0),
+`STBL_MAC_EARLY_MIN_P0` (rounds start one while the share of drafter rounds that verified the token alone is at least this,
+0.2), `STBL_MAC_TIMELINE` (a path: every command buffer's GPU span and host marks at the step, draft and rollback calls,
+written at exit; docs/mac/dspark.md), `STBL_MAC_ROUTED_CONC` (1: the shared expert and the cached routed experts of a layer in one concurrent encoder, the
 default; 3: the miss pass's job tables in a concurrent encoder too, exact and no faster; 0: serial encoders as before.
 The same kernels and values either way; docs/mac/linear.md, "The routed path at decode and verify sizes" and "The miss
 pass in a concurrent encoder").

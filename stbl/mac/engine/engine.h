@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <condition_variable>
 #include <mutex>
 #include <string>
@@ -60,6 +61,7 @@ struct stbl_model {
     int head_screen = 0;       // STBL_HEAD_SCREEN: 1 when the block module has the screening copy and it is not off
     int guess_top = 0;         // STBL_PREFETCH: the next layer's guesses per position (0: none)
     int commit_layers = 4;     // STBL_MAC_COMMIT_LAYERS: layers per command buffer
+    int early_ahead = 0;       // STBL_MAC_EARLY_AHEAD: an early forward not yet taken encodes this many layers ahead
     uint64_t spin_ns = 200000;      // STBL_MAC_SPIN_US: the host spins this long on an event before it sleeps
     uint64_t timeout_ns = 60000000000ull;  // a layer's wait for the GPU or for its reads
 
@@ -118,12 +120,44 @@ struct stbl_model {
     // STBL_MAC_PROFILE: per row count n (1..16), forwards, seconds in all, waiting for R, the guess, reads, after the layers
     double prof[17][6] = {};
     double prof_layer[64][2] = {}, prof_fw[2] = {};  // STBL_MAC_PROFILE: misses by layer, the first 20 decode forwards / later
+    bool fw_head_full = false;  // the last forward_gpu ran the full head (else the screened one)
+
+    // STBL_MAC_EARLY (step.mm, api.mm): the verify forward's row 0 (the token stbl_draft_auto drafts after, known before the
+    // draft) started as a one-row forward on a thread while the drafter runs (its command buffers on a queue of its own).
+    // A verify of that token alone takes its result; a verify with drafts gives it up and computes every row as before.
+    struct Early {
+        bool on = false;
+        bool pending = false;  // started, not yet taken or given up
+        int token = -1, pos = -1;
+        std::thread t;
+        std::atomic<bool> abort{false};
+        std::atomic<bool> taken_now{false};  // the verify is this forward: it goes on as any forward
+        int served = 0;                      // layers its host served (when given up: how far it got)
+        double settle_s = 0, served_sum = 0;  // given up: seconds waiting for its thread, layers served
+        std::exception_ptr err;  // the thread's failure (EarlyAborted when given up)
+        // which rounds start one: while the rounds' share that verified the token alone (p0, a running mean over the
+        // drafter's rounds) is at least min_p0 (STBL_MAC_EARLY_MIN_P0). A round that verifies drafts gives its early
+        // forward up, and the drafter it ran beside was slower for it (~1-2 ms on the GPU they share): on code (c-hashtable,
+        // drafts nearly every round) the early forwards cost about that much a pass and saved nothing.
+        double p0 = 0.5, min_p0 = 0.2;
+        bool round = false;  // a drafter round is open (its verify updates p0)
+        uint64_t skipped = 0;
+        bool want_logits = false;  // the full head (the last stbl_step_n asked for logits), else the screened one
+        uint64_t started = 0, taken = 0, given_up = 0, ran_out = 0;  // ran_out: given up after its GPU work was all done
+    } early;
 };
 
 namespace stbl::mac {
 // One forward of n <= kMaxPos positions at m->pos (engine/step.mm): logits [n][vocab] when not null, next[j] the greedy
 // token after position j. Throws on error (the caller marks the sequence bad).
 void forward(stbl_model *m, const int *tokens, int n, float *logits, int *next);
+// forward in two: the GPU work (and the host's serving of it; abort, when given, is looked at every layer and in every
+// read wait: set, the forward throws EarlyAborted with the GPU let run out, see step.mm), then the head's results, the
+// drafter told and the position advanced. want_logits: the full head (else the screened one when the block has it);
+// forward_end runs the full head after a screened one when logits is given.
+struct EarlyAborted {};
+void forward_gpu(stbl_model *m, const int *tokens, int n, bool want_logits, const std::atomic<bool> *abort);
+void forward_end(stbl_model *m, int n, float *logits, int *next);
 // Keeps the first keep positions of the last forward.
 void rollback(stbl_model *m, int keep);
 }  // namespace stbl::mac

@@ -5,6 +5,7 @@
 #import <Metal/Metal.h>
 
 #include <cstddef>
+#include <cstdlib>
 #include <cstdint>
 #include <exception>
 #include <string>
@@ -15,6 +16,13 @@
 #include "engine/config.h"
 
 namespace stbl::mac {
+
+// STBL_MAC_EARLY (engine/api.mm): the verify forward's row 0 starts during the drafter, whose command buffers then go to a
+// queue of their own (dspark.mm). Read where both need it.
+inline bool early_switch() {
+    const char *v = getenv("STBL_MAC_EARLY");
+    return v && *v ? atoi(v) != 0 : false;
+}
 
 // One forward's activations: rows for up to kMaxPos positions, FP32 unless said, one shared-storage MTLBuffer each.
 // The engine allocates them at load; modules read and write them in the order the step runs (engine/step.mm).

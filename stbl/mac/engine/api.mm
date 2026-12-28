@@ -9,6 +9,7 @@
 #include <cstring>
 #include <memory>
 #include <stdexcept>
+#include <system_error>
 
 #include "engine/engine.h"
 #include "engine/fault.h"
@@ -220,6 +221,9 @@ void load(stbl_model *m, const char *path, int ctx, int expert_slots) {
     m->use_dspark = env_on("STBL_DSPARK", false) && m->cfg.ds_layers > 0;
     m->draft_lazy = env_on("STBL_DRAFT_LAZY", true);
     m->draft_ext = env_on("STBL_DRAFT_EXT", false);
+    m->early.on = m->use_dspark && early_switch();
+    m->early_ahead = (int)std::clamp(env_int("STBL_MAC_EARLY_AHEAD", 0), 0L, 39L);
+    if (const char *v = getenv("STBL_MAC_EARLY_MIN_P0"); v && *v) m->early.min_p0 = atof(v);
     m->pld.sw.on = env_on("STBL_PLD", true);
     m->pld.sw.min_match = std::clamp((int)env_int("STBL_PLD_MIN_MATCH", 6), 4, 64);
     if (const char *v = getenv("STBL_PLD_MARGIN"); v && *v) m->pld.sw.margin = atof(v);
@@ -324,14 +328,56 @@ void seq_forward(stbl_model *m, F run) {
     }
 }
 
+// STBL_MAC_EARLY: an early forward still pending is given up (abort, wait for its thread); its row is computed again by
+// whatever forward comes next. A failure other than the abort leaves the sequence half written.
+// sync: and then waits until the GPU has run out its command buffers (an empty one on the main queue, behind them), for a
+// caller that reads or frees what they write; a forward needs not, its own buffers queue behind them.
+void early_settle(stbl_model *m, bool sync = true) {
+    auto &e = m->early;
+    if (!e.pending) return;
+    struct Sync {
+        stbl_model *m;
+        bool on;
+        ~Sync() {
+            if (!on) return;
+            Step k = step_begin(m->mods.ctx);
+            k.cb.label = @"early settle";
+            try {
+                step_wait(k);
+            } catch (...) {
+            }
+        }
+    } sync_after{m, sync};
+    const auto t0 = std::chrono::steady_clock::now();
+    e.abort.store(true, std::memory_order_release);
+    if (e.t.joinable()) e.t.join();
+    e.pending = false;
+    e.given_up++;
+    e.settle_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    e.served_sum += e.served;
+    if (!e.err) {
+        e.ran_out++;
+        return;
+    }
+    try {
+        std::rethrow_exception(e.err);
+    } catch (const EarlyAborted &) {
+    } catch (const std::exception &x) {
+        m->seq_bad = true;
+        fprintf(stderr, "stbl: early forward failed: %s\n", x.what());
+    }
+    e.err = nullptr;
+}
+
 template <class F>
-int guarded(stbl_model *m, int on_error, F f) {
+int guarded(stbl_model *m, int on_error, F f, bool settle = true) {
     if (!m) return on_error;
     // the caller's thread (Python's) has no autorelease pool: without one, every autoreleased object of the call (the
     // drafter's command buffers, which retain what they use, the expert pool's buffers included) stayed for good, and
     // the expert cache's tail could not go back to the system for the ANE helper (prefill::ane_release)
     @autoreleasepool {
         try {
+            if (settle) early_settle(m);
             return f();
         } catch (const std::exception &e) {
             m->err = e.what();
@@ -403,6 +449,26 @@ int stbl_step_n(stbl_model *m, const int *tokens, int n, float *logits, int *nex
     tl_mark("step_in");  // STBL_MAC_TIMELINE (measuring)
     struct TlOut { ~TlOut() { tl_mark("step_out"); } } tl_out;
     return guarded(m, -1, [&] {
+        auto &e = m->early;
+        e.want_logits = logits != nullptr;  // the next early forward's head: as this call's (a sampling caller asks for logits)
+        if (e.round) e.p0 = 0.9 * e.p0 + 0.1 * (n == 1), e.round = false;
+        if (e.pending && n == 1 && tokens[0] == e.token && m->pos == e.pos) {  // the early forward is this one: its result
+            e.taken_now.store(true, std::memory_order_release);
+            if (e.t.joinable()) e.t.join();
+            e.pending = false;
+            if (e.err) {
+                m->seq_bad = true;
+                std::exception_ptr x = e.err;
+                e.err = nullptr;
+                std::rethrow_exception(x);
+            }
+            e.taken++;
+            const int pos0 = m->pos;
+            seq_forward(m, [&] { forward_end(m, 1, logits, next); });
+            m->pld_hist.feed(pos0, tokens, n);
+            return 0;
+        }
+        early_settle(m, false);
         seq_ready(m);
         seq_checks(m, tokens, n, kMaxPos);
         prefill::ane_release(m->mods.prefill);
@@ -410,7 +476,7 @@ int stbl_step_n(stbl_model *m, const int *tokens, int n, float *logits, int *nex
         seq_forward(m, [&] { forward(m, tokens, n, logits, next); });
         m->pld_hist.feed(pos0, tokens, n);
         return 0;
-    });
+    }, false);
 }
 
 int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits) {
@@ -510,6 +576,10 @@ int stbl_rollback(stbl_model *m, int keep) {
 
 void stbl_reset(stbl_model *m) {
     if (!m) return;
+    try {
+        early_settle(m);
+    } catch (...) {
+    }
     m->seq_bad = false;
     m->pos = 0;
     m->batch_n = 0;
@@ -541,6 +611,7 @@ size_t stbl_state_size(stbl_model *m) {
 int64_t stbl_state_save(stbl_model *m, void *dst, size_t cap) {
     if (!m) return -1;
     try {
+        early_settle(m);
         const Modules &md = m->mods;
         StateHead h{};
         memcpy(h.magic, kMagic, 8);
@@ -639,14 +710,50 @@ int stbl_mac_fault(stbl_model *, int kind, int n) {
 int stbl_cache_free_slots(const stbl_model *m) { return m && m->mods.experts ? experts::free_slots(m->mods.experts) : 0; }
 int stbl_slot_pools(const stbl_model *, int64_t *, int) { return 0; }  // one slot size
 
+// STBL_MAC_EARLY: the forward of token alone at m->pos started on a thread, beside the drafter about to run (stbl_draft,
+// stbl_draft_auto); stbl_step_n of that token alone takes its result, anything else gives it up (early_settle).
+void early_start(stbl_model *m, int token) {
+    if (!m->early.on || m->seq_bad || m->pos + 1 > m->ctx) return;
+    m->early.round = true;
+    if (m->early.p0 < m->early.min_p0) {
+        m->early.skipped++;
+        return;
+    }
+    prefill::ane_release(m->mods.prefill);
+    auto &ea = m->early;
+    ea.token = token, ea.pos = m->pos, ea.err = nullptr;
+    ea.abort.store(false, std::memory_order_relaxed);
+    ea.taken_now.store(false, std::memory_order_relaxed);
+    ea.served = 0;
+    try {
+        ea.t = std::thread([m] {
+            @autoreleasepool {
+                try {
+                    forward_gpu(m, &m->early.token, 1, m->early.want_logits, &m->early.abort);
+                } catch (...) {
+                    m->early.err = std::current_exception();
+                }
+            }
+        });
+    } catch (const std::system_error &) {  // no thread: nothing pending, the verify runs as without the switch
+        return;
+    }
+    ea.pending = true;
+    ea.started++;
+}
+
 int stbl_draft(stbl_model *m, int token, int *ids, float *conf) {
     return guarded(m, -1, [&] {
         if (!m->mods.dspark) throw std::runtime_error("no draft head loaded (STBL_DSPARK)");
         if (m->pos < 2) throw std::runtime_error("draft needs at least two positions");
         if (token < 0 || token >= m->cfg.vocab) throw std::runtime_error("token out of range");
         std::string e;
+        early_start(m, token);
         const int r = dspark::draft(m->mods.dspark, token, m->pos, 0, nullptr, ids, conf, e);
-        if (r < 0) throw std::runtime_error(e);
+        if (r < 0) {
+            early_settle(m);
+            throw std::runtime_error(e);
+        }
         return r;
     });
 }
@@ -669,11 +776,15 @@ int stbl_draft_auto(stbl_model *m, int token, int *ids, float *conf, double a, d
         }
         const dspark::Rule rule{a, s, draft_s};
         const auto t_draft = std::chrono::steady_clock::now();
+        early_start(m, token);
         std::string e;
         // STBL_DRAFT_EXT: the long block (7) after a round that kept its whole block, room permitting (core/engine_api.cu)
         const int nb = m->draft_ext && m->ext_next && m->pos + 7 <= m->ctx ? 7 : 0;
         const int r = dspark::draft(m->mods.dspark, token, m->pos, nb, &rule, ids, conf, e);
-        if (r < 0) throw std::runtime_error(e);
+        if (r < 0) {
+            early_settle(m);
+            throw std::runtime_error(e);
+        }
         m->round_open = true, m->round_copy = false, m->round_drafts = r;
         m->round_draft_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_draft).count();
         return r;
@@ -777,6 +888,17 @@ int stbl_cluster_serve(stbl_model *m, const char *, int) { return unsupported(m,
 
 void stbl_close(stbl_model *m) {
     if (!m) return;
+    try {
+        early_settle(m);
+    } catch (...) {
+    }
+    if ((m->early.started || m->early.skipped) && getenv("STBL_MAC_PROFILE"))
+        fprintf(stderr, "stbl: profile: early forwards: %llu started, %llu taken, %llu given up (%llu of them done already), "
+                "%llu rounds without one\n", (unsigned long long)m->early.started, (unsigned long long)m->early.taken,
+                (unsigned long long)m->early.given_up, (unsigned long long)m->early.ran_out, (unsigned long long)m->early.skipped);
+    if (m->early.given_up && getenv("STBL_MAC_PROFILE"))
+        fprintf(stderr, "stbl: profile: early forwards given up: %.2f ms waiting for the thread, %.1f layers served (means)\n",
+                m->early.settle_s * 1e3 / m->early.given_up, m->early.served_sum / m->early.given_up);
     if (getenv("STBL_MAC_PROFILE")) {
         fprintf(stderr, "stbl: profile: rows forwards | ms per forward: all, wait for routing, guess, reads, after the layers, rest\n");
         for (int n = 1; n <= 16; n++) {

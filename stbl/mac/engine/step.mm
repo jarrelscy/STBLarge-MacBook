@@ -149,12 +149,14 @@ struct Forward {
 
     // Layers [c * chunk, (c + 1) * chunk) as one command buffer, committed; the embedding before the first, the head after
     // the last.
-    void encode(int ci) {
+    void encode(int ci) { encode_layers(ci * chunk, std::min(layers, ci * chunk + chunk)); }
+    int enc_next = 0;  // the first layer not yet encoded
+    void encode_layers(int l0, int l1) {
+        enc_next = l1;
         Step k = step_begin(m->mods.ctx);
         k.cb.label = @"stbl forward";
         try {
-            if (ci == 0) block::embed(m->mods.block, k, m->acts, n);
-            const int l0 = ci * chunk, l1 = std::min(layers, l0 + chunk);
+            if (l0 == 0) block::embed(m->mods.block, k, m->acts, n);
             for (int il = l0; il < l1; il++) layer(k, il);
             if (l1 == layers) {
                 block::final_norm(m->mods.block, k, m->acts, n);
@@ -344,12 +346,8 @@ void forward_dump(stbl_model *m, const char *dir, const int *tokens, int n) {
 
 void forward(stbl_model *m, const int *tokens, int n, float *logits, int *next) {
     const ModelCfg &c = m->cfg;
-    Modules &md = m->mods;
     if (n < 1 || n > kMaxPos) throw std::runtime_error("bad position count");
     if (m->pos + n > m->ctx) throw std::runtime_error("context full");
-    const auto t0 = clk::now();
-    const double p_hw = m->host_wait_s, p_sp = m->spec_s, p_rw = m->read_wait_s;
-    clk::time_point t_loop_end;
     if (const char *dd = getenv("STBL_MAC_DUMP"); dd && *dd) {  // the debugging path: stage by stage, then the head as below
         m->batch_pos0 = m->pos, m->batch_n = n;
         memcpy(buf_ptr(m->acts.tokens), tokens, sizeof(int) * n);
@@ -358,15 +356,28 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits, int *next) 
         if (logits) memcpy(logits, lg, sizeof(float) * (size_t)n * c.vocab);
         for (int j = 0; j < n; j++) next[j] = argmax(lg + (size_t)j * c.vocab, c.vocab), m->top1[j] = lg[(size_t)j * c.vocab + next[j]];
         m->top1_n = n;  // as a screened head leaves it (bench_suite reads stbl_top1)
-        if (md.dspark) dspark::forwarded(md.dspark, m->pos, n);
+        if (m->mods.dspark) dspark::forwarded(m->mods.dspark, m->pos, n);
         m->pos += n;
         return;
     }
+    forward_gpu(m, tokens, n, logits != nullptr, nullptr);
+    forward_end(m, n, logits, next);
+}
+
+void forward_gpu(stbl_model *m, const int *tokens, int n, bool want_logits, const std::atomic<bool> *abort) {
+    const ModelCfg &c = m->cfg;
+    Modules &md = m->mods;
+    if (n < 1 || n > kMaxPos) throw std::runtime_error("bad position count");
+    if (m->pos + n > m->ctx) throw std::runtime_error("context full");
+    const auto t0 = clk::now();
+    const double p_hw = m->host_wait_s, p_sp = m->spec_s, p_rw = m->read_wait_s;
+    clk::time_point t_loop_end;
     Forward f{m, n, m->pos};
     f.layers = c.layers;
     f.chunk = std::max(1, std::min(m->commit_layers, c.layers));
     f.chunks = (c.layers + f.chunk - 1) / f.chunk;
-    f.want_logits = logits != nullptr;
+    f.want_logits = want_logits;
+    m->fw_head_full = want_logits || m->head_screen != 1;
     // the values of this forward: R / S of each layer after base; the rows' value
     f.base = m->ev_next;
     m->ev_next = f.end() + 1;
@@ -386,8 +397,15 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits, int *next) 
         engram::begin(md.engram, tokens, n, m->pos);
     }
     try {
-        f.encode(0);
-        if (f.chunks > 1 && f.stub.empty()) f.encode(1);
+        // an early forward not yet taken (STBL_MAC_EARLY): one layer per command buffer and early_ahead layers ahead of the
+        // layer the host serves, so that little runs out when it is given up; once taken, as any forward
+        const bool small = abort && !m->early.taken_now.load(std::memory_order_acquire);
+        if (small) {
+            for (int l = 0; l <= m->early_ahead && l < c.layers && f.stub.empty(); l++) f.encode_layers(l, l + 1);
+        } else {
+            f.encode(0);
+            if (f.chunks > 1 && f.stub.empty()) f.encode(1);
+        }
         if (has_engram) {  // the rows, before layer 1 waits for them
             std::string e;
             const bool ok = engram::rows_ready(md.engram, m->timeout_ns, e);
@@ -397,6 +415,7 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits, int *next) 
         }
         for (int il = 0; il < c.layers; il++) {
             if (!f.stub.empty() && il > f.signaled) break;
+            if (abort && abort->load(std::memory_order_acquire)) throw EarlyAborted();
             const auto tw = clk::now();
             if (!ev::wait_value(m->ev, f.R(il), m->spin_ns, m->timeout_ns))
                 throw std::runtime_error("layer " + std::to_string(il) + ": the GPU did not reach its routing (timeout)");
@@ -471,6 +490,12 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits, int *next) 
             if (misses > 0) {
                 const auto tr = clk::now();
                 std::string e;
+                if (abort) {  // an early forward (STBL_MAC_EARLY): the reads polled, so that an abort ends the wait at once
+                    for (int spin = 0; experts::pending(md.experts, il) > 0; spin++) {
+                        if (abort->load(std::memory_order_acquire)) throw EarlyAborted();
+                        if (spin > 32) std::this_thread::sleep_for(std::chrono::microseconds(10));
+                    }
+                }
                 if (!experts::wait(md.experts, il, m->timeout_ns, e)) throw std::runtime_error("layer " + std::to_string(il) + " experts: " + e);
                 waited = since(tr) + polled;
                 m->read_wait_s += waited;
@@ -496,6 +521,7 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits, int *next) 
                 f.trace = t + b;
             }
             ev::set(m->ev, f.S(il));
+            if (abort) m->early.served = il + 1;
             if (g_mprof.on && misses == 1) {
                 const double land = experts::last_land(md.experts);
                 const double now = std::chrono::duration<double>(clk::now().time_since_epoch()).count();
@@ -505,7 +531,14 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits, int *next) 
             }
             if (il > 0) experts::release(md.experts, il - 1);  // the GPU is past layer il - 1's experts (R(il) came after them)
             // keep two command buffers ahead of the layer the host serves
-            if ((il + 1) % f.chunk == 0) {
+            if (abort) {  // an early forward: small buffers until taken, then chunks of commit_layers two ahead
+                if (!m->early.taken_now.load(std::memory_order_acquire)) {
+                    while (f.stub.empty() && f.enc_next < std::min(c.layers, il + 2 + m->early_ahead)) f.encode_layers(f.enc_next, f.enc_next + 1);
+                } else {
+                    while (f.stub.empty() && f.enc_next < std::min(c.layers, il + 1 + 2 * f.chunk))
+                        f.encode_layers(f.enc_next, std::min(c.layers, f.enc_next + f.chunk));
+                }
+            } else if ((il + 1) % f.chunk == 0) {
                 const int ci = (il + 1) / f.chunk + 1;
                 if (ci < f.chunks) f.encode(ci);
             }
@@ -526,6 +559,18 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits, int *next) 
         }
         experts::release(md.experts, c.layers - 1);
         f.cmds.clear();
+    } catch (const EarlyAborted &) {
+        // an early forward given up (its row is computed again in the verify forward): the GPU's waits satisfied so that
+        // what was committed runs out, garbage only in this forward's own scratch and in the caches at its position,
+        // which the verify forward, queued behind it on the same queue, writes again before it reads them
+        // (attn_core.h). The pins go now: a slot read meanwhile for the verify only spoils the given-up values.
+        if (has_engram) experts::hold(md.experts, false);
+        ev::set(m->ev, f.end());
+        ev::set(m->ev_rows, f.rows);
+        if (m->ev_p) ev::set(m->ev_p, f.pbase + (uint64_t)c.layers + 1);
+        f.cmds.clear();
+        for (int il = 0; il < c.layers; il++) experts::release(md.experts, il);
+        throw;
     } catch (...) {
         if (has_engram) experts::hold(md.experts, false);
         f.drain();
@@ -534,9 +579,23 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits, int *next) 
         if (has_engram) engram::abandon(md.engram);
         throw;
     }
-    // the head: the full logits, or the screened greedy tokens (with a full pass when the screen could not decide)
+    m->tsum[0] += since(t0);
+    if (n >= 1 && n <= 16) {
+        double *p = m->prof[n];
+        p[0] += 1, p[1] += since(t0), p[2] += m->host_wait_s - p_hw, p[3] += m->spec_s - p_sp, p[4] += m->read_wait_s - p_rw;
+        p[5] += since(t_loop_end);
+    }
+}
+
+// The rest of a forward after its GPU work (forward_gpu): the head's results, the drafter told, the position advanced.
+void forward_end(stbl_model *m, int n, float *logits, int *next) {
+    const ModelCfg &c = m->cfg;
+    Modules &md = m->mods;
+    const auto t0 = clk::now();
+    // the head: the full logits, or the screened greedy tokens (with a full pass when the screen could not decide, or when
+    // the caller wants the logits of a forward that ran the screened head: an early forward)
     bool full = logits != nullptr || m->head_screen != 1;
-    if (!full && !block::screened_ok(md.block, n)) {
+    if ((full && !m->fw_head_full) || (!full && !block::screened_ok(md.block, n))) {
         Step k = step_begin(md.ctx);
         block::head(md.block, k, m->acts, n, true);
         step_wait(k);
@@ -558,11 +617,6 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits, int *next) 
     m->prof_fw[m->forwards < 20 ? 0 : 1] += 1;
     m->forwards++;
     m->tsum[0] += since(t0);
-    if (n >= 1 && n <= 16) {
-        double *p = m->prof[n];
-        p[0] += 1, p[1] += since(t0), p[2] += m->host_wait_s - p_hw, p[3] += m->spec_s - p_sp, p[4] += m->read_wait_s - p_rw;
-        p[5] += since(t_loop_end);
-    }
 }
 
 void rollback(stbl_model *m, int keep) {

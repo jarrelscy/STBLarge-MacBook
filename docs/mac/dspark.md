@@ -336,3 +336,60 @@ prose each further row brings its own routed experts, mostly SSD misses, so a fo
 for 1). A draft kept 60% of the time adds 0.6 tokens for 20-40 ms, against 45-47 ms a token without it. Verifying more
 lowers tok/s by 15-25%, so the rule is right to verify few on prose; the CUDA engine's 2.7-3.2 tokens a pass come with
 rows that cost it little.
+
+## Row 0's forward beside the drafter (`STBL_MAC_EARLY`, branch `decode-overlap`, 2026-12-28)
+
+The verify forward's first row is the token the drafter drafts after, known before the draft. With `STBL_MAC_EARLY=1`
+(off by default) `stbl_draft_auto` / `stbl_draft` start the forward of that token alone on a thread before the drafter
+runs, and the drafter's command buffers go to a queue of their own (the early forward's wait for the host at every layer
+would hold them on the main queue). `stbl_step_n` of the token alone (no draft verified) takes the early forward's
+result; a verify with drafts, or any other call, gives it up and computes every row as before. Rounds start one while
+the share of drafter rounds that verified the token alone (a running mean, `STBL_MAC_EARLY_MIN_P0`, 0.2) is at least that:
+on code (c-hashtable: drafts nearly every round) the early forwards only slowed the drafter.
+
+**Why the whole row rather than layers 0..k with the drafts catching up.** Nothing new to make exact: the early forward is
+`forward()` of one row as without the switch (forward_gpu + forward_end, engine/step.mm), and a verify with drafts computes
+all its rows as before, so no value depends on row counts or on splitting the rows (`tests/mac/engine/early.py` checks the
+tokens, top logits and full logits against plain steps). A forward given up has its GPU waits set past every value so
+that what was committed runs out (one layer per command buffer, `STBL_MAC_EARLY_AHEAD` = 0 layers ahead of the one its host
+serves, until it is taken); it writes garbage only into the forward's own scratch and into the caches at its position,
+which the next forward, queued behind it on the same queue, writes again before reading (attn_core.h: caches by absolute
+position, the same property the stall-time guess uses), and its pins go at once (a slot read meanwhile spoils only the
+given-up values). Calls that read or free what it writes (state save, reset, prefill, close) also wait for the GPU. Its
+row's expert reads are not lost: the verify routes row 0 the same way. Taking the given-up layers into the verify (split
+rows) would save the recompute of row 0's first ~5 layers, whose experts are then cached: about 1-1.5 ms on rounds with
+drafts, under 1% on chat, for a forward that takes rows part way through and the Engram rows / mHC state / attention calls
+split by row; not built.
+
+**Timeline** (`STBL_MAC_TIMELINE`, per pass, 90 GiB, compact experts; runs in `~/mk-runs/decode-overlap`, r6tl and r1):
+
+| | en-story base | en-story early | chat base | chat early |
+|---|---:|---:|---:|---:|
+| pass (draft entry to the next) | 52.9 ms | 48.7 | 70.6 | 64.6 |
+| drafter wall | 5.0 | 6.3 | 6.7 | 7.7 |
+| drafter GPU span | 3.5 | 5.2 | 4.4 | 6.1 |
+| verify call (after the draft) | 47.9 | 42.4 | 63.9 | 56.9 |
+| forward's first GPU work after draft entry | 5.2 | 0.14 | 7.0 | 0.15 |
+
+The early forward runs under the whole draft; the two share the GPU, so the drafter's kernels take ~1.6 ms more and its
+wall ~1.1-1.3 ms more. When given up (chat: about half its rounds) row 0 had got through 5-7 layers; the thread ends 0.5 ms
+after the abort. With the same verify counts as the base run (`STBL_DRAFT_LAZY=0 SUITE_FORCE_ND`, r4): a no-draft pass
+53.2 -> 48.8 ms on en-story, 51.7 -> 47.4 on chat; a pass with drafts about even (the drafter's +1.9 ms against row 0's
+experts already read); decode time -7.4% on en-story, -2.1% on chat.
+
+**Decode speed** (`bench_suite.py` defaults, drafter and rule on; base = 5bc3d8a with the timeline tool, alternating runs;
+tok/s): the rule sees the cheaper no-draft passes and verifies fewer drafts (en-story 1.16 -> 1.07 tokens a pass), which
+takes back about half of the per-pass saving.
+
+| sample | base | early | |
+|---|---|---|---:|
+| chat | 24.76, 24.10 | 25.12, 24.51 | +1.6% |
+| en-story | 19.44, 19.98 | 20.04, 20.34 | +2.4% |
+| c-hashtable | 32.55, 32.93 | 33.08, 33.18 | +1.2% (one round in 13 starts one) |
+| tau-airline-113 | 23.04, 22.53 | 23.12, 22.86 | +0.9% |
+
+Earlier sessions of the same comparison: chat +1.6% and +2.5% (two pairs each), en-story +2.4% (two pairs) and +3.6% (one
+pair, 8 layers ahead), tau-airline-113 +1.4% and -1.1% (before the p0 rule), c-hashtable +3.6% and -5.4% (run-to-run
+spread on c-hashtable is ±5%; before the p0 rule). Every chat and en-story pair was faster (11 of 11), by ~2-2.7% on
+average: inside the bench's ~2% spread on chat, so the switch stays off by default. Output bits are unchanged in every run
+(gen_ids and top equal to the base build's on all four samples; the drafter-off gates bfcl-multiple_0 and lbv2-66f39aa7).
