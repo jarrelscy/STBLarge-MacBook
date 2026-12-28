@@ -171,3 +171,68 @@ Serve's setup (ctx 65,536, the sessions' 2 GiB, the ANE helper, the pool's resid
 residency set kept the ANE tail's buffer after its release, so after the first long prompt the engine sat at 99.3 GiB
 under a 90 GiB cap (ane.md, "The expert cache's tail"). Fixed with it: 87.1 GiB peak on the same run, with the cache
 75.8 GiB instead of 72.3.
+
+## 9. Earlier guesses: what the logs say (branch `decode-predict`, 2026-12-28)
+
+Question: can better or earlier guesses of the routed experts (layer 0 of the next forward from the tokens; layers two
+ahead; learned maps) cut the read wait? Measured at the 90 GiB cap with compact experts, drafting on. Short answer: no
+guess source tried covers enough of the misses that are actually waited for, and guessing earlier at the same count
+trades fewer misses for slower demand reads. Nothing in the engine's behaviour changed.
+
+Tools (all off by default; no value changes): `STBL_MAC_STEP_LOG=path` (per forward its tokens; per layer that waits, the
+reads pending, the wait and the experts missing at lookup), `STBL_MAC_DUMP_MIN=1` (with `STBL_MAC_DUMP`: only each layer's
+FFN input and routing), and `stbl/mac/experts/tools/guess_study.py` (the analyses below). Logs in
+`~/mk-runs/decode-predict/log1`, dumps (3,957 positions, drafting off) in `~/mk-runs/decode-predict/dump`.
+
+**Where the wait is** (`guess_study.py stalls`, full decodes; read wait as a share of decode time: chat 22%, en-story
+19%, py-lru 39%, lbv2-66f39aa7 43%, tau-airline-113 48%):
+
+- Layer 0 has 5-8% of the read wait (1-3.5% of decode time), layers 1-3 9-10%, layers 4-39 82-85%.
+- A layer's wait grows by about 1.2 ms for each further read pending (1: 0.25-0.46 ms, since most are guessed and part
+  read; 2: 0.9-1.5; 4: 3.4-3.8; 6: 6.0-6.3): within a layer the reads run at the SSD's full rate, so a layer with
+  several misses is bandwidth-bound in its own window, and only reads started earlier (during earlier layers) help.
+- On the code and agent samples most of the wait is in verify forwards of 3-6 positions (py-lru 59% in forwards of 6).
+
+**Layer 0 of the next forward from the tokens** (`guess_study.py first-layers` / `oracle`). Share of layer 0's waited
+misses each guess would cover (precision: share of the guessed experts that layer 0 routed to):
+
+| guess | chat | en-story | py-lru | tau-airline-113 | lbv2-66f39aa7 |
+|---|---:|---:|---:|---:|---:|
+| the previous forward's layer 0 experts | 0% | 0% | 0% | 0.1% | 0% |
+| token -> experts at its last sighting in this run, position 0 only | 2.0% | 5.7% | 4.7% | 9.5% | 2.7% |
+| the same, all positions (drafts too) | 5.6% | 7.3% | 19.2% | 37.8% | 13.6% |
+| a table from the other 4 samples' logs, all positions | 16.8% | 16.1% | 18.7% | 21.8% | 20.2% |
+| both | 20.4% | 19.6% | 30.5% | 43.8% | 27.8% |
+| the whole run's own table (leave this sighting out), all positions | 25.6% | 20.7% | 41.5% | 49.3% | 37.7% |
+
+Layer 0's routing is mostly the token's (precision 63-75% for a token seen before), but the misses are, nearly by
+definition, the experts of tokens not seen lately: a token seen recently has its experts in the cache. Position 0 (the
+one token known a whole draft before the forward) covers 2-13%; the drafted positions are known only when the forward
+starts (lead: the embedding and layer 0's attention, well under a read). Even a perfect guess of layer 0 would save at
+most its 1-3.5% of decode time, so this is under the bench's 2% spread at any realistic cover. Not built.
+
+**Learned maps and two-ahead guesses** (`guess_study.py fit`, the dumps; train 3,534 positions from 7 samples, test
+zh-essay's 423). Mean recall of the 6 routed experts by the top k guesses per position:
+
+| guess of layer l + d from layer l's FFN input | k = 3 | 4 | 5 | 6 | 8 |
+|---|---:|---:|---:|---:|---:|
+| d = 1, layer l + 1's router (the engine's guess, top 5) | 46.0 | 58.6 | 68.8 | 76.5 | 84.2 |
+| d = 1, a fitted 384 x 5120 map (ridge towards the router, lam 1) | 47.4 | 60.7 | 71.6 | 79.3 | 86.3 |
+| d = 2, layer l + 2's router (`STBL_MAC_LOOKAHEAD=2`'s guess) | 44.2 | | 64.3 | 70.9 | 78.7 |
+| d = 2, fitted (1,921 train positions) | 45.3 | | 66.3 | 72.9 | 80.0 |
+
+A fitted map adds 2-3 points of recall (less with less regularisation: it overfits); guess-count changes of that size
+were already neutral on the bench (fair-pf4: within 1%). The two-ahead router guess is only 4.5 points worse than the
+one-ahead one, so guessing two ahead instead of one (twice the lead, same count) was screened (`--tokens 512`, one run
+each, `~/mk-runs/decode-predict/scr1`):
+
+| setting | chat | en-story | py-lru | tau-airline-113 |
+|---|---:|---:|---:|---:|
+| default (one ahead, top 5) | 23.93 | 19.00 | 24.89 | 21.69 |
+| `STBL_PREFETCH=0 STBL_MAC_LOOKAHEAD=2 STBL_MAC_AHEAD_TOP=5` (two ahead only) | 23.93 | 19.01 | 19.35 | 20.79 |
+| the same with top 6 | 21.40 | 17.61 | 23.90 | 19.98 |
+
+Two ahead: misses per token fell 5-13% (chat 15.4 -> 13.5) and guesses landed in time three times as often (routed and
+landed: chat 429 -> 1,235), but the read wait per token rose (chat 9.0 -> 9.7 ms, en-story 10.6 -> 11.5) with 17-22%
+more bytes read: the wrong early guesses slow the demand reads more than the right ones save. As with `STBL_PREFETCH=7`
+and lookahead added on top (fair-la2), the guesses are limited by what the wrong ones cost the SSD, not by their lead.

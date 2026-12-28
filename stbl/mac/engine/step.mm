@@ -244,6 +244,16 @@ struct Forward {
 
 int argmax(const float *row, int v) { return (int)(std::max_element(row, row + v) - row); }
 
+// STBL_MAC_STEP_LOG=path (offline study of guesses): per forward "F <pos0> <n> <tokens>", then per layer with reads to wait
+// for "L <layer> <pending> <waited us> <the experts missing at lookup>".
+FILE *step_log() {
+    static FILE *f = [] {
+        const char *p = getenv("STBL_MAC_STEP_LOG");
+        return p && *p ? fopen(p, "w") : (FILE *)nullptr;
+    }();
+    return f;
+}
+
 }  // namespace
 
 // STBL_MAC_DUMP=DIR (a debugging aid): the forward stage by stage, each stage's command buffer waited for, its output
@@ -251,6 +261,9 @@ int argmax(const float *row, int v) { return (int)(std::max_element(row, row + v
 // tests/mac/engine/golden_stages.py finds the first stage that differs. The routing is served synchronously.
 namespace {
 void dump_buf(const std::string &dir, int pos0, const std::string &key, id<MTLBuffer> b, size_t bytes, bool ints = false) {
+    // STBL_MAC_DUMP_MIN=1: only each layer's FFN input and routing (offline study of guesses)
+    static const bool min_only = getenv("STBL_MAC_DUMP_MIN") && atoi(getenv("STBL_MAC_DUMP_MIN"));
+    if (min_only && key.find("ffn.x_in") == std::string::npos && key.find("gate.indices") == std::string::npos) return;
     const std::string path = dir + "/" + std::to_string(pos0) + "." + key + (ints ? ".i32" : ".f32");
     if (FILE *f = fopen(path.c_str(), "wb")) {
         fwrite(buf_ptr(b), 1, bytes, f);
@@ -343,8 +356,8 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits, int *next) 
         forward_dump(m, dd, tokens, n);
         const float *lg = buf_as<const float>(m->acts.logits);
         if (logits) memcpy(logits, lg, sizeof(float) * (size_t)n * c.vocab);
-        for (int j = 0; j < n; j++) next[j] = argmax(lg + (size_t)j * c.vocab, c.vocab);
-        m->top1_n = -1;
+        for (int j = 0; j < n; j++) next[j] = argmax(lg + (size_t)j * c.vocab, c.vocab), m->top1[j] = lg[(size_t)j * c.vocab + next[j]];
+        m->top1_n = n;  // as a screened head leaves it (bench_suite reads stbl_top1)
         if (md.dspark) dspark::forwarded(md.dspark, m->pos, n);
         m->pos += n;
         return;
@@ -362,6 +375,11 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits, int *next) 
     m->p_next += (uint64_t)c.layers + 1;
     m->batch_pos0 = m->pos, m->batch_n = n;
     memcpy(buf_ptr(m->acts.tokens), tokens, sizeof(int) * n);
+    if (FILE *sl = step_log()) {
+        fprintf(sl, "F %d %d", m->pos, n);
+        for (int j = 0; j < n; j++) fprintf(sl, " %d", tokens[j]);
+        fputc('\n', sl);
+    }
     const bool has_engram = !c.engram_layers.empty();
     if (has_engram) {  // its row reads start before anything is encoded, ahead of the expert reads (experts::hold)
         experts::hold(md.experts, true);
@@ -460,6 +478,14 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits, int *next) 
                 uint64_t *w = &m->rwait[(size_t)il * 4];  // stbl_read_wait: waits, stalls (> 50 us), their nanoseconds
                 w[0]++, w[2] += (uint64_t)(waited * 1e9);
                 if (waited > 50e-6) w[1]++, w[3] += (uint64_t)(waited * 1e9);
+                if (FILE *sl = step_log()) {
+                    const int *ids = buf_as<const int>(m->routes[il].ids), *hit = buf_as<const int>(m->routes[il].hit);
+                    fprintf(sl, "L %d %d %.0f", il, misses, waited * 1e6);
+                    for (int j = 0; j < n; j++)
+                        for (int k2 = 0; k2 < c.topk; k2++)
+                            if (!hit[j * kMaxTopk + k2]) fprintf(sl, " %d", ids[j * kMaxTopk + k2]);
+                    fputc('\n', sl);
+                }
             }
             if (!f.stub.empty()) {  // the layer the partial forward reached: what its routing asked for
                 const int *ids = buf_as<const int>(m->routes[il].ids), *hit = buf_as<const int>(m->routes[il].hit);

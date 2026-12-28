@@ -389,7 +389,7 @@ routed or not, and what of each was read when its layer resolved; and per index 
 `STBL_VISION` (unset: the vision tower loaded on the first image; 1: at `stbl_open`; 0: off, its memory back to the
 expert cache), `STBL_VISION_VERBOSE` (1: one line per encoded image with its time),
 `STBL_MAC_GUESS_LOG` (a path: every guess list, "<forward> <group> <source> <ids>", source 1 the router guess, 2 the
-stall-time guess; read with `STBL_MAC_ROUTE_LOG` for offline study), `STBL_PLD` (prompt lookup drafting in
+stall-time guess; read with `STBL_MAC_ROUTE_LOG` for offline study), `STBL_MAC_STEP_LOG` (a path: per forward "F <pos0> <n> <tokens>", per layer that waits for reads "L <layer> <pending> <waited us> <experts missing at lookup>"; `STBL_MAC_DUMP_MIN=1` keeps `STBL_MAC_DUMP` to each layer's FFN input and routing; both for stbl/mac/experts/tools/guess_study.py, docs/mac/decode-small.md section 8), `STBL_PLD` (prompt lookup drafting in
 `stbl_draft_auto`, 1; 0 off; docs/mac/dspark.md), `STBL_PLD_MIN_MATCH` (the shortest match copied, 6; 4 to 64),
 `STBL_PLD_MARGIN` (the copy's expected rate is scaled by this before it is compared with DSpark's, 1.0),
 `STBL_MAC_ROUTED_CONC` (1: the shared expert and the cached routed experts of a layer in one concurrent encoder, the
