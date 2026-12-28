@@ -58,6 +58,21 @@ struct OverlapProf {
 };
 OverlapProf g_oprof;
 
+// STBL_MAC_PROF_MISS=1 (profiling, with the cache's half in experts/cache.mm): for each layer with one miss, the host's
+// path: R(il) seen -> resolve done, -> S(il) set; and the last landing -> S(il) set. Printed at exit.
+struct MissProf {
+    bool on = getenv("STBL_MAC_PROF_MISS") && atoi(getenv("STBL_MAC_PROF_MISS"));
+    uint64_t n = 0, nspec = 0;
+    double resolve_s = 0, r2s_s = 0, land2s_s = 0, r2s_spec_s = 0;
+    ~MissProf() {
+        if (!on || !n) return;
+        fprintf(stderr, "miss prof host: %llu one-miss layers: R seen -> resolved %.3f ms, -> S set %.3f ms (%llu with a committed guess: %.3f ms); landing -> S set %.3f ms\n",
+                (unsigned long long)n, resolve_s * 1e3 / n, r2s_s * 1e3 / n, (unsigned long long)nspec,
+                r2s_spec_s * 1e3 / std::max<uint64_t>(nspec, 1), land2s_s * 1e3 / n);
+    }
+};
+MissProf g_mprof;
+
 struct Forward {
     stbl_model *m;
     int n, pos0;
@@ -369,7 +384,9 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits, int *next) 
                 throw std::runtime_error("layer " + std::to_string(il) + ": the GPU did not reach its routing (timeout)");
             m->host_wait_s += since(tw);
             m->layer_waits++;
+            const auto t_rseen = clk::now();
             const int misses = experts::resolve(md.experts, n, m->routes[il]);
+            const double t_resolved = since(t_rseen);
             if (il < 64 && misses > 0) m->prof_layer[il][m->forwards < 20 ? 0 : 1] += misses;
             double waited = 0;
             // the stall-time guess of layer il + 1, beside this layer's reads (they were started by resolve). Lazy
@@ -453,6 +470,13 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits, int *next) 
                 f.trace = t + b;
             }
             ev::set(m->ev, f.S(il));
+            if (g_mprof.on && misses == 1) {
+                const double land = experts::last_land(md.experts);
+                const double now = std::chrono::duration<double>(clk::now().time_since_epoch()).count();
+                const double r2s = since(t_rseen);
+                g_mprof.n++, g_mprof.resolve_s += t_resolved, g_mprof.r2s_s += r2s, g_mprof.land2s_s += now - land;
+                if (spec_go) g_mprof.nspec++, g_mprof.r2s_spec_s += r2s;
+            }
             if (il > 0) experts::release(md.experts, il - 1);  // the GPU is past layer il - 1's experts (R(il) came after them)
             // keep two command buffers ahead of the layer the host serves
             if ((il + 1) % f.chunk == 0) {

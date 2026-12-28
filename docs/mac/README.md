@@ -250,8 +250,10 @@ Several module tests also check the kernels on the checkpoint's own tensors, rea
 
 ## Known limits
 
-1. A lone expert miss takes about 1.9 ms to read, more than one layer's compute. Answers with few accepted drafts
-   (chat, stories) read only 7 to 8 GB/s of the SSD's 13.7, waiting on misses one layer at a time.
+1. A lone expert miss takes about 1.65 ms to read (the SSD's own time for one 17.3 MiB slot; splitting it over several
+   readers does not shorten it, docs/mac/experts.md section 2), more than one layer's compute. Answers with few accepted
+   drafts (chat, stories) read only 7 to 8 GB/s of the SSD's 13.7, waiting on misses one layer at a time; only earlier
+   reads (better guesses) can hide more of it, since the rest of a stalled layer depends on the read ([engine.md](engine.md)).
 2. The stall-time guess is committed only if the layer's reads are still going when the GPU reaches it
    (`STBL_MAC_SPEC_LAZY`, [engine.md](engine.md)); what still holds layers is 0.25 to 0.5 s per 512 tokens.
 3. Prefill of short prompts (under about 1,000 tokens) still waits on SSD reads.

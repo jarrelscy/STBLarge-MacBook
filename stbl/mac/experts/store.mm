@@ -283,6 +283,8 @@ int landed(const Store* x, int group, const int32_t* ids, int n, uint8_t* out) {
   return x ? x->cache->landed(group, ids, n, out) : 0;
 }
 
+double last_land(const Store* x) { return x ? x->cache->last_land() : 0; }
+
 int pending(Store* x, int group) {
   const Lease& l = x->leases[group];
   return l.valid() ? x->cache->pending(l) : 0;

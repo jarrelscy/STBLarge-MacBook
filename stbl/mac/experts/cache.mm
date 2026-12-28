@@ -75,6 +75,8 @@ std::unique_ptr<ExpertCache> ExpertCache::create(const CacheConfig& cfg, const E
   }
   std::unique_ptr<ExpertCache> c(new ExpertCache(cfg, src));
   c->gstats_on_ = getenv("STBL_MAC_GUESS_STATS") && atoi(getenv("STBL_MAC_GUESS_STATS"));
+  c->pmiss_on_ = getenv("STBL_MAC_PROF_MISS") && atoi(getenv("STBL_MAC_PROF_MISS"));
+  if (c->pmiss_on_) c->gstats_on_ = true;
   c->slots_per_buf_ = (uint32_t)std::min<uint64_t>(cfg.slots, cfg.max_buffer_bytes / cfg.slot_bytes);
   id<MTLDevice> dev = nil;
   if (cfg.allocate_metal) {
@@ -142,6 +144,10 @@ std::unique_ptr<ExpertCache> ExpertCache::create(const CacheConfig& cfg, const E
 }
 
 ExpertCache::~ExpertCache() {
+  if (pmiss_on_ && pm_n_)
+    fprintf(stderr, "miss prof: %llu lone demand reads: queue->claim %.3f ms, ->pread done %.3f ms, ->landed %.3f ms; %llu blocked waits: landing->waiter %.3f ms\n",
+            (unsigned long long)pm_n_, pm_claim_ * 1e3 / pm_n_, pm_read_ * 1e3 / pm_n_, pm_land_ * 1e3 / pm_n_,
+            (unsigned long long)pm_wn_, pm_wake_ * 1e3 / std::max<uint64_t>(pm_wn_, 1));
   if (gstats_on_) {
     const char* nm[4] = {"demand", "router guess", "stall-time guess", "lookahead"};
     for (int i = 1; i < 4; ++i) {
@@ -394,6 +400,11 @@ void ExpertCache::finish_slot_locked(int s) {
     }
   } else {
     x.st = St::Ready;
+    if (pmiss_on_ && x.lat_bin == 0 && x.t_claim >= x.t_demand) {  // started as a demand read, not promoted mid-read
+      const double t = now_s();
+      pm_n_++, pm_claim_ += x.t_claim - x.t_demand, pm_read_ += x.t_read - x.t_demand, pm_land_ += t - x.t_demand;
+    }
+    if (pmiss_on_) last_land_ = now_s();
     if (x.lat_bin >= 0) {
       lat_n_[x.lat_bin / 3][x.lat_bin % 3]++, lat_s_[x.lat_bin / 3][x.lat_bin % 3] += now_s() - x.t_demand;
       x.lat_bin = -1;
@@ -419,6 +430,7 @@ void ExpertCache::reader_main() {
     if (x.gen != j.gen || x.st != St::Reading || x.pieces[j.piece].claimed) continue;
     x.pieces[j.piece].claimed = 1;
     Extent e = x.pieces[j.piece].e;
+    if (pmiss_on_ && x.claimed_bytes == 0) x.t_claim = now_s();
     x.claimed_bytes += e.len;
     const uint64_t need = x.pieces[j.piece].need;
     uint8_t* dst = slot_data(j.slot) + e.dst;
@@ -435,6 +447,7 @@ void ExpertCache::reader_main() {
       got += r;
     }
     lk.lock();
+    if (pmiss_on_) x.t_read = now_s();
     if (ok && !x.guess && fault::hit(fault::kExpertRead)) ok = false;  // stbl_mac_fault (tests): a read someone pinned
     if (--inflight_ < cfg_.hold_inflight && hold_) cv_readers_.notify_one();
     if (is_guess && guess_inflight_-- == cfg_.guess_readers && !guess_q_.empty()) cv_readers_.notify_one();
@@ -654,6 +667,7 @@ bool ExpertCache::wait_for(const Lease& l, uint64_t timeout_ns, std::string* err
   if (blocked) {
     ++st_.waits_blocked;
     st_.wait_seconds += now_s() - t0;
+    if (pmiss_on_ && ok) pm_wn_++, pm_wake_ += now_s() - last_land_;
   }
   if (!ok && err->empty()) *err = "an expert read failed";
   return ok;

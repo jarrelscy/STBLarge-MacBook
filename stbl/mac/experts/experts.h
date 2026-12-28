@@ -57,6 +57,8 @@ int resolve(Store *x, int n, const Route &r);
 bool wait(Store *x, int group, uint64_t timeout_ns, std::string &err, const std::atomic<int64_t> *stop = nullptr);
 // The group's distinct experts still being read (0: wait would not block).
 int pending(Store *x, int group);
+// STBL_MAC_PROF_MISS: steady_clock seconds of the last slot landing (0 when not profiling)
+double last_land(const Store *x);
 // out[i] = 1 when expert ids[i] of group is cached and its read has landed (the prompt pass computes those first)
 int landed(const Store *x, int group, const int32_t *ids, int n, uint8_t *out);
 // The GPU is past the group's experts: its pins go.

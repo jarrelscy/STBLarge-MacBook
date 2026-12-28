@@ -383,7 +383,7 @@ per position, 5; 0 none), `STBL_MEM_CAP_GIB` (90), `STBL_CACHE_HEADROOM_GIB`, `S
 sleeping, 200), `STBL_MAC_STUBS` (open a build with stub modules), `STBL_MAC_SPEC` (the stall-time guess's experts per
 position, 6; 0 off), `STBL_MAC_SPEC_LAZY` (1: the guess is committed only if the layer's reads are still going when the
 GPU reaches it, else dropped; see below), `STBL_MAC_PROF_OVERLAP` (1: a profile of the stalled layers' reads and
-guesses, printed at exit; it polls, so it slows the run), `STBL_MAC_GUESS_STATS` (1: per guess source, at exit: guesses
+guesses, printed at exit; it polls, so it slows the run), `STBL_MAC_PROF_MISS` (1: the lone misses' read times in the cache and the host's path of each one-miss layer, printed at exit; also turns on `STBL_MAC_GUESS_STATS`), `STBL_MAC_GUESS_STATS` (1: per guess source, at exit: guesses
 routed or not, and what of each was read when its layer resolved; and per index in the guess list),
 `STBL_VISION` (unset: the vision tower loaded on the first image; 1: at `stbl_open`; 0: off, its memory back to the
 expert cache), `STBL_VISION_VERBOSE` (1: one line per encoded image with its time),
@@ -407,6 +407,23 @@ per 512 tokens, the cases where the reads land while the guess runs; letting tho
 attention on scratch rows of its own. Computing each missing expert as its read lands would save one expert's compute
 (about 36 us at one position) per extra miss: chat has 4,750 extra misses per 512 tokens, about 0.17 s, less than the
 extra event waits and dispatches every layer would carry. Neither changes a value (the guess only chooses reads).
+
+**Where a stalled layer's time goes, and an earlier S(il)** (`STBL_MAC_PROF_MISS=1`, printed at exit; 2026-12-28, 90 GiB
+cap, compact experts, drafting on). Layers with one miss: R(il) seen to `resolve` done 0.025 ms; the read itself
+1.63 to 1.69 ms when nothing else is in flight (the bare SSD's time for one slot, docs/mac/experts.md section 2: splitting
+it, or spinning reader threads, does not shorten it); the last landing to S(il) 0.044 ms (en-story) and 0.114 ms
+(chat), where the committed stall-time guess was still running when the read landed. The GPU's window between R(il) and
+S(il) holds only the shared expert and the cached experts (already one concurrent encoder) and the guess on the second
+queue; the layer's remaining work (the missing experts, the combine, then layer il + 1) all depends on the read.
+
+Tried: setting S(il) as soon as the reads land, the guess still running, with the forward waiting on a second event
+for the guess's end after layer il's combine (the guess writes layer il + 1's attention rows; the miss pass and the
+combine touch nothing the guess reads). Landing to S(il) fell to 0.007 ms and the tokens stayed bit for bit, but it
+was slower: c-hashtable 30.09 / 30.06 against 31.05 / 31.12 tok/s (ABBA, 512 tokens), en-story (forwards of up to 2
+positions only) 18.84 / 18.90 / 18.91 against 19.15 / 19.17 / 19.20, chat flat (23.86 / 23.86 / 24.21 against
+24.03 / 24.33 / 22.48). The read wait per token rose more than the GPU's wait fell (en-story 10.9 to 17.8 ms, stalls
+9.9 to 12.0 per token; c-hashtable misses 17.5 to 18.5 per token): with the forward going on at once, layer il + 1's
+router comes before the guess's prefetched reads have landed. Not kept.
 
 ## 8. State
 
