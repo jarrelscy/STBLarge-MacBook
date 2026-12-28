@@ -1152,6 +1152,18 @@ RuleSwitches &Drafter::switches() { return p_->sw; }
 const DraftTiming &Drafter::timing() const { return p_->tm; }
 int Drafter::pos() const { return p_->pos; }
 size_t Drafter::resident_bytes() const { return p_->resident; }
+size_t Drafter::share_head8(id<MTLBuffer> q, id<MTLBuffer> s) {
+    Impl &I = *p_;
+    Lin &h = I.head8;
+    if (!h.w || !h.s || !q || !s || h.type != 2) return 0;
+    const size_t wb = (size_t)h.R * h.K, sb = (size_t)(h.R / 32) * (h.K / 32);
+    if (q.length < wb || s.length < sb || h.w.length < wb || h.s.length < sb) return 0;
+    if (memcmp(q.contents, h.w.contents, wb) || memcmp(s.contents, h.s.contents, sb)) return 0;
+    const size_t freed = std::max<size_t>(wb, 16) + std::max<size_t>(sb, 16);
+    h.w = q, h.s = s;
+    I.resident -= std::min(I.resident, freed);
+    return freed;
+}
 bool Drafter::streams() const { return p_->stream; }
 void Drafter::set_server(ExpertServer *s) { p_->server = s; }
 void Drafter::set_embed_rows(EmbedRows f) { p_->embed_rows = std::move(f); }

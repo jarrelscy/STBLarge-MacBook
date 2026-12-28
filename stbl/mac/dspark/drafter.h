@@ -167,6 +167,12 @@ class Drafter {
     Tensor tensor(const std::string &name) const;  // names as the checkpoint's under mtp.<b>. / embed / head8
     size_t resident_bytes() const;
     bool shares_embedding() const;
+#ifdef __OBJC__
+    // The FP8 draft head from the given buffers (codes [vocab][dim], tile scales [vocab / 32][dim / 32]: the block module's
+    // head screen copy) instead of its own, when they hold the same bytes as its own (checked here; only then): returns the
+    // bytes its own copy took (now freed), 0 when it keeps it.
+    size_t share_head8(id<MTLBuffer> q, id<MTLBuffer> s);
+#endif
     uint64_t expert_slot_bytes() const;
     struct ExpertOffsets {
         uint64_t w1, w1s, w3, w3s, w2, w2s, bytes;  // byte offsets of a slot's codes and scales (the checkpoint's order)

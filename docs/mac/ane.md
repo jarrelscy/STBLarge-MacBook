@@ -253,6 +253,13 @@ command buffers (retained references, autoreleased on Python's thread, which has
 engine's footprint falls from 86.6 to 71.7 GiB while the helper runs. Marking the buffer purgeable-empty instead freed
 nothing (`tests/mac/ane/test_purge.mm`: footprint and wired unchanged, contents kept); releasing a buffer frees it.
 
+A third holder came with serve's `STBL_MAC_POOL_RESIDENT_MS=100` (decode-small.md, section 5): the pool's residency set,
+which keeps every allocation added to it. The shed then freed nothing (3 references; footprint 83.5 -> 83.5 GiB), and
+the tail came back in a new buffer while the old one stayed: 99.3 GiB after the first ANE prompt at the 90 GiB cap
+(serve-like bench run, ctx 65,536, 15,834-token prompt). Since 2026-12-28 the store owns the set's membership
+(`experts::keep_resident`): the tail's buffer leaves the set before the release and the new one joins it after. The
+same run: 86.4 -> 72.5 GiB while the helper runs, 87.1 GiB after (peak 87.1).
+
 **Exactness.** Default path (`STBL_MAC_ANE` unset), after all of round 3: bfcl-multiple_0 (`SUITE_NOSPEC=1`) and
 lbv2-66f39aa7 (64 tokens) gen_ids and top equal to the references (`~/mk-runs/gate-pk/B`, `~/mk-runs/long-check2/pass`).
 ANE on with a short prompt (bfcl-multiple_0, 685 tokens: the helper never starts) gives the default path's gen_ids and

@@ -149,7 +149,7 @@ class ExpertCache {
   // Takes m contiguous slots out of the cache for the caller's own use (their experts dropped) until give_back: slots
   // neither pinned nor being read, the highest such run within one buffer. Returns the first slot, or -1 when there is no
   // such run.
-  int borrow(int m);
+  int borrow(int m, int below = -1);  // below >= 0: slots under that one only (the tail's slots, past tail0, stay out)
   void give_back(int s0, int m);
   // CacheConfig::tail_slots: on, takes the tail's slots out of the cache (their experts dropped; waits for reads into
   // them to land) and marks its buffer purgeable-empty, so that its memory goes back to the system; off, takes the memory

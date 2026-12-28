@@ -39,6 +39,7 @@ using namespace stbl::mac;
 namespace stbl::mac::block {
 id<MTLBuffer> embed_buffer(const Block *) { return nil; }
 id<MTLBuffer> embed_rows(Block *, const int *, int, size_t *) { return nil; }
+bool screen_copy(const Block *, id<MTLBuffer> *, id<MTLBuffer> *) { return false; }
 }  // namespace stbl::mac::block
 
 static int g_fail = 0;

@@ -202,8 +202,9 @@ The user's decision: the engine's whole footprint is capped at **90 GiB by defau
 
 ```
 fixed   = block + attn weights + attn caches(ctx) + Engram (weights, row cache) + drafter + activations
-        + the vision tower's weights (0.90 GiB, whether loaded yet or not; STBL_VISION=0: none)
-head    = STBL_CACHE_HEADROOM_GIB (default 4 GiB + 4 KiB x ctx, as on CUDA; run.py --reserve adds to it)
+        (the vision tower's 0.90 GiB not: it takes cache slots when it loads, experts::borrow_keep;
+         STBL_VISION_BORROW=0: counted here from the start)
+head    = STBL_CACHE_HEADROOM_GIB (default 2 GiB + 4 KiB x ctx, kMacHeadroomGiB; run.py --reserve adds to it)
         + STBL_CACHE_RESERVE_GIB  (serve's sessions; stblarge run's chat sets 2)
 cache   = min(STBL_MEM_CAP_GIB (default 90) - fixed - head,
               GPU working set (recommendedMaxWorkingSetSize: 107.5 GiB here) - fixed - 0.5 GiB,
@@ -503,9 +504,11 @@ Encode time (M5 Max, `tests/mac/vision`, best of 3; in serve the same within 5%)
 | screenshot 1000 x 1000 | 72 x 72 | 602 | 0.44 s |
 | chart 1636 x 1578 | 90 x 93 | 962 | 0.95 s |
 
-Memory: the weights are 925.8 MiB (BF16 as stored, the norms in FP32). They count in the fixed memory from `stbl_open`
-on (section 3), so the expert cache is 0.90 GiB smaller whether or not an image comes, and loading the tower never takes
-the engine past the cap; `STBL_VISION=0` gives the slots back. The encode's scratch is transient and comes out of the
+Memory: the weights are 925.8 MiB (BF16 as stored, the norms in FP32). They go into expert cache slots taken for good
+when the tower loads (`experts::borrow_keep`, below the ANE tail; each tensor a no-copy buffer over the slots' memory),
+so the cache is 0.90 GiB larger until an image comes and loading the tower never takes the engine past the cap (same
+logits bit for bit, `STBL_VISION_BORROW=0` against 1, and the same 91.3 GB peak footprint with the cache 0.9 GiB
+larger). Before 2026-12-28 they counted in the fixed memory from `stbl_open` on (`STBL_VISION_BORROW=0` still does). The encode's scratch is transient and comes out of the
 headroom, as the prompt pass's does. Serve measured (cap 90 GiB, ctx default): footprint 83 GB before the first image,
 85 GB (peak 85) after four.
 

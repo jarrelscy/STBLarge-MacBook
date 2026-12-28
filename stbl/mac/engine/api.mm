@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 
 #include "engine/engine.h"
@@ -122,10 +123,48 @@ void warm_routed(stbl_model *m) {
     step_wait(k);
 }
 
+// The vision tower's weights in slots borrowed from the expert cache for good (STBL_VISION_BORROW=0: buffers of their own,
+// their room kept off the cache from the start): the tower loads at the first image, so until then (and in every
+// text-only run) the cache has those 0.90 GiB too. Same bytes, in other memory: same output.
+bool vis_borrow() { return env_on("STBL_VISION_BORROW", true); }
+
+vision::Vision *open_vision(stbl_model *m, std::string &e) {
+    vision::WeightAlloc wa;
+    if (vis_borrow() && m->mods.experts && m->vis_bytes) {
+        const size_t pg = page_size(), want = m->vis_bytes + 512 * pg;  // each tensor's buffer page-rounded (about 230)
+        id<MTLBuffer> pb = nil;
+        const int64_t off = experts::borrow_keep(m->mods.experts, want, &pb);
+        if (off >= 0) {
+            struct Room { id<MTLDevice> dev; uint8_t *at; size_t left; };
+            auto r = std::make_shared<Room>(Room{m->mods.ctx->dev, (uint8_t *)buf_ptr(pb) + off, want});
+            wa = [r, pg](size_t bytes) -> id<MTLBuffer> {
+                const size_t len = (std::max<size_t>(bytes, 16) + pg - 1) / pg * pg;
+                if (len > r->left || (uintptr_t)r->at % pg) return nil;
+                id<MTLBuffer> b = [r->dev newBufferWithBytesNoCopy:r->at length:len options:MTLResourceStorageModeShared deallocator:nil];
+                if (!b) return nil;
+                memset(r->at, 0, len);
+                r->at += len, r->left -= len;
+                return b;
+            };
+        } else {
+            fprintf(stderr, "stbl: memory: no free run of expert slots for the vision tower: its %.2f GiB in buffers of their own, "
+                    "past the cap\n", m->vis_bytes / kGiB);
+        }
+    }
+    return vision::open(m->mods.ctx, m->mods.ckpt, m->cfg, prefill::kernels(m->mods.prefill), e, wa);
+}
+
+// The engine's own headroom under the cap beyond what cache_bytes counts, at the least (STBL_CACHE_HEADROOM_GIB; 4 KiB per
+// position of ctx come on top): the process's host side (Python, Metal's own, malloc: 0.9 GiB measured in decode) and the
+// prompt pass's buffers outside the borrowed slots (0.2 GiB more at a 16K-token prompt), with room to spare. Was 4 GiB (the
+// CUDA engine's kTurboBaseGiB) when the prompt pass's scratch (1.5 GiB at 4,096-row passes) and Engram's staging (12 KiB a
+// position) had buffers of their own: 87.9 GiB peak footprint at a 90 GiB cap then.
+constexpr double kMacHeadroomGiB = 2.0;
+
 // The expert cache's bytes (docs/mac/engine.md, "Memory"). The engine's whole footprint stays under STBL_MEM_CAP_GIB
 // (default 90 GiB of the 128: the rest is macOS's and the apps'): the resident weights, the attention caches, the
-// activations, Engram's rows and the drafter (fixed), the engine's host headroom (STBL_CACHE_HEADROOM_GIB, default 4 GiB +
-// 4 KiB per position of ctx, which run.py's --reserve raises) and STBL_CACHE_RESERVE_GIB (the sessions' host memory) come
+// activations, Engram's rows and the drafter (fixed), the engine's host headroom (STBL_CACHE_HEADROOM_GIB, default
+// kMacHeadroomGiB + 4 KiB per position of ctx, which run.py's --reserve raises) and STBL_CACHE_RESERVE_GIB (the sessions' host memory) come
 // off it, and the cache takes the rest; never more than the GPU's working set (recommendedMaxWorkingSetSize, which
 // sysctl iogpu.wired_limit_mb raises) less the fixed part, nor STBL_CACHE_MAX_GIB. expert_slots > 0: that many slots
 // (returned negative: experts::open takes a negative size as a slot count).
@@ -133,7 +172,7 @@ int64_t cache_bytes(stbl_model *m, int ctx, int expert_slots) {
     if (expert_slots > 0) return -(int64_t)expert_slots;
     const Modules &md = m->mods;
     const double cap = env_f("STBL_MEM_CAP_GIB", 90.0) * kGiB;
-    const double head = env_f("STBL_CACHE_HEADROOM_GIB", 4.0 + ctx * 4096.0 / kGiB) * kGiB + env_f("STBL_CACHE_RESERVE_GIB", 0) * kGiB;
+    const double head = env_f("STBL_CACHE_HEADROOM_GIB", kMacHeadroomGiB + ctx * 4096.0 / kGiB) * kGiB + env_f("STBL_CACHE_RESERVE_GIB", 0) * kGiB;
     double acts = 0;
     for (id<MTLBuffer> b : {m->acts.tokens, m->acts.h, m->acts.res, m->acts.xn, m->acts.sub, m->acts.shared, m->acts.routed,
                             m->acts.logits, m->acts.top})
@@ -142,9 +181,10 @@ int64_t cache_bytes(stbl_model *m, int ctx, int expert_slots) {
         for (id<MTLBuffer> b : {r.ids, r.w, r.hit, r.slot, r.miss, r.guess}) acts += (double)b.length;
     const double fixed = (double)block::resident_bytes(md.block) + attn::resident_bytes(md.attn) + attn::cache_bytes(md.attn) +
                          (md.engram ? engram::resident_bytes(md.engram) : 0) + (md.dspark ? dspark::resident_bytes(md.dspark) : 0) + acts +
-                         (double)m->vis_bytes;  // the vision tower, loaded on the first image: its room kept from the start
-    if (m->vis_bytes) fprintf(stderr, "stbl: memory: the vision tower's %.2f GiB (loaded on the first image; STBL_VISION=0: off) "
-                              "come off the cap\n", m->vis_bytes / kGiB);
+                         (vis_borrow() ? 0.0 : (double)m->vis_bytes);  // the vision tower, loaded on the first image
+    if (m->vis_bytes) fprintf(stderr, vis_borrow() ? "stbl: memory: the vision tower's %.2f GiB (loaded on the first image; STBL_VISION=0: "
+                              "off) take expert cache slots when it loads\n" : "stbl: memory: the vision tower's %.2f GiB (loaded on the "
+                              "first image; STBL_VISION=0: off) come off the cap\n", m->vis_bytes / kGiB);
     // the ANE prefill's models (STBL_MAC_ANE=1 only): under the cap too, though outside the GPU's working set
     const double ane = prefill::ane_bytes(m->cfg.layers);
     if (ane > 0) fprintf(stderr, "stbl: memory: the ANE prefill's models %.1f GiB (STBL_MAC_ANE_GIB to override) come off the cap\n", ane / kGiB);
@@ -247,8 +287,7 @@ void load(stbl_model *m, const char *path, int ctx, int expert_slots) {
         NSError *err = nil;
         id<MTLResidencySet> rs = [md.ctx->dev newResidencySetWithDescriptor:d error:&err];
         if (!rs) throw std::runtime_error("Metal: no residency set for the expert pool");
-        for (int i = 0; i < experts::pool_buffers(md.experts); ++i) [rs addAllocation:experts::pool_buffer(md.experts, i)];
-        [rs commit];
+        experts::keep_resident(md.experts, rs, &m->keep_alive.mu);  // (the tail's buffer leaves it while shed)
         [rs requestResidency];
         m->keep_alive.start(rs, (int)ms);
     }
@@ -258,7 +297,7 @@ void load(stbl_model *m, const char *path, int ctx, int expert_slots) {
     prefill::set_cancel(md.prefill, &m->cancel);
     if (m->vis_on && !(md.prefill && prefill::has_bias_vl(md.prefill)))
         m->vis_on = false, m->vis_why = "no layer-wise prefill in this build";
-    if (m->vis_on && env_int("STBL_VISION", 0) == 1 && !(m->vision = vision::open(md.ctx, md.ckpt, m->cfg, prefill::kernels(md.prefill), e)))
+    if (m->vis_on && env_int("STBL_VISION", 0) == 1 && !(m->vision = open_vision(m, e)))
         throw std::runtime_error(e);
     const long hs = env_int("STBL_HEAD_SCREEN", -1);
     m->head_screen = block::has_screen(md.block) ? (hs < 0 ? 1 : (int)hs) : 0;
@@ -801,7 +840,7 @@ int stbl_dsv_encode(stbl_model *m, const float *patches_f32, int n_vit_h, int n_
             Step s0 = step_begin(m->mods.ctx);  // nothing of a forward in flight
             step_wait(s0);
             std::string e;
-            if (!(m->vision = vision::open(m->mods.ctx, m->mods.ckpt, m->cfg, prefill::kernels(m->mods.prefill), e)))
+            if (!(m->vision = open_vision(m, e)))
                 throw std::runtime_error(e);
         }
         vision::encode(m->vision, patches_f32, n_vit_h, n_vit_w, types, n_span, out_bf16);

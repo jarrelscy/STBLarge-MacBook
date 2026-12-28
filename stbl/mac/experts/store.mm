@@ -73,6 +73,8 @@ struct Store {
   int64_t forwards = 0;
   uint64_t slot_bytes = kSlotBytes;  // the source's: kSlotBytes, or kCsSlotBytes for a compact packed copy
   int borrow_s0 = -1, borrow_m = 0;  // borrow
+  id<MTLResidencySet> resident = nil;  // keep_resident: the pool's buffers (the tail's leaves while shed)
+  std::mutex* resident_mu = nullptr;   // held by whoever requests the set's residency
   int topk(int group) const { return group < cfg.layers ? cfg.topk : cfg.ds_topk; }
   int n_experts(int group) const { return group < cfg.layers ? cfg.experts : cfg.ds_experts; }
 };
@@ -345,8 +347,30 @@ bool shed(Store* x, bool on, std::string& err) {
   const double f0 = footprint_gib();
   bool ok;
   @autoreleasepool {
+    // the tail's buffer out of the residency set first: the set holds its allocations, so the memory would not go back
+    // (the old buffer stayed, 15.1 GiB past the cap once the tail came back in a new one)
+    id<MTLBuffer> old_tail = nil;
+    const int last = x->cache->buffer_count() - 1;
+    if (on && x->resident && x->cache->tail_slots() && !x->cache->tail_shed() && x->cache->metal_buffer(last)) {
+      old_tail = (__bridge id<MTLBuffer>)x->cache->metal_buffer(last);
+      std::unique_lock<std::mutex> g;
+      if (x->resident_mu) g = std::unique_lock<std::mutex>(*x->resident_mu);
+      [x->resident removeAllocation:old_tail];
+      [x->resident commit];
+      old_tail = nil;
+    }
     ok = x->cache->shed_tail(on, &err);
     set_reach(x);
+    if (!on && ok && x->resident && x->cache->metal_buffer(last)) {
+      id<MTLBuffer> t = (__bridge id<MTLBuffer>)x->cache->metal_buffer(last);
+      std::unique_lock<std::mutex> g;
+      if (x->resident_mu) g = std::unique_lock<std::mutex>(*x->resident_mu);
+      if (![x->resident containsAllocation:t]) {
+        [x->resident addAllocation:t];
+        [x->resident commit];
+        [x->resident requestResidency];
+      }
+    }
   }
   if (getenv("STBL_MAC_PREFILL_VERBOSE"))
     fprintf(stderr, "stbl: experts: the cache's tail (%.1f GiB) %s: footprint %.1f -> %.1f GiB\n",
@@ -354,11 +378,31 @@ bool shed(Store* x, bool on, std::string& err) {
   return ok;
 }
 
+void keep_resident(Store* x, id<MTLResidencySet> rs, std::mutex* mu) {
+  if (!x || !rs) return;
+  for (int i = 0; i < x->cache->buffer_count(); ++i)
+    if (x->cache->metal_buffer(i)) [rs addAllocation:(__bridge id<MTLBuffer>)x->cache->metal_buffer(i)];
+  [rs commit];
+  x->resident = rs, x->resident_mu = mu;
+}
+
 bool shed_on(const Store* x) { return x && x->cache->tail_shed(); }
 
 int64_t tail_bytes(const Store* x) { return x ? (int64_t)x->cache->tail_slots() * (int64_t)x->slot_bytes : 0; }
 
 std::string debug_state(const Store* x) { return x ? x->cache->debug_state() : std::string(); }
+
+int64_t borrow_keep(Store* x, size_t bytes, id<MTLBuffer>* buf) {
+  if (!x || !bytes) return -1;
+  const int m = (int)((bytes + x->slot_bytes - 1) / x->slot_bytes);
+  // below the tail (shed hands the tail's buffer back; a borrowed slot there would stop it)
+  const int below = x->cache->tail_slots() ? (int)x->cache->config().slots - (int)x->cache->tail_slots() : -1;
+  const int s0 = x->cache->borrow(m, below);
+  if (s0 < 0) return -1;
+  const SlotRef r = x->cache->slot_ref(s0);
+  *buf = (__bridge id<MTLBuffer>)x->cache->metal_buffer((int)r.buffer);
+  return (int64_t)r.offset;
+}
 
 void give_back(Store* x) {
   if (!x || x->borrow_s0 < 0) return;

@@ -40,6 +40,7 @@ MAC_MODELS = ("deepseek_v41",)  # the models the Mac engine runs (= the Metal ro
 # core/engine_types.h) and less --reserve GiB more. Same output either way. --mode is the older form: turbo = --reserve 0;
 # agent (15 GiB left free in all, serve.py's default) = --reserve 11 GiB less 4 KiB per position of ctx (agent_reserve).
 TURBO_BASE_GIB, HOST_PER_POS = 4.0, 4096  # = kTurboBaseGiB, kHostPerPos
+MAC_BASE_GIB = 2.0  # the Metal engine's (stbl/mac/engine/api.mm kMacHeadroomGiB)
 
 
 def use_model(path, lib=None):
@@ -150,7 +151,7 @@ class Tok:
 
 def own_headroom(ctx):
     """The engine's default headroom at ctx, in GiB, as core/engine_load.cu computes it."""
-    return TURBO_BASE_GIB + ctx * HOST_PER_POS / 2**30
+    return (MAC_BASE_GIB if MAC else TURBO_BASE_GIB) + ctx * HOST_PER_POS / 2**30
 
 
 def agent_reserve(ctx):

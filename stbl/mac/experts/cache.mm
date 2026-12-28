@@ -800,11 +800,12 @@ int ExpertCache::next_unused_locked() {
   return next_unused_ < cfg_.slots ? (int)next_unused_++ : -1;
 }
 
-int ExpertCache::borrow(int m) {
+int ExpertCache::borrow(int m, int below) {
   std::lock_guard<std::mutex> g(mu_);
-  if (m <= 0 || m > (int)cfg_.slots) return -1;
+  const int top = below >= 0 ? std::min(below, (int)cfg_.slots) : (int)cfg_.slots;
+  if (m <= 0 || m > top) return -1;
   if (borrowed_.empty()) borrowed_.assign(cfg_.slots, 0);
-  for (int s0 = (int)cfg_.slots - m; s0 >= 0; --s0) {
+  for (int s0 = top - m; s0 >= 0; --s0) {
     int bad = -1;
     if (buf_of(s0) != buf_of(s0 + m - 1)) {  // across two buffers
       s0 = (int)bufs_[buf_of(s0 + m - 1)].s0 - m + 1;

@@ -149,6 +149,15 @@ Dspark *load(const Modules &m, std::string &err) {
                 block::Block *bk = m.block;
                 x->d->set_embed_rows([bk](const int *t, int n, size_t *off) { return block::embed_rows(bk, t, n, off); });
             }
+            // the FP8 draft head: the block's head screen copy when it is the same bytes (0.49 GiB less fixed, that
+            // much more expert cache; DSPARK_OWN_HEAD=1: its own copy)
+            id<MTLBuffer> hq = nil, hs = nil;
+            const char *oh = getenv("DSPARK_OWN_HEAD");
+            if (m.block && !(oh && atoi(oh)) && block::screen_copy(m.block, &hq, &hs)) {
+                const size_t freed = x->d->share_head8(hq, hs);
+                if (getenv("STBL_MAC_PROFILE"))
+                    fprintf(stderr, "stbl: memory: drafter's FP8 head %s\n", freed ? "shared with the block's head screen" : "its own (differs)");
+            }
         }
         // the rule's switches as the CUDA engine reads them (core/engine_load.cu): STBL_CONF_MARGIN (1), STBL_CONF_DYN_VER (1;
         // STBL_CONF_PRICE its older name)

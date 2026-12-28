@@ -47,6 +47,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 
@@ -390,13 +391,14 @@ struct Bufs {
 
 // H (the residual streams), PRE (hc_pre's mix) and PICKS (the last index source's picks) carry state from one layer to
 // the next, so they hold all N positions of the run; the rest is one pass's scratch.
-Bufs make_bufs(Prefill *p, int P, int N, int qcap, bool engram, id<MTLBuffer> hbuf, size_t hoff) {
+// alloc(bytes): a zeroed buffer of at least that many bytes (ctx_alloc, or a piece of the borrowed slots: run's Arena).
+Bufs make_bufs(Prefill *p, int P, int N, int qcap, bool engram, id<MTLBuffer> hbuf, size_t hoff,
+               const std::function<id<MTLBuffer>(size_t)> &alloc) {
     const ModelCfg &c = p->cfg;
-    Ctx *x = p->c;
     const size_t D = c.dim, H = (size_t)c.hc * D, I = c.inter, K = c.topk;
     Bufs b;
     b.P = P;
-    auto A = [&](size_t bytes) { return ctx_alloc(x, std::max<size_t>(bytes, 16)); };
+    auto A = [&](size_t bytes) { return alloc(std::max<size_t>(bytes, 16)); };
     if (hbuf)
         b.H = hbuf, b.Hoff = hoff;
     else
@@ -424,6 +426,27 @@ Bufs make_bufs(Prefill *p, int P, int N, int qcap, bool engram, id<MTLBuffer> hb
     }
     return b;
 }
+
+// The prompt pass's scratch (make_bufs' buffers and the embedding rows) in the slots borrowed from the expert cache for
+// H, after H (STBL_MAC_PREFILL_BORROW_SCRATCH=0: buffers of their own, as before): the pass then takes no memory beyond
+// what the cache was sized for, so the engine's headroom need not hold it (1.5 GiB at 4,096-row passes). Each piece is a
+// buffer over the slots' memory (no copy), page-aligned and zeroed as a new buffer is.
+struct Arena {
+    id<MTLDevice> dev = nil;
+    uint8_t *base = nullptr;
+    size_t cap = 0, used = 0;
+    static size_t up(size_t b) { const size_t pg = page_size(); return (std::max<size_t>(b, 16) + pg - 1) / pg * pg; }
+    id<MTLBuffer> take(size_t bytes) {
+        const size_t len = up(bytes);
+        if (!base || used + len > cap) return nil;
+        uint8_t *at = base + used;
+        id<MTLBuffer> b = [dev newBufferWithBytesNoCopy:at length:len options:MTLResourceStorageModeShared deallocator:nil];
+        if (!b) return nil;
+        memset(at, 0, len);
+        used += len;
+        return b;
+    }
+};
 
 }  // namespace
 
@@ -500,21 +523,11 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
         id<MTLBuffer> estage = nil;
         const int EC = 512;  // positions per Engram slot
         std::vector<int> eslot;
+        engram::IoOptions io;
         if (eng) {
-            const engram::Layout &EL = eng->reader().layout();
-            engram::IoOptions io;
             io.max_pos = EC, io.slots = (n + EC - 1) / EC;
             io.threads = (int)env_long("STBL_ENGRAM_THREADS", 64);
             io.layer_major = true;  // layer by layer: the first Engram layer needs its rows of all n positions first
-            std::vector<engram::TableSrc> T;
-            for (int id : EL.layer_ids) T.push_back(engram::find_table(*md.ckpt, id));
-            estage = ctx_alloc(cx, engram::RowReader::stage_bytes(EL, io));
-            er = std::make_unique<engram::RowReader>(EL, T, io, (uint8_t *)buf_ptr(estage));
-            std::vector<int64_t> hist = eng->reader().history();
-            if ((int)hist.size() < pos0) throw std::runtime_error("prefill: Engram history shorter than the position");
-            hist.resize(pos0);
-            er->set_history(hist);
-            for (int j = 0; j < n; j += EC) eslot.push_back(er->prepare(tokens + j, pos0 + j, std::min(EC, n - j), vis ? dead.data() + j : nullptr));
         }
         const int Pmax = std::min(p->pass_max, ((n + kRows - 1) / kRows) * kRows);
         // H, the residual streams of all n positions (80 KB each), lives in slots borrowed from the expert cache while the
@@ -528,11 +541,13 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
             Ctx *cx;
             int layers;
             AttnModule *am;
+            std::unique_ptr<engram::RowReader> *er;  // its staging may lie in the borrowed slots: its reads end first
             bool borrowed = false;
             ~Cleanup() {
                 Step s = step_begin(cx);  // after the earlier command buffers on the one queue
                 step_wait(s);
                 for (int il = 0; il < layers; il++) experts::release(x, il);
+                er->reset();
                 if (borrowed) experts::give_back(x);
                 if (getenv("STBL_DEBUG_ACQUIRE")) fprintf(stderr, "prefill debug: end: %s\n", experts::debug_state(x).c_str());
                 try {
@@ -541,7 +556,49 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                 } catch (...) {
                 }
             }
-        } cleanup{md.experts, cx, c.layers, am};
+        } cleanup{md.experts, cx, c.layers, am, &er};
+        int64_t h_off = -1;
+        id<MTLBuffer> h_buf = nil;
+        const int qcap = std::min(p->rows_cap, Pmax * K);
+        static const bool borrow_scr = env_long("STBL_MAC_PREFILL_BORROW_SCRATCH", 1) != 0;
+        size_t scr_bytes = 0;  // the scratch's pieces, page-rounded (make_bufs sized without allocating)
+        if (borrow_h && borrow_scr) {
+            make_bufs(p, Pmax, n, qcap, eng != nullptr, experts::pool(md.experts), 0,
+                      [&](size_t b) { scr_bytes += Arena::up(b); return (id<MTLBuffer>)nil; });
+            scr_bytes += Arena::up((size_t)Pmax * D * 2);  // erow
+            if (eng) scr_bytes += Arena::up(engram::RowReader::stage_bytes(eng->reader().layout(), io));  // Engram's rows
+        }
+        auto slots_of = [&](size_t bytes) { return (int)((bytes + slot_bytes - 1) / slot_bytes); };
+        int borrow_slots = slots_of(Arena::up(h_bytes) + scr_bytes);
+        if (borrow_h && scr_bytes && (experts::slots(md.experts) - borrow_slots < 3 * E + 64 ||
+                                      (h_off = experts::borrow(md.experts, Arena::up(h_bytes) + scr_bytes, &h_buf)) < 0))
+            scr_bytes = 0, borrow_slots = slots_of(h_bytes);  // H alone, as before
+        if (borrow_h && h_off < 0 && experts::slots(md.experts) - borrow_slots >= 3 * E + 64)
+            h_off = experts::borrow(md.experts, h_bytes, &h_buf);
+        if (h_off >= 0) cleanup.borrowed = true;
+        Arena arena;
+        if (h_off >= 0 && scr_bytes) {
+            arena.dev = cx->dev;
+            arena.base = (uint8_t *)buf_ptr(h_buf) + h_off + Arena::up(h_bytes);
+            arena.cap = scr_bytes;
+            if ((uintptr_t)arena.base % page_size()) arena.base = nullptr;  // (slots are page-aligned: never)
+        }
+        auto scratch = [&](size_t bytes) {
+            id<MTLBuffer> x = arena.take(bytes);
+            return x ? x : ctx_alloc(cx, std::max<size_t>(bytes, 16));
+        };
+        if (eng) {
+            const engram::Layout &EL = eng->reader().layout();
+            std::vector<engram::TableSrc> T;
+            for (int id : EL.layer_ids) T.push_back(engram::find_table(*md.ckpt, id));
+            estage = scratch(engram::RowReader::stage_bytes(EL, io));
+            er = std::make_unique<engram::RowReader>(EL, T, io, (uint8_t *)buf_ptr(estage));
+            std::vector<int64_t> hist = eng->reader().history();
+            if ((int)hist.size() < pos0) throw std::runtime_error("prefill: Engram history shorter than the position");
+            hist.resize(pos0);
+            er->set_history(hist);
+            for (int j = 0; j < n; j += EC) eslot.push_back(er->prepare(tokens + j, pos0 + j, std::min(EC, n - j), vis ? dead.data() + j : nullptr));
+        }
         // the attention's calls: up to STBL_MAC_PREFILL_ATTN_ROWS rows (default 128, at most 256 - window; 16: as decode)
         static const int arows_env = (int)std::max(16L, env_long("STBL_MAC_PREFILL_ATTN_ROWS", 128)) / kRows * kRows;
         const int arows = std::min(arows_env, 256 - ac.window) / kRows * kRows;
@@ -650,13 +707,7 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
                 return true;
             });
         }
-        int64_t h_off = -1;
-        id<MTLBuffer> h_buf = nil;
-        const int borrow_slots = (int)((h_bytes + experts::expert_bytes(md.experts, 0) - 1) / experts::expert_bytes(md.experts, 0));
-        if (borrow_h && experts::slots(md.experts) - borrow_slots >= 3 * E + 64 && (h_off = experts::borrow(md.experts, h_bytes, &h_buf)) >= 0)
-            cleanup.borrowed = true;
-        Bufs b = make_bufs(p, Pmax, n, std::min(p->rows_cap, Pmax * K), eng != nullptr, h_off >= 0 ? h_buf : nil,
-                           h_off >= 0 ? (size_t)h_off : 0);
+        Bufs b = make_bufs(p, Pmax, n, qcap, eng != nullptr, h_off >= 0 ? h_buf : nil, h_off >= 0 ? (size_t)h_off : 0, scratch);
         const st::Tensor &emb = md.ckpt->need("embed.weight");
         // image positions: the Engram gate skips them (the run's mask; text only: b.dead, all zero)
         id<MTLBuffer> dead_all = nil;
@@ -714,7 +765,7 @@ int run(Prefill *p, int pos0, const int *tokens, int n, float *logits, std::stri
         if (ahead) pin_upto(depth - 1);
         // embedding rows (host reads), then every hc copy, a pass's rows at a time; pre_mix one-hot
         {
-            id<MTLBuffer> erow = ctx_alloc(cx, (size_t)Pmax * D * 2);
+            id<MTLBuffer> erow = scratch((size_t)Pmax * D * 2);
             for (int q0p = 0; q0p < n; q0p += Pmax) {
                 check_cancel(p, -1, q0p, n);  // (-1: the embedding)
                 const int P = std::min(Pmax, n - q0p);

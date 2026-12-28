@@ -420,6 +420,11 @@ bool screened_ok(const Block *b, int n) {
     return true;
 }
 id<MTLBuffer> embed_buffer(const Block *b) { return b->embed; }
+bool screen_copy(const Block *b, id<MTLBuffer> *q, id<MTLBuffer> *s) {
+    if (!b->screen) return false;
+    *q = b->hs.q, *s = b->hs.s;
+    return true;
+}
 id<MTLBuffer> fp8_input(const Block *b) { return b->set[0].xq; }
 
 void use_spec(Block *b, bool on) { b->s = &b->set[on ? 1 : 0]; }

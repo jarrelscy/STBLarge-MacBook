@@ -69,6 +69,12 @@ struct Vision {
     std::vector<Block> blocks;
     std::vector<uint16_t> start, newline, end;
     size_t bytes = 0;
+    WeightAlloc walloc;  // open's (none: ctx_alloc)
+    id<MTLBuffer> wbuf(size_t bytes, const char *label) {
+        id<MTLBuffer> b = walloc ? walloc(bytes) : nil;
+        if (b && label) b.label = [NSString stringWithUTF8String:label];
+        return b ? b : ctx_alloc(cx, bytes, label);
+    }
 };
 
 size_t weight_bytes(const st::Model &k, const ModelCfg &c) {
@@ -118,7 +124,7 @@ id<MTLBuffer> load_bf16(Vision *v, st::Model *k, const std::string &name, size_t
     const st::Tensor &t = k->need(name);
     if (t.dtype != st::DType::BF16 || (size_t)t.numel() != elems)
         throw std::runtime_error("vision: " + name + ": expected BF16 of " + std::to_string(elems) + " values");
-    id<MTLBuffer> b = ctx_alloc(v->cx, t.nbytes, name.c_str());
+    id<MTLBuffer> b = v->wbuf(t.nbytes, name.c_str());
     std::string e;
     if (!k->read(t, buf_ptr(b), 0, t.nbytes, &e)) throw std::runtime_error("vision: " + name + ": " + e);
     v->bytes += t.nbytes;
@@ -129,7 +135,7 @@ id<MTLBuffer> load_bf16(Vision *v, st::Model *k, const std::string &name, size_t
 id<MTLBuffer> load_f32(Vision *v, st::Model *k, const std::string &name, size_t elems) {
     const st::Tensor &t = k->need(name);
     if ((size_t)t.numel() != elems) throw std::runtime_error("vision: " + name + ": unexpected shape");
-    id<MTLBuffer> b = ctx_alloc(v->cx, elems * 4, name.c_str());
+    id<MTLBuffer> b = v->wbuf(elems * 4, name.c_str());
     float *f = buf_as<float>(b);
     std::string e;
     if (t.dtype == st::DType::F32) {
@@ -159,14 +165,14 @@ std::vector<uint16_t> load_host(st::Model *k, const std::string &name, size_t el
 
 }  // namespace
 
-Vision *open(Ctx *c, st::Model *k, const ModelCfg &cfg, prefill::PfCtx *pk, std::string &err) {
+Vision *open(Ctx *c, st::Model *k, const ModelCfg &cfg, prefill::PfCtx *pk, std::string &err, const WeightAlloc &walloc) {
     try {
         if (!pk) throw std::runtime_error("vision: needs the prefill module's kernels (pf_gemm)");
         std::string why;
         if (!present(*k, cfg, why)) throw std::runtime_error("vision: " + why);
         const auto t0 = std::chrono::steady_clock::now();
         auto v = std::make_unique<Vision>();
-        v->cx = c, v->pk = pk;
+        v->cx = c, v->pk = pk, v->walloc = walloc;
         v->L = cfg.vis_layers, v->D = cfg.vis_dim, v->H = cfg.vis_heads, v->I = cfg.vis_inter, v->P = cfg.vis_patch, v->r = cfg.vis_down;
         v->O = cfg.dim;
         if (v->D % v->H || v->D / v->H != 64) throw std::runtime_error("vision: the attention is written for head dim 64");
@@ -191,7 +197,7 @@ Vision *open(Ctx *c, st::Model *k, const ModelCfg &cfg, prefill::PfCtx *pk, std:
         // the patch embedding padded from kin to kp inputs (zeros)
         {
             const std::vector<uint16_t> w = load_host(k, "vision.patch_embed.proj.weight", (size_t)v->D * v->kin);
-            v->patch_w = ctx_alloc(c, (size_t)v->D * v->kp * 2, "vision patch_w");
+            v->patch_w = v->wbuf((size_t)v->D * v->kp * 2, "vision patch_w");
             uint16_t *d = buf_as<uint16_t>(v->patch_w);
             memset(d, 0, (size_t)v->D * v->kp * 2);
             for (int i = 0; i < v->D; i++) memcpy(d + (size_t)i * v->kp, w.data() + (size_t)i * v->kin, (size_t)v->kin * 2);
@@ -220,6 +226,7 @@ Vision *open(Ctx *c, st::Model *k, const ModelCfg &cfg, prefill::PfCtx *pk, std:
         v->a_b2 = load_bf16(v.get(), k, "aligner.w2.bias", v->O);
         v->start = load_host(k, "image_start", v->O), v->newline = load_host(k, "image_newline", v->O), v->end = load_host(k, "image_end", v->O);
         v->bytes += 3 * (size_t)v->O * 2;
+        v->walloc = nullptr;
         fprintf(stderr, "stbl: vision tower loaded (%d blocks, %.1f MiB) in %.2f s\n", v->L, v->bytes / 1048576.0,
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         return v.release();

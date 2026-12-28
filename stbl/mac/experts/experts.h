@@ -10,6 +10,7 @@
 // SlotOffsets (layout.h): w1 | w2 | w3 (FP4, [rows][cols/2]), then 16 KiB on, s1 | s2 | s3 (UE8M0, [rows][cols/32]).
 #pragma once
 #include <atomic>
+#include <mutex>
 #include <cstdint>
 #include <string>
 
@@ -29,6 +30,10 @@ Store *open(Ctx *c, st::Model *k, const ModelCfg &cfg, int64_t cache_bytes, std:
 // slots out of the cache, their experts dropped, the memory freed; off: the memory taken again, the slots back, empty.
 // Between forwards only. False with err.
 bool shed(Store *x, bool on, std::string &err);
+// The pool's buffers into the residency set rs (committed), kept there through shed: the tail's buffer leaves it when
+// shed (else the set keeps the memory) and the new one joins it when the tail comes back. mu (optional): held by the
+// thread that requests the set's residency; shed takes it while it changes the set.
+void keep_resident(Store *x, id<MTLResidencySet> rs, std::mutex *mu = nullptr);
 bool shed_on(const Store *x);
 int64_t tail_bytes(const Store *x);
 void close(Store *x);
@@ -98,6 +103,10 @@ int pin_ahead(Store *x, int group, const int32_t *ids, int n);
 // borrow at a time.
 int64_t borrow(Store *x, size_t bytes, id<MTLBuffer> *buf);
 void give_back(Store *x);
+// borrow for good (the store's life): the vision tower's weights, loaded at the first image, take the place of that many
+// slots, so that they need no room of their own under the cap. Never in the tail's slots (shed). -1 when no run of
+// slots is free of pins and reads. Besides borrow's one.
+int64_t borrow_keep(Store *x, size_t bytes, id<MTLBuffer> *buf);
 std::string debug_state(const Store *x);
 void stats(const Store *x, uint64_t *hits, uint64_t *misses);
 int keys(const Store *x, uint64_t *keys, int cap);  // layer << 32 | expert, the most used first

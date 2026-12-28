@@ -8,6 +8,7 @@
 #endif
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 
 #include "core/mac_ctx.h"
@@ -35,7 +36,10 @@ bool present(const st::Model &k, const ModelCfg &c, std::string &why);
 
 // Loads the weights (about 0.9 GiB) and compiles vision.metal. pk: the prefill module's kernels (pf_gemm). nullptr
 // with err on failure.
-Vision *open(Ctx *c, st::Model *k, const ModelCfg &cfg, prefill::PfCtx *pk, std::string &err);
+// walloc (optional): the weights' buffers (bytes -> a buffer of at least that many bytes, or nil: ctx_alloc's then); the
+// engine's places them in slots borrowed from the expert cache.
+using WeightAlloc = std::function<id<MTLBuffer>(size_t)>;
+Vision *open(Ctx *c, st::Model *k, const ModelCfg &cfg, prefill::PfCtx *pk, std::string &err, const WeightAlloc &walloc = {});
 void close(Vision *v);
 size_t resident_bytes(const Vision *v);
 

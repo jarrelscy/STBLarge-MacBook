@@ -124,11 +124,50 @@ from other agents' CPU work during it, so the tok/s are noisy; misses per token 
 
 ## 7. Not done
 
-- **The engine's 4 GiB headroom.** At a full cache the bench's peak footprint is 86.7 GiB on short prompts (3.3 GiB of
-  the headroom unused), and serve's idle footprint is 84.5 GiB against its 87.6 GiB peak with a 26K-token prompt. The
-  prompt pass's own scratch is under 1 GiB (its residual streams already live in borrowed cache slots), so what else
-  takes the other 2-3 GiB on long prompts is not known yet. If it could be borrowed from the cache too, the headroom
-  could drop to about 1.5 GiB: 2-3 GiB more cache for every run.
 - **Earlier guesses.** At 47 GiB the SSD and the GPU each need about 40 ms a token; the guesses are right but land
   late, and guessing deeper (lookahead 2) or wider reads too much more. Layer 0, the one layer with no guess, waits most;
   a guess for it from the drafter's time would save at most about 1% (its share of the read wait).
+
+## 8. Memory under the cap: 3.6 GiB more expert cache (2026-12-28)
+
+Where the 90 GiB went (bench, compact experts, drafter on; `STBL_MAC_PROFILE=1` for the split, peak footprints from
+`/usr/bin/time -l` and `proc_pid_rusage` every 0.5 s):
+
+| | before | after |
+|---|---|---|
+| block (shared experts, head 1.23, its FP8 screening copy 0.62, routers, mHC) | 3.49 | 3.49 |
+| attention weights | 4.80 | 4.80 |
+| attention caches (ctx 1,280 / 16,640) | 0.05 / 0.10 | 0.05 / 0.10 |
+| Engram (weights, row cache) | 0.34 | 0.34 |
+| drafter | 1.67 | 1.05 (its FP8 head is the block's screening copy, the same bytes, checked at load) |
+| activations | 0.01 | 0.01 |
+| vision tower (loaded on the first image) | 0.90, kept from the start | 0 (takes cache slots when it loads) |
+| headroom (+ 4 KiB a position) | 4.0 | 2.0 |
+| expert cache (ctx 1,280; ctx 16,640) | 74.7 (4,410 slots); 74.6 | 78.3 (4,623 slots); 78.1 |
+| peak footprint, lbv2-66f39aa7 (15,834-token prompt, then 496) | 87.9 (decode 85.9) | 89.1 (decode 88.6) |
+
+What used memory outside the counted parts: 0.8-0.9 GiB at decode (Python, Metal's own, malloc), and on the 16K-token
+prompt 2.2 GiB more for the prompt pass: its scratch (`make_bufs`, 1.5 GiB at 4,096-row passes), the embedding rows and
+Engram's staging (12.4 KiB a position). Those now live in the expert slots the pass already borrowed for H (no-copy
+buffers over the slots' memory, zeroed as new buffers are; Engram's reader joined before the slots go back), so the
+prompt pass adds 0.2 GiB beyond decode. The vision tower's weights go into slots taken for good at the first image
+(`experts::borrow_keep`). Output bits unchanged (gates, and the speed runs' ids and tops equal to the base's); prompt
+speed unchanged (lbv2 488 / 502 / 504 tok/s base / after / after, one run each).
+
+Speed at the bench's defaults (drafter on, 90 GiB), two runs each, base then after and after then base:
+
+| sample | before | after | |
+|---|---|---|---|
+| chat | 23.95 | 24.50 | +2.3% |
+| en-story | 19.24 | 19.44 | +1.0% |
+| c-hashtable | 30.26 | 32.45 | +7.2% |
+| tau-airline-113 | 22.16 | 23.16 | +4.5% |
+| mean | 23.90 | 24.89 | +4.1% |
+
+Misses per token fell 5-7% on every sample (chat 15.8 -> 15.0, tau-airline 24.4 -> 22.8). lbv2-66f39aa7 (one run each):
+18.51 -> 19.43 tok/s, its prompt at 496 / 481 tok/s.
+
+Serve's setup (ctx 65,536, the sessions' 2 GiB, the ANE helper, the pool's residency set) had a larger leak: the
+residency set kept the ANE tail's buffer after its release, so after the first long prompt the engine sat at 99.3 GiB
+under a 90 GiB cap (ane.md, "The expert cache's tail"). Fixed with it: 87.1 GiB peak on the same run, with the cache
+75.8 GiB instead of 72.3.

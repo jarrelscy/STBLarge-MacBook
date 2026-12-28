@@ -89,5 +89,9 @@ id<MTLBuffer> embed_buffer(const Block *b);  // nil when the table is not reside
 id<MTLBuffer> embed_rows(Block *b, const int *tokens, int n, size_t *off);
 // int32 [kMaxPos]: the candidate count of each row of the last screened head.
 id<MTLBuffer> screen_counts(const Block *b);
+// The head screen's FP8 copy of head.weight (E4M3 codes [vocab][dim], UE8M0 scales of 32 x 32 tiles [vocab / 32][dim / 32],
+// the CUDA engine's quantization): the drafter's FP8 head is the same tensor quantized the same way, so dspark can bind
+// these buffers instead of a copy of its own. false when there is no screen (STBL_MAC_HEAD_SCREEN=0). Live until unload.
+bool screen_copy(const Block *b, id<MTLBuffer> *q, id<MTLBuffer> *s);
 
 }  // namespace stbl::mac::block

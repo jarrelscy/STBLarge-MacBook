@@ -178,9 +178,10 @@ same `stbl/models/deepseek_v41/vision_serve.py` and `vision_pre.py`. The vision 
   pass. Right after a start, with a cold expert cache, these short prompts took 4.9 s (194 tokens) to 15.5 s (1,005
   tokens, the tower's first load and the encode included): the SSD reads of short prompts, as for text. A follow-up
   turn about the same image resumes the conversation (21 new tokens, 1.0 s) and does not encode it again.
-- **Memory.** The tower's weights take 0.90 GiB. They are counted at load whether an image comes or not, so the expert
-  cache is 0.90 GiB smaller and the 90 GiB cap holds. Encoding one image also takes up to 0.54 GiB for a moment, out of the
-  headroom. `STBL_VISION=0` turns images off and gives the 0.90 GiB back to the cache.
+- **Memory.** The tower's weights take 0.90 GiB. They are loaded into slots taken from the expert cache at the first
+  image, so text-only runs keep those 0.90 GiB of cache and the 90 GiB cap holds either way (`STBL_VISION_BORROW=0`: the
+  old way, the room kept off the cache from the start). Encoding one image also takes up to 0.54 GiB for a moment, out
+  of the headroom. `STBL_VISION=0` turns images off.
 - **Quality.** The tower's output is within the reference's own rounding spread (engine.md, section 8b). In serve, with
   temperature 0, the answers on four test images were right:
   - Chart: "The model with the highest decode speed is Qwen4-35B-A3B (official BF16 weights) at 75.7 tok/s.
@@ -196,9 +197,13 @@ same `stbl/models/deepseek_v41/vision_serve.py` and `vision_pre.py`. The vision 
 
 ## Memory
 
-The engine keeps about 18 GiB of weights resident: attention, shared experts, the head, the DSpark drafter and
-Engram's small parts. The vision tower's 0.90 GiB is counted too (see Images). Everything left under the cap is the
-expert cache.
+The engine keeps 9.7 GiB resident: attention 4.80 GiB, the block's 3.49 (shared experts, the head and its FP8 screening
+copy, routers), the DSpark drafter's 1.05 (its FP8 head is the block's screening copy), Engram's small parts 0.34 and the
+attention caches (0.1 GiB at 16K positions). The engine's own headroom is 2 GiB plus 4 KiB a position of context: the
+process's host side (0.9 GiB) and what the prompt pass needs beyond the cache slots it borrows. Everything left under
+the cap is the expert cache: 78.3 GiB at the bench's prompt-sized context (74.7 before 2026-12-28, when the headroom was
+4 GiB, the vision tower's 0.90 GiB was kept off the cache from the start and the drafter had its own 0.62 GiB head).
+The vision tower, loaded on the first image, takes the place of cache slots then (see Images).
 
 - `--mem-cap GIB` (`stblarge run`, `stblarge serve`, `stbl/run.py`; or `STBL_MEM_CAP_GIB`) bounds the engine's whole
   footprint. The default is **90 GiB**, which leaves room for macOS and a few apps. The CUDA engine does not read it.
